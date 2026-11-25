@@ -13,6 +13,7 @@ get {
 params:query {
   page: 1
   limit: 10
+  ~tenantId:
   ~patientId:
   ~search:
   ~dateFrom:
@@ -25,19 +26,28 @@ auth:bearer {
 
 script:post-response {
   const rows = res.getBody() && res.getBody().data;
-  if (Array.isArray(rows) && rows[0]) bru.setEnvVar("patientLabOrderId", rows[0].orderId);
+  if (Array.isArray(rows) && rows[0]) {
+    bru.setEnvVar("patientLabOrderId", rows[0].orderId);
+    bru.setEnvVar("patientBusinessId", rows[0].tenantId);
+  }
 }
 
 docs {
   The patient's lab orders (orders that carry a lab/diagnostics section), newest
-  first, across every branch of the session's lab. Read-only.
+  order date first, across EVERY business the person is enrolled in and every
+  branch within each. Read-only. Each business is read for its newest `page x limit`
+  rows, merged and sliced to the page; `meta.total` is the sum of the per-business
+  totals.
 
-  Scope comes from the patient JWT (tenant + person): the person's own record plus
-  linked family members. Drafts, quotes and appointments never appear; cancelled
-  orders do.
+  Scope comes from the patient JWT (the person): in each business the person's own
+  record plus linked family members. Drafts, quotes and appointments never appear;
+  cancelled orders do.
 
   Query (all optional):
   - `page` (default 1), `limit` (default 10, max 100)
+  - `tenantId` — narrow to ONE business (the "Business" filter); only ever
+    intersected with the businesses the person is enrolled in (anything else gives
+    an empty list)
   - `patientId` — narrow to ONE viewable patient (the "Viewing" dropdown). It is only
     ever intersected with the viewable patients: an id outside the scope returns an
     empty list, never someone else's orders.
@@ -46,7 +56,8 @@ docs {
 
   Response `data[]`:
   `{ orderId, orderNo, orderDate, patientId, patientName, branchName, branchCity,
-     tests[], status, reportStatus, publishedReportCount, canDownloadReports, billStatus }`
+     tests[], status, reportStatus, publishedReportCount, canDownloadReports, billStatus,
+     tenantId, tenantName }`
   plus `meta: { total, page, limit, totalPages }`.
 
   - `orderNo` = external order id, else the order code.

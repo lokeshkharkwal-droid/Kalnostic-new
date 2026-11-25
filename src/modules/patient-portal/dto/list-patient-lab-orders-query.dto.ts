@@ -41,4 +41,12 @@ export class ListPatientLabOrdersQueryDto extends PaginationQueryDto {
   @IsOptional()
   @IsDateString()
   dateTo?: string;
+
+  /**
+   * Narrow the list to ONE business (the "Business" filter). Only ever
+   * intersected with the businesses the person is enrolled in.
+   */
+  @IsOptional()
+  @IsUUID()
+  tenantId?: string;
 }

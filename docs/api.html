@@ -461,8 +461,8 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>POST /patient-portal/auth/switch-business</td><td>Patient JWT</td><td>self (enrolled tenants)</td></tr>
   <tr><td>GET /patient-portal/home</td><td>Patient JWT</td><td>self (own patient + tenant)</td></tr>
   <tr><td>GET /patient-portal/businesses</td><td>Patient JWT</td><td>self</td></tr>
-  <tr><td>GET /patient-portal/patients</td><td>Patient JWT</td><td>self + linked family members</td></tr>
-  <tr><td>GET /patient-portal/lab-orders</td><td>Patient JWT</td><td>self + linked family members (own tenant)</td></tr>
+  <tr><td>GET /patient-portal/patients</td><td>Patient JWT</td><td>self + linked family members, in every business the person belongs to</td></tr>
+  <tr><td>GET /patient-portal/lab-orders</td><td>Patient JWT</td><td>self + linked family members, across every business the person belongs to</td></tr>
   <tr><td>GET /patient-portal/lab-orders/:orderId</td><td>Patient JWT</td><td>self + linked family members</td></tr>
   <tr><td>GET /patient-portal/lab-orders/:orderId/reports.pdf</td><td>Patient JWT</td><td>self + linked family members; PUBLISHED reports only</td></tr>
   <tr><td>GET /patient-portal/lab-orders/:orderId/reports/:reportId/pdf</td><td>Patient JWT</td><td>self + linked family members; PUBLISHED report on that order only</td></tr>
@@ -1029,17 +1029,27 @@ Credentials are enabled by staff (below); patients never self-register here.</p>
 <div class="ep" id="patient-home">
   <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/home</span></div>
   <div class="tags"><span class="tag biz">patient JWT</span></div>
-  <p>Composed home summary for the authenticated patient + tenant: identity, stat tiles, next appointment, ready reports, recent messages. Best-effort (empty/zero where a source is thin). <code>403 PATIENT_PASSWORD_CHANGE_REQUIRED</code> on a temp-password session.</p>
+  <p>Composed home summary for the logged-in <b>person</b>, consolidated across <b>every business (lab) they are enrolled in</b> and every branch within each. There is no single active business: each business is read inside its own tenant context and the slices are merged. Best-effort (empty/zero where a source is thin). <code>403 PATIENT_PASSWORD_CHANGE_REQUIRED</code> on a temp-password session.</p>
+  <p class="lbl">Query (optional)</p>
+  <pre>patientId  narrow the appointment and report parts to ONE viewable patient (self or a linked family member);
+           only ever intersected with each business's scope — a business that patient does not belong to adds nothing;
+           an id outside every scope gives an empty summary; a malformed id is 400</pre>
+  <p><b>Whose records:</b> <code>upcomingAppointments</code>, <code>reportsReady</code>, <code>nextAppointment</code> and <code>reportsReady[]</code> cover the person's own record(s) plus linked family members in each business (same scope as Lab Orders). <code>balanceDue</code> / <code>billsCount</code> are <b>always the logged-in person's own</b> bills in every business, whatever <code>patientId</code> is.</p>
   <p class="lbl">200 response</p>
   <pre>{ "success": true, "data": {
-  "patient": { "patientId":"uuid","name":"Sahu Kumar","initials":"SK","platformMrn":"KAL-…",
-               "photoUrl":null,"tenantId":"uuid","tenantName":"Flow Lab" },
-  "stats": { "upcomingAppointments":1,"reportsReady":3,"unreadMessages":0,"balanceDue":1250,"billsCount":2 },
+  "patient": { "patientId":"","name":"Mr Sahu Kumar","firstName":"Sahu","initials":"SK","platformMrn":"KAL-…",
+               "photoUrl":null,"tenantId":"","tenantName":"All businesses" },
+  "stats": { "upcomingAppointments":1,"reportsReady":3,"unreadMessages":null,"balanceDue":1250,"billsCount":2 },
   "nextAppointment": { "orderCode":"…","appointmentAt":"…","appointmentType":"OPD",
-                       "doctorName":"Dr. Sunakshi","branchName":"Main","reason":"test","status":"NEW" },
-  "reportsReady": [ { "id":"uuid","testName":"FSH","orderCode":"…","publishedAt":"…" } ],
+                       "doctorName":"Dr. Sunakshi Doc","doctorSpeciality":"Dentist","patientName":"Sahu Kumar",
+                       "branchName":"Main","reason":"test","status":"NEW","cancellationCutoffHours":6,
+                       "tenantId":"uuid","tenantName":"Flow Lab","timeZone":"Asia/Kolkata" },
+  "reportsReady": [ { "id":"uuid","orderId":"uuid","testName":"FSH","orderNo":"ORD-00825","orderDate":"2026-11-16",
+                      "branchName":"Main Branch","branchCity":"Pune","patientId":"uuid","patientName":"Sahu Kumar",
+                      "publishedAt":"2026-11-16T19:49:09.890Z","tenantId":"uuid","tenantName":"Flow Lab" } ],
   "recentMessages": []
 }, "meta": { "timestamp": "…" } }</pre>
+  <p>Counts and balances are <b>summed across businesses</b>; <code>nextAppointment</code> is the single earliest; <code>reportsReady</code> is the 5 newest across businesses. <code>stats.reportsReady</code> = reports published in the <b>current calendar month</b>, each business counted on <b>its own clock</b>; the list is the 5 newest of all time (PUBLISHED reports of placed orders; a cancelled order's reports are left out; a report with no publish date sorts last). <code>orderDate</code> is the <b>order</b> date. Open a report's PDF with <code>GET /patient-portal/lab-orders/{orderId}/reports/{id}/pdf?tenantId={tenantId}</code>. <code>unreadMessages</code> is <code>null</code> until a patient inbox exists (the screen shows "coming soon"). <code>cancellationCutoffHours</code> is the branch's "cancellation closes N hours before" setting and <code>timeZone</code> is the appointment's business clock.</p>
 </div>
 
 <div class="ep" id="patient-businesses">
@@ -1055,20 +1065,21 @@ Credentials are enabled by staff (below); patients never self-register here.</p>
 <div class="ep" id="patient-viewable">
   <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/patients</span></div>
   <div class="tags"><span class="tag biz">patient JWT</span></div>
-  <p>The patients this session may view in the active lab: the person's own record first, then linked family members (a family member is a patient row with no login, so only the head sees them). Feeds the "Viewing" dropdown. Every patient-portal list, detail and PDF read is limited to exactly these patients.</p>
+  <p>The patients this person may view across <b>every business</b> they belong to: in each business (alphabetical) their own record first, then the family members linked there (a family link belongs to one business, and a family member is a patient row with no login, so only the head sees them). Feeds the \"Viewing\" dropdown; every row names its business.</p>
   <p class="lbl">200 response</p>
   <pre>{ "success": true, "data": [
-  { "patientId":"uuid","name":"Sahu Kumar","relationship":"SELF","isSelf":true },
-  { "patientId":"uuid","name":"Shree Kumar","relationship":"DAUGHTER","isSelf":false }
+  { "patientId":"uuid","name":"Sahu Kumar","relationship":"SELF","isSelf":true,"tenantId":"uuid","tenantName":"Flow Lab" },
+  { "patientId":"uuid","name":"Shree Kumar","relationship":"DAUGHTER","isSelf":false,"tenantId":"uuid","tenantName":"Flow Lab" }
 ], "meta": { "timestamp": "…" } }</pre>
 </div>
 
 <div class="ep" id="patient-lab-orders">
   <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders</span></div>
   <div class="tags"><span class="tag biz">patient JWT</span></div>
-  <p>The patient's lab orders (orders with a lab/diagnostics section), newest first, across every branch of the active lab. Read-only. Scope = the token's tenant + the person's own record and linked family members; drafts, quotes and appointments never appear, cancelled orders do.</p>
+  <p>The patient's lab orders (orders with a lab/diagnostics section), newest first, across <b>every business the person is enrolled in</b> and every branch within each. Read-only. Each business is read for its newest <code>page × limit</code> rows, merged and sliced to the page; <code>meta.total</code> is the sum of the per-business totals. Scope = the person's own record and linked family members in each business; drafts, quotes and appointments never appear, cancelled orders do.</p>
   <p class="lbl">Query (all optional)</p>
   <pre>page (default 1) · limit (default 10, max 100)
+tenantId   narrow to ONE business (the "Business" filter); only ever intersected with the person's businesses — anything else is an empty list
 patientId  narrow to ONE viewable patient; only ever intersected with the scope — an id outside it returns an empty list
 search     order number, external order id, or a test/panel name
 dateFrom / dateTo   inclusive ISO dates on the order date</pre>
@@ -1079,15 +1090,16 @@ dateFrom / dateTo   inclusive ISO dates on the order date</pre>
     "branchName":"Main Branch","branchCity":"Pune",
     "tests":["Complete Urine Examination","BUN, Body Fluid"],
     "status":"PARTIALLY_COMPLETE","reportStatus":"PARTIALLY_PUBLISHED",
-    "publishedReportCount":2,"canDownloadReports":true,"billStatus":"PAID" }
+    "publishedReportCount":2,"canDownloadReports":true,"billStatus":"PAID",
+    "tenantId":"uuid","tenantName":"Flow Lab" }
 ], "meta": { "total":13,"page":1,"limit":10,"totalPages":2,"timestamp":"…" } }</pre>
   <p><code>status</code> is testing progress, not publish state: <code>PENDING</code> (no test has reached reporting) · <code>IN_PROGRESS</code> · <code>PARTIALLY_COMPLETE</code> · <code>COMPLETE</code> (every test line is approved or published; a line with no report yet counts as unfinished) · <code>CANCELLED</code>. <code>reportStatus</code>: <code>NOT_PUBLISHED</code> · <code>PARTIALLY_PUBLISHED</code> · <code>PUBLISHED</code>. <code>orderNo</code> is the external order id, else the order code. <code>403 PATIENT_PASSWORD_CHANGE_REQUIRED</code> on a temp-password session; a staff token gets <code>401</code>.</p>
 </div>
 
 <div class="ep" id="patient-lab-order-detail">
-  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders/:orderId</span></div>
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders/:orderId?tenantId=</span></div>
   <div class="tags"><span class="tag biz">patient JWT</span></div>
-  <p>One lab order with per-test report rows. Any order that is not a lab order of a patient in the scope (not yours, unknown id) is the same <code>404 PATIENT_LAB_ORDER_NOT_FOUND</code>.</p>
+  <p>One lab order with per-test report rows. <code>tenantId</code> (optional query) names the business the order belongs to (from the list row); without it the session's business is used; it is always checked against the person's businesses, and any other value is the same plain 404. Any order that is not a lab order of a patient in the scope (not yours, unknown id) is the same <code>404 PATIENT_LAB_ORDER_NOT_FOUND</code>.</p>
   <p class="lbl">200 response</p>
   <pre>{ "success": true, "data": {
   "…every list field…",
@@ -1104,9 +1116,9 @@ dateFrom / dateTo   inclusive ISO dates on the order date</pre>
 </div>
 
 <div class="ep" id="patient-lab-order-reports-pdf">
-  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders/:orderId/reports.pdf</span></div>
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders/:orderId/reports.pdf?tenantId=</span></div>
   <div class="tags"><span class="tag biz">patient JWT</span></div>
-  <p>All of the order's <b>PUBLISHED</b> reports as one merged PDF (<code>application/pdf</code>, inline, binary — no JSON envelope). Fetch it with the Authorization header (a plain link cannot send it).</p>
+  <p>All of the order's <b>PUBLISHED</b> reports (business named by the optional <code>tenantId</code> query, as on the detail route) as one merged PDF (<code>application/pdf</code>, inline, binary — no JSON envelope). Fetch it with the Authorization header (a plain link cannot send it).</p>
   <p class="lbl">Errors</p>
   <pre>404 PATIENT_LAB_ORDER_NOT_FOUND     order not in the patient's scope
 404 PATIENT_REPORT_NOT_AVAILABLE    nothing published yet
@@ -1116,7 +1128,7 @@ dateFrom / dateTo   inclusive ISO dates on the order date</pre>
 </div>
 
 <div class="ep" id="patient-lab-order-report-pdf">
-  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders/:orderId/reports/:reportId/pdf</span></div>
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders/:orderId/reports/:reportId/pdf?tenantId=</span></div>
   <div class="tags"><span class="tag biz">patient JWT</span></div>
   <p>One <b>PUBLISHED</b> report as a PDF. The report must be published and must sit on this order, and the order must be in the patient's scope — a report id alone is never enough. Take <code>reportId</code> from the order detail's <code>testRows</code>. Errors as above; an unpublished report id, or one from another order, is <code>404 PATIENT_REPORT_NOT_AVAILABLE</code>.</p>
 </div>

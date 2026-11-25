@@ -18,6 +18,7 @@ import {
 } from '../referral-credit/referral-credit.exceptions';
 import type { ListPatientLabOrdersQueryDto } from './dto/list-patient-lab-orders-query.dto';
 import type {
+  PatientBusinessTag,
   PatientLabOrderDetail,
   PatientLabOrderListItem,
   PatientLabOrderStatus,
@@ -28,6 +29,7 @@ import {
   PatientLabOrderNotFoundException,
   PatientReportNotAvailableException,
 } from './exceptions/patient-portal.exceptions';
+import { PatientPortalService } from './patient-portal.service';
 import { PatientScopeService } from './patient-scope.service';
 import { composePatientName } from './utils/compose-patient-name.util';
 
@@ -124,6 +126,7 @@ export class PatientLabOrdersService {
     private readonly scope: PatientScopeService,
     private readonly tenantService: TenantService,
     private readonly labReportService: LabReportService,
+    private readonly portal: PatientPortalService,
   ) {}
 
   // ── List ───────────────────────────────────────────────────────────────────
@@ -172,6 +175,69 @@ export class PatientLabOrdersService {
     return {
       data: orders.map((o) => this.toListItem(o, members)),
       total,
+      page,
+      limit,
+    };
+  }
+
+  /**
+   * One page of the patient's lab orders across EVERY business they are enrolled
+   * in (and every branch within each), newest order date first. Each business is
+   * read inside its own RLS context for its newest `page x limit` rows; they are
+   * merged, sorted and sliced to the page, and the total is the sum of the
+   * per-business totals. `query.tenantId` narrows it to one business (the
+   * "Business" filter) and `query.patientId` to one viewable patient: both only
+   * ever intersect what the person may see.
+   * @param personId the authenticated platform person (from the patient JWT)
+   * @param query paging + optional business / family-member / search / date filters
+   */
+  async listAcrossBusinesses(
+    personId: string,
+    query: ListPatientLabOrdersQueryDto,
+  ): Promise<PaginatedResult<PatientLabOrderListItem & PatientBusinessTag>> {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? DEFAULT_LIMIT;
+    const enrolled = await this.portal.getEnrolledTenants(personId);
+    const tenants = query.tenantId
+      ? enrolled.filter((t) => t.tenantId === query.tenantId)
+      : enrolled;
+    if (tenants.length === 0) {
+      return { data: [], total: 0, page, limit };
+    }
+
+    const windowSize = page * limit;
+    const perTenant = await Promise.all(
+      tenants.map((t) =>
+        this.prisma.runWithTenant(t.tenantId, async () => {
+          const result = await this.list(t.tenantId, personId, {
+            ...query,
+            page: 1,
+            limit: windowSize,
+          });
+          return {
+            count: result.total,
+            rows: result.data.map((row) => ({
+              ...row,
+              tenantId: t.tenantId,
+              tenantName: t.tenantName,
+            })),
+          };
+        }),
+      ),
+    );
+
+    const merged = perTenant
+      .flatMap((r) => r.rows)
+      .sort(
+        (a, b) =>
+          b.orderDate.localeCompare(a.orderDate) ||
+          b.orderNo.localeCompare(a.orderNo) ||
+          a.tenantName.localeCompare(b.tenantName),
+      );
+    const start = (page - 1) * limit;
+    return {
+      data: merged.slice(start, start + limit),
+      total: perTenant.reduce((sum, r) => sum + r.count, 0),
       page,
       limit,
     };
@@ -341,6 +407,86 @@ export class PatientLabOrdersService {
   }
 
   // ── Private helpers ────────────────────────────────────────────────────────
+
+  // -- Business-aware entry points (the portal spans every business) ----------
+
+  /**
+   * One lab order in the business it belongs to, with that business named.
+   * @param personId the authenticated platform person (from the patient JWT)
+   * @param tenantId the business the order belongs to (from the list row)
+   * @param orderId the order id from the URL
+   * @throws PatientLabOrderNotFoundException when the business is not one the
+   *   person is enrolled in, or the order is not a lab order in their scope
+   */
+  async getDetailInBusiness(
+    personId: string,
+    tenantId: string,
+    orderId: string,
+  ): Promise<PatientLabOrderDetail & PatientBusinessTag> {
+    const business = await this.resolveBusiness(personId, tenantId, orderId);
+    const detail = await this.prisma.runWithTenant(business.tenantId, () =>
+      this.getDetail(business.tenantId, personId, orderId),
+    );
+    return {
+      ...detail,
+      tenantId: business.tenantId,
+      tenantName: business.tenantName,
+    };
+  }
+
+  /**
+   * All PUBLISHED reports of an order, in the business it belongs to, as one PDF.
+   * @param personId the authenticated platform person (from the patient JWT)
+   * @param tenantId the business the order belongs to
+   * @param orderId the order id from the URL
+   */
+  async getAllReportsPdfInBusiness(
+    personId: string,
+    tenantId: string,
+    orderId: string,
+  ): Promise<{ pdf: Buffer; fileName: string }> {
+    const business = await this.resolveBusiness(personId, tenantId, orderId);
+    return this.prisma.runWithTenant(business.tenantId, () =>
+      this.getAllReportsPdf(business.tenantId, personId, orderId),
+    );
+  }
+
+  /**
+   * One PUBLISHED report, in the business it belongs to, as a PDF.
+   * @param personId the authenticated platform person (from the patient JWT)
+   * @param tenantId the business the order belongs to
+   * @param orderId the order id from the URL
+   * @param reportId the report id from the URL (must belong to the order)
+   */
+  async getReportPdfInBusiness(
+    personId: string,
+    tenantId: string,
+    orderId: string,
+    reportId: string,
+  ): Promise<{ pdf: Buffer; fileName: string }> {
+    const business = await this.resolveBusiness(personId, tenantId, orderId);
+    return this.prisma.runWithTenant(business.tenantId, () =>
+      this.getReportPdf(business.tenantId, personId, orderId, reportId),
+    );
+  }
+
+  /**
+   * The business a request names, but only if the person is enrolled in it: a
+   * business they do not belong to is the same plain 404 as an unknown order, so
+   * nothing about other businesses can be probed.
+   */
+  private async resolveBusiness(
+    personId: string,
+    tenantId: string,
+    orderId: string,
+  ): Promise<{ tenantId: string; tenantName: string }> {
+    const enrolled = await this.portal.getEnrolledTenants(personId);
+    const business = enrolled.find((t) => t.tenantId === tenantId);
+    if (!business) {
+      throw new PatientLabOrderNotFoundException(orderId);
+    }
+    return business;
+  }
 
   /** The patient's lab-order filter: tenant + scoped patients + diagnostics section. */
   private buildListWhere(

@@ -3,7 +3,10 @@ import { AppointmentType } from '@prisma/client';
 /** The patient identity shown in the portal header/sidebar. */
 export interface PatientPortalIdentity {
   patientId: string;
+  /** Full display name including the salutation (e.g. "Mr Sahu Kumar"). */
   name: string;
+  /** First name only, no salutation — what the greeting uses ("Good evening, Sahu"). */
+  firstName: string;
   /** Uppercase initials for the avatar (e.g. "SK"). */
   initials: string;
   platformMrn: string | null;
@@ -12,11 +15,17 @@ export interface PatientPortalIdentity {
   tenantName: string;
 }
 
-/** The four home stat tiles. `balanceDue` is whole rupees (Order rollups are Int). */
+/**
+ * The four home stat tiles. `balanceDue` is whole rupees (Order rollups are Int).
+ * `upcomingAppointments` and `reportsReady` follow the "Viewing" selection;
+ * `balanceDue` / `billsCount` are always the logged-in person's OWN bills.
+ */
 export interface PatientPortalStats {
   upcomingAppointments: number;
+  /** Reports published in the CURRENT CALENDAR MONTH, each lab counted on its own clock. */
   reportsReady: number;
-  unreadMessages: number;
+  /** `null` = the patient inbox is not built yet (the screen shows "coming soon"). */
+  unreadMessages: number | null;
   balanceDue: number;
   billsCount: number;
 }
@@ -27,18 +36,41 @@ export interface PatientPortalNextAppointment {
   appointmentAt: string | null;
   appointmentType: AppointmentType | null;
   doctorName: string | null;
+  /** The doctor's speciality (the doctor's category), when there is a doctor. */
+  doctorSpeciality: string | null;
+  /** Whose appointment it is (matters once family members are included). */
+  patientName: string;
   branchName: string | null;
   reason: string | null;
   /** Appointment lifecycle status (e.g. NEW, CONFIRMED) — drives the badge. */
   status: string | null;
+  /** The branch's "cancellation closes N hours before" setting. */
+  cancellationCutoffHours: number | null;
+  /** The business the appointment belongs to. */
+  tenantId: string;
+  tenantName: string;
+  /** That business's own clock, so the date and time show as the lab reads them. */
+  timeZone: string;
 }
 
 /** One "Reports ready" row. */
 export interface PatientPortalReport {
   id: string;
+  /** The order the report belongs to — needed to open its PDF. */
+  orderId: string;
   testName: string;
-  orderCode: string | null;
+  /** The printed order number: the external order id, else the order code. */
+  orderNo: string | null;
+  /** The ORDER date (`YYYY-MM-DD`), the same date the Lab Orders page shows. */
+  orderDate: string | null;
+  branchName: string | null;
+  branchCity: string | null;
+  patientId: string;
+  patientName: string;
   publishedAt: string | null;
+  /** The business the report belongs to (the PDF route needs it). */
+  tenantId: string;
+  tenantName: string;
 }
 
 /** One "Recent messages" row (empty until a patient inbox exists). */

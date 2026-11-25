@@ -1,9 +1,14 @@
 import { LabReportStatus, OrderStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { TenantService } from '../tenant/tenant.service';
+import type {
+  PatientLabOrderDetail,
+  PatientLabOrderListItem,
+} from './entities/patient-lab-order.entity';
 import { LabReportService } from '../lab-report/lab-report.service';
 import { ReferralReportCreditLimitException } from '../referral-credit/referral-credit.exceptions';
 import { PatientLabOrdersService } from './patient-lab-orders.service';
+import { PatientPortalService } from './patient-portal.service';
 import { PatientScopeService } from './patient-scope.service';
 import {
   PatientLabOrderNotFoundException,
@@ -94,8 +99,15 @@ function build(opts: {
   panelLinks?: { branchLabPanelId: string; branchLabTestId: string }[];
   tests?: { id: string; testName: string; testDisplayName: string | null }[];
   reportRow?: { id: string } | null;
+  tenants?: { tenantId: string; tenantName: string }[];
 }) {
   const prisma = {
+    // The business-aware entry points run each business inside its own tenant context.
+    runWithTenant: jest
+      .fn()
+      .mockImplementation((_tenantId: string, work: () => Promise<unknown>) =>
+        work(),
+      ),
     order: {
       count: jest.fn().mockResolvedValue(opts.orders?.length ?? 0),
       findMany: jest.fn().mockResolvedValue(opts.orders ?? []),
@@ -126,13 +138,21 @@ function build(opts: {
     printAllForOrder: jest.fn().mockResolvedValue(Buffer.from('all')),
     print: jest.fn().mockResolvedValue(Buffer.from('one')),
   };
+  const portal = {
+    getEnrolledTenants: jest
+      .fn()
+      .mockResolvedValue(
+        opts.tenants ?? [{ tenantId: TENANT, tenantName: 'Test Lab' }],
+      ),
+  };
   const service = new PatientLabOrdersService(
     prisma as unknown as PrismaService,
     scope as unknown as PatientScopeService,
     tenantService as unknown as TenantService,
     labReport as unknown as LabReportService,
+    portal as unknown as PatientPortalService,
   );
-  return { service, prisma, scope, labReport };
+  return { service, prisma, scope, labReport, portal };
 }
 
 describe('PatientLabOrdersService', () => {
@@ -471,6 +491,205 @@ describe('PatientLabOrdersService', () => {
         service.getReportPdf(TENANT, PERSON, ORDER_ID, REPORT_ID),
       ).rejects.toBeInstanceOf(PatientLabOrderNotFoundException);
       expect(labReport.print).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('PatientLabOrdersService across businesses', () => {
+  const LAB_A = { tenantId: 'tenant-a', tenantName: 'Alpha Lab' };
+  const LAB_B = { tenantId: 'tenant-b', tenantName: 'Beta Lab' };
+
+  /** A list row as one business would return it. */
+  const row = (orderNo: string, orderDate: string) =>
+    ({
+      orderId: `id-${orderNo}`,
+      orderNo,
+      orderDate,
+    }) as unknown as PatientLabOrderListItem;
+
+  /** Make each business's own `list` return a fixed page of rows. */
+  function stubList(
+    service: PatientLabOrdersService,
+    perTenant: Record<
+      string,
+      { rows: PatientLabOrderListItem[]; total: number }
+    >,
+  ) {
+    return jest
+      .spyOn(service, 'list')
+      .mockImplementation((tenantId: string, _person: string, query) => {
+        const hit = perTenant[tenantId] ?? { rows: [], total: 0 };
+        return Promise.resolve({
+          data: hit.rows.slice(0, query.limit),
+          total: hit.total,
+          page: query.page ?? 1,
+          limit: query.limit ?? 10,
+        });
+      });
+  }
+
+  it('merges every business newest order date first and says which business each row is from', async () => {
+    const { service } = build({ tenants: [LAB_A, LAB_B] });
+    stubList(service, {
+      'tenant-a': {
+        rows: [row('A-2', '2026-11-10'), row('A-1', '2026-11-01')],
+        total: 2,
+      },
+      'tenant-b': { rows: [row('B-1', '2026-11-05')], total: 1 },
+    });
+    const res = await service.listAcrossBusinesses(PERSON, {});
+    expect(res.data.map((r) => [r.orderNo, r.tenantName])).toEqual([
+      ['A-2', 'Alpha Lab'],
+      ['B-1', 'Beta Lab'],
+      ['A-1', 'Alpha Lab'],
+    ]);
+    expect(res.data.map((r) => r.tenantId)).toEqual([
+      'tenant-a',
+      'tenant-b',
+      'tenant-a',
+    ]);
+  });
+
+  it('adds the per-business totals together', async () => {
+    const { service } = build({ tenants: [LAB_A, LAB_B] });
+    stubList(service, {
+      'tenant-a': { rows: [row('A-1', '2026-11-01')], total: 26 },
+      'tenant-b': { rows: [row('B-1', '2026-11-05')], total: 5 },
+    });
+    const res = await service.listAcrossBusinesses(PERSON, {});
+    expect(res.total).toBe(31);
+  });
+
+  it('asks each business for its newest page x limit rows, then slices the requested page', async () => {
+    const { service } = build({ tenants: [LAB_A, LAB_B] });
+    const spy = stubList(service, {
+      'tenant-a': {
+        rows: [
+          row('A-4', '2026-11-20'),
+          row('A-3', '2026-11-18'),
+          row('A-2', '2026-11-10'),
+          row('A-1', '2026-11-01'),
+        ],
+        total: 4,
+      },
+      'tenant-b': {
+        rows: [row('B-2', '2026-11-19'), row('B-1', '2026-11-05')],
+        total: 2,
+      },
+    });
+    const res = await service.listAcrossBusinesses(PERSON, {
+      page: 2,
+      limit: 2,
+    });
+    // Merged newest-first: A-4, B-2, A-3, A-2, B-1, A-1. Page 2 (2 per page) is items 3 and 4.
+    expect(res.data.map((r) => r.orderNo)).toEqual(['A-3', 'A-2']);
+    expect(res.page).toBe(2);
+    expect(res.limit).toBe(2);
+    for (const call of spy.mock.calls) {
+      expect(call[2]).toMatchObject({ page: 1, limit: 4 });
+    }
+  });
+
+  it('reads each business inside its own tenant context', async () => {
+    const { service, prisma } = build({ tenants: [LAB_A, LAB_B] });
+    stubList(service, {});
+    await service.listAcrossBusinesses(PERSON, {});
+    expect(
+      prisma.runWithTenant.mock.calls
+        .map((c: unknown[]) => c[0] as string)
+        .sort(),
+    ).toEqual(['tenant-a', 'tenant-b']);
+  });
+
+  it('narrows to one business when asked, and only to a business the person belongs to', async () => {
+    const { service } = build({ tenants: [LAB_A, LAB_B] });
+    const spy = stubList(service, {
+      'tenant-a': { rows: [row('A-1', '2026-11-01')], total: 1 },
+      'tenant-b': { rows: [row('B-1', '2026-11-05')], total: 1 },
+    });
+    const one = await service.listAcrossBusinesses(PERSON, {
+      tenantId: 'tenant-b',
+    });
+    expect(one.data.map((r) => r.orderNo)).toEqual(['B-1']);
+    expect(spy.mock.calls.map((c) => c[0])).toEqual(['tenant-b']);
+
+    spy.mockClear();
+    const stranger = await service.listAcrossBusinesses(PERSON, {
+      tenantId: 'someone-elses-lab',
+    });
+    expect(stranger).toEqual({ data: [], total: 0, page: 1, limit: 10 });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('returns an empty page for a person with no business', async () => {
+    const { service } = build({ tenants: [] });
+    const res = await service.listAcrossBusinesses(PERSON, {});
+    expect(res).toEqual({ data: [], total: 0, page: 1, limit: 10 });
+  });
+
+  describe('detail and PDFs name the business', () => {
+    it('opens the order inside the named business and tags it', async () => {
+      const { service, prisma } = build({ tenants: [LAB_A, LAB_B] });
+      const detail = { orderId: ORDER_ID } as unknown as PatientLabOrderDetail;
+      const spy = jest.spyOn(service, 'getDetail').mockResolvedValue(detail);
+      const res = await service.getDetailInBusiness(
+        PERSON,
+        'tenant-b',
+        ORDER_ID,
+      );
+      expect(spy).toHaveBeenCalledWith('tenant-b', PERSON, ORDER_ID);
+      expect(prisma.runWithTenant).toHaveBeenCalledWith(
+        'tenant-b',
+        expect.any(Function),
+      );
+      expect(res).toMatchObject({
+        orderId: ORDER_ID,
+        tenantId: 'tenant-b',
+        tenantName: 'Beta Lab',
+      });
+    });
+
+    it('gives the same plain 404 for a business the person is not in, without reading anything', async () => {
+      const { service, prisma } = build({ tenants: [LAB_A] });
+      const spy = jest.spyOn(service, 'getDetail');
+      await expect(
+        service.getDetailInBusiness(PERSON, 'tenant-b', ORDER_ID),
+      ).rejects.toBeInstanceOf(PatientLabOrderNotFoundException);
+      expect(spy).not.toHaveBeenCalled();
+      expect(prisma.runWithTenant).not.toHaveBeenCalled();
+    });
+
+    it('fetches one report PDF inside the named business', async () => {
+      const { service } = build({ tenants: [LAB_A, LAB_B] });
+      const spy = jest
+        .spyOn(service, 'getReportPdf')
+        .mockResolvedValue({ pdf: Buffer.from('x'), fileName: 'r.pdf' });
+      const res = await service.getReportPdfInBusiness(
+        PERSON,
+        'tenant-b',
+        ORDER_ID,
+        REPORT_ID,
+      );
+      expect(spy).toHaveBeenCalledWith('tenant-b', PERSON, ORDER_ID, REPORT_ID);
+      expect(res.fileName).toBe('r.pdf');
+    });
+
+    it('fetches the merged reports PDF inside the named business', async () => {
+      const { service } = build({ tenants: [LAB_A, LAB_B] });
+      const spy = jest
+        .spyOn(service, 'getAllReportsPdf')
+        .mockResolvedValue({ pdf: Buffer.from('x'), fileName: 'all.pdf' });
+      await service.getAllReportsPdfInBusiness(PERSON, 'tenant-a', ORDER_ID);
+      expect(spy).toHaveBeenCalledWith('tenant-a', PERSON, ORDER_ID);
+    });
+
+    it('refuses a report PDF for a business the person is not in', async () => {
+      const { service } = build({ tenants: [LAB_A] });
+      const spy = jest.spyOn(service, 'getReportPdf');
+      await expect(
+        service.getReportPdfInBusiness(PERSON, 'tenant-z', ORDER_ID, REPORT_ID),
+      ).rejects.toBeInstanceOf(PatientLabOrderNotFoundException);
+      expect(spy).not.toHaveBeenCalled();
     });
   });
 });
