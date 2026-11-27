@@ -32,6 +32,7 @@ import {
 import { PatientPortalService } from './patient-portal.service';
 import { PatientScopeService } from './patient-scope.service';
 import { composePatientName } from './utils/compose-patient-name.util';
+import { escapeLike } from './utils/query-input.util';
 
 /** Statuses at which a test line counts as "finished" testing. */
 const FINISHED_STATUSES: ReadonlySet<LabReportStatus> = new Set([
@@ -509,7 +510,11 @@ export class PatientLabOrdersService {
     }
     const search = query.search;
     if (search) {
-      const contains = { contains: search, mode: 'insensitive' as const };
+      // Literal text: the % and _ a patient types must not act as wildcards.
+      const contains = {
+        contains: escapeLike(search),
+        mode: 'insensitive' as const,
+      };
       where.OR = [
         { orderCode: contains },
         { externalOrderId: contains },

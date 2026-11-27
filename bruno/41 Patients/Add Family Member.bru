@@ -63,4 +63,15 @@ docs {
 
   `tenantId`/`branchId`/`patientId` are never accepted in the body. 404
   `PATIENT_NOT_FOUND` if the anchor is missing/other tenant.
+
+  ## Portal login for the new member
+
+  The member also gets her OWN patient-portal login, created in the same call by a
+  separate path: a NEW platform identity with no phone and no email (the shared
+  household number is never attached to her), a generated username `PTL-` + 6
+  characters (e.g. `PTL-K7H4M2`), and the shared temporary password (changed at
+  first login). Response `data`: `{ link, member, portalLogin }` where
+  `portalLogin` is `{ username }`, or `null` when the login could not be created
+  (the member and link are saved anyway). The temporary password is never returned.
+  She signs in at **03 Patient Login** with the username.
 }

@@ -35,8 +35,9 @@ docs {
   patient token is rejected on every business/SiteAdmin route by construction.
 
   Fields:
-  - `identifier` (required) — registered mobile or email (precedence mobile →
-    email).
+  - `identifier` (required) — registered mobile, email, or generated username
+    (`PTL-XXXXXX`, case-insensitive; used by family members who have no phone or
+    email). Precedence mobile → email → username.
   - `password` (required) — the staff-issued temp password on first login
     (`Password@123`), or the patient's chosen password afterwards.
 

@@ -693,3 +693,153 @@ describe('PatientLabOrdersService across businesses', () => {
     });
   });
 });
+
+describe('PatientLabOrdersService: edge cases', () => {
+  const LAB_A = { tenantId: 'tenant-a', tenantName: 'Alpha Lab' };
+  const LAB_B = { tenantId: 'tenant-b', tenantName: 'Beta Lab' };
+  const row = (orderNo: string, orderDate: string) =>
+    ({
+      orderId: `id-${orderNo}`,
+      orderNo,
+      orderDate,
+    }) as unknown as PatientLabOrderListItem;
+
+  describe('search is literal text', () => {
+    it('escapes % and _ so they do not match everything', async () => {
+      const { service, prisma } = build({});
+      await service.list(TENANT, PERSON, { search: '50%_x' });
+      const { where } = firstCallArg<{
+        where: { OR: { orderCode: unknown }[] };
+      }>(prisma.order.findMany);
+      expect(where.OR[0].orderCode).toEqual({
+        contains: '50\\%\\_x',
+        mode: 'insensitive',
+      });
+    });
+
+    it('escapes a backslash too', async () => {
+      const { service, prisma } = build({});
+      await service.list(TENANT, PERSON, { search: 'a\\b' });
+      const { where } = firstCallArg<{
+        where: { OR: { orderCode: unknown }[] };
+      }>(prisma.order.findMany);
+      expect(where.OR[0].orderCode).toEqual({
+        contains: 'a\\\\b',
+        mode: 'insensitive',
+      });
+    });
+
+    it('does not add a search filter for an empty search', async () => {
+      const { service, prisma } = build({});
+      await service.list(TENANT, PERSON, { search: '' });
+      const { where } = firstCallArg<{ where: { OR?: unknown } }>(
+        prisma.order.findMany,
+      );
+      expect(where.OR).toBeUndefined();
+    });
+  });
+
+  describe('across businesses', () => {
+    function stub(
+      service: PatientLabOrdersService,
+      perTenant: Record<
+        string,
+        { rows: PatientLabOrderListItem[]; total: number }
+      >,
+    ) {
+      return jest
+        .spyOn(service, 'list')
+        .mockImplementation((tenantId: string, _p: string, query) => {
+          const hit = perTenant[tenantId] ?? { rows: [], total: 0 };
+          return Promise.resolve({
+            data: hit.rows.slice(0, query.limit),
+            total: hit.total,
+            page: query.page ?? 1,
+            limit: query.limit ?? 10,
+          });
+        });
+    }
+
+    it('orders rows with the same date and number by business name, the same way every time', async () => {
+      const a = build({ tenants: [LAB_B, LAB_A] });
+      const rows = {
+        'tenant-a': { rows: [row('X-1', '2026-11-10')], total: 1 },
+        'tenant-b': { rows: [row('X-1', '2026-11-10')], total: 1 },
+      };
+      stub(a.service, rows);
+      const first = await a.service.listAcrossBusinesses(PERSON, {});
+      const b = build({ tenants: [LAB_A, LAB_B] });
+      stub(b.service, rows);
+      const second = await b.service.listAcrossBusinesses(PERSON, {});
+      expect(first.data.map((r) => r.tenantName)).toEqual([
+        'Alpha Lab',
+        'Beta Lab',
+      ]);
+      expect(second.data.map((r) => r.tenantName)).toEqual([
+        'Alpha Lab',
+        'Beta Lab',
+      ]);
+    });
+
+    it("keeps another business's rows when one business has none", async () => {
+      const { service } = build({ tenants: [LAB_A, LAB_B] });
+      stub(service, {
+        'tenant-b': { rows: [row('B-1', '2026-11-05')], total: 1 },
+      });
+      const res = await service.listAcrossBusinesses(PERSON, {});
+      expect(res.data.map((r) => r.orderNo)).toEqual(['B-1']);
+      expect(res.total).toBe(1);
+    });
+
+    it('asks each business for the SAME filters the patient chose (search, dates, patient)', async () => {
+      const { service } = build({ tenants: [LAB_A, LAB_B] });
+      const spy = stub(service, {});
+      await service.listAcrossBusinesses(PERSON, {
+        search: 'CBC',
+        dateFrom: '2026-11-01',
+        dateTo: '2026-11-30',
+        patientId: 'p-1',
+      });
+      for (const call of spy.mock.calls) {
+        expect(call[2]).toMatchObject({
+          search: 'CBC',
+          dateFrom: '2026-11-01',
+          dateTo: '2026-11-30',
+          patientId: 'p-1',
+        });
+      }
+    });
+
+    it('survives an absurdly deep page: each business is asked for page x limit rows and the answer is just empty', async () => {
+      const { service } = build({ tenants: [LAB_A, LAB_B] });
+      const spy = stub(service, {
+        'tenant-a': { rows: [row('A-1', '2026-11-01')], total: 1 },
+      });
+      const res = await service.listAcrossBusinesses(PERSON, {
+        page: 1_000_000,
+        limit: 100,
+      });
+      expect(res.data).toEqual([]);
+      expect(res.total).toBe(1);
+      expect(res.page).toBe(1_000_000);
+      expect(spy.mock.calls[0][2]).toMatchObject({
+        page: 1,
+        limit: 100_000_000,
+      });
+    });
+
+    it('lets a failure in one business fail the whole list instead of silently dropping that business', async () => {
+      const { service } = build({ tenants: [LAB_A, LAB_B] });
+      jest
+        .spyOn(service, 'list')
+        .mockImplementation((tenantId: string) =>
+          tenantId === 'tenant-b'
+            ? Promise.reject(new Error('lab database unavailable'))
+            : Promise.resolve({ data: [], total: 0, page: 1, limit: 10 }),
+        );
+      await expect(service.listAcrossBusinesses(PERSON, {})).rejects.toThrow(
+        'lab database unavailable',
+      );
+    });
+  });
+});

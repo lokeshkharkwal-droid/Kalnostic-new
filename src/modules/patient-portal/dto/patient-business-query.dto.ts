@@ -1,4 +1,6 @@
+import { Transform } from 'class-transformer';
 import { IsOptional, IsUUID } from 'class-validator';
+import { lowerCaseId } from '../utils/query-input.util';
 
 /**
  * Query string of the lab-order detail and report PDF routes: which business the
@@ -8,6 +10,7 @@ import { IsOptional, IsUUID } from 'class-validator';
  */
 export class PatientBusinessQueryDto {
   @IsOptional()
+  @Transform(({ value }: { value: unknown }) => lowerCaseId(value))
   @IsUUID()
   tenantId?: string;
 }

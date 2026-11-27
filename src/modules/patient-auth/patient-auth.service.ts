@@ -102,9 +102,17 @@ export class PatientAuthService {
     mustChangePassword: boolean;
     businesses: SelectableBusiness[];
   }> {
+    // Mobile, email, or the generated username (e.g. `PTL-K7H4M2`). Usernames are
+    // stored uppercase and typed in any case, so the match uses the uppercased
+    // value, exact (indexed). Staff usernames are lowercase and never match this.
+    const identifier = dto.identifier.trim();
     const credentials = await this.prisma.personCredentials.findFirst({
       where: {
-        OR: [{ phone: dto.identifier }, { email: dto.identifier }],
+        OR: [
+          { phone: identifier },
+          { email: identifier },
+          { systemUsername: identifier.toUpperCase() },
+        ],
         deletedAt: null,
       },
     });
@@ -488,7 +496,11 @@ export class PatientAuthService {
     middleName: string | null;
     lastName: string | null;
   } | null> {
-    return this.prisma.runWithTenant(tenantId, () =>
+    // `async` + `await` so the (lazy) Prisma query runs INSIDE the tenant scope.
+    // Returning the bare query would hand it to the caller to start later, outside
+    // `runWithTenant`, where no tenant is set: with RLS enforced the row is then
+    // invisible and a valid patient is refused ("not enrolled").
+    return this.prisma.runWithTenant(tenantId, async () =>
       this.prisma.patient.findFirst({
         where: { tenantId, personId, deletedAt: null },
         select: {

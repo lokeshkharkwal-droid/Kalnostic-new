@@ -17,8 +17,8 @@ export interface PatientPortalIdentity {
 
 /**
  * The four home stat tiles. `balanceDue` is whole rupees (Order rollups are Int).
- * `upcomingAppointments` and `reportsReady` follow the "Viewing" selection;
- * `balanceDue` / `billsCount` are always the logged-in person's OWN bills.
+ * All four follow the "Viewing" selection: everyone the person may view (own record
+ * plus linked family) when nothing is selected, else only the selected patient.
  */
 export interface PatientPortalStats {
   upcomingAppointments: number;
@@ -41,6 +41,7 @@ export interface PatientPortalNextAppointment {
   /** Whose appointment it is (matters once family members are included). */
   patientName: string;
   branchName: string | null;
+  /** Not stored yet (decision parked), so always `null`. Never the order's internal staff notes. */
   reason: string | null;
   /** Appointment lifecycle status (e.g. NEW, CONFIRMED) — drives the badge. */
   status: string | null;

@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { PtCategoryModule } from '../pt-category/pt-category.module';
+import { PatientAuthModule } from '../patient-auth/patient-auth.module';
 import { RegistrationSettingsModule } from '../registration-settings/registration-settings.module';
 import { PatientController } from './patient.controller';
 import { MedicalHistoryController } from './medical-history.controller';
@@ -17,7 +18,13 @@ import { PatientService } from './patient.service';
  * within a tenant.
  */
 @Module({
-  imports: [PrismaModule, PtCategoryModule, RegistrationSettingsModule],
+  imports: [
+    PrismaModule,
+    PtCategoryModule,
+    RegistrationSettingsModule,
+    // Gives a freshly added family member her own portal login (PatientCredentialService).
+    PatientAuthModule,
+  ],
   controllers: [
     PatientController,
     MedicalHistoryController,

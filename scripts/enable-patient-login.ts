@@ -1,35 +1,30 @@
 /**
- * Enable Patient Login for every existing registered patient.
+ * Enable Patient Login for existing registered patients — DRY RUN BY DEFAULT.
  *
  * The patient-portal login authenticates against the platform-level
- * `person_credentials` table (keyed to a shared `Person`) — NOT a password column
- * on `patients`. So "give every patient a password" means, per patient:
- *   1. link the patient to a platform `Person` (dedup by phone/email — the same
- *      human registered at multiple labs collapses to ONE identity);
- *   2. create a `PersonCredentials` row with the fixed temp password
- *      `Password@123` (bcrypt cost 12, `isTempPassword` → forced change on first
- *      login);
+ * `person_credentials` table (keyed to a platform `Person`) — NOT a password column
+ * on `patients`. So "give a patient a password" means, per patient:
+ *   1. make sure the patient has a platform `Person`: a patient that already has one
+ *      keeps it; a patient with none gets a NEW, separate `Person` (this script never
+ *      attaches a patient to an existing person by phone or email — decided 2026-11-26);
+ *   2. create a `PersonCredentials` row with the fixed temp password (bcrypt cost 12,
+ *      `isTempPassword` → forced change on first login). The login handle is the first
+ *      free of: the patient's phone, their email, a generated `PTL-` username;
  *   3. record a `PersonTenantEnrollment` (person ↔ tenant) so login can list the
  *      patient's business(es).
  *
- * This reuses the exact, battle-tested staff "Issue Credentials" logic —
- * `PatientCredentialService.ensureLoginCredentials(..., { reset: false })` — so
- * the dedup, bcrypt hashing, enrolment and RLS all behave identically to the
- * per-patient action. Afterwards every patient can sign in with their registered
- * mobile (preferred) or email + `Password@123`.
+ * This reuses `PatientCredentialService.ensureLoginCredentials(..., { reset: false })`,
+ * the same logic as the per-patient staff action.
  *
- * IDEMPOTENT (`reset: false`): a patient that already has credentials keeps their
- * current password untouched; persons/enrolments are reused. Safe to re-run.
- * Patients with no mobile AND no email are skipped (nothing to log in with) and
- * reported.
+ * IDEMPOTENT: a patient that already has credentials keeps their current password.
  *
- * Scope: by default ALL active patients, including family members. Family members
- * are dependents added under a primary account and are usually accessed through
- * the primary's portal, so set `INCLUDE_PATIENT_FAMILY_MEMBERS=false` to enable
- * only primary (non-family) patients.
+ * Scope: by default only primary (non-family) patients. Family members are dependents
+ * added under a primary account; set `INCLUDE_PATIENT_FAMILY_MEMBERS=true` to include
+ * them (each gets a separate identity with a generated username, never the head's).
  *
- * Run:  pnpm backfill:enable-patient-login
- *       INCLUDE_PATIENT_FAMILY_MEMBERS=false pnpm backfill:enable-patient-login
+ * Run (preview only, changes nothing):  pnpm backfill:enable-patient-login
+ * Run (apply):                           pnpm backfill:enable-patient-login -- --apply
+ *       INCLUDE_PATIENT_FAMILY_MEMBERS=true pnpm backfill:enable-patient-login -- --apply
  */
 import { NestFactory } from '@nestjs/core';
 import { Logger } from '@nestjs/common';
@@ -37,12 +32,14 @@ import { Logger } from '@nestjs/common';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { PatientCredentialService } from '../src/modules/patient-auth/patient-credential.service';
-import { PatientHasNoLoginIdentifierException } from '../src/modules/patient-auth/exceptions/patient-auth.exceptions';
 
 const logger = new Logger('EnablePatientLogin');
 
-/** Default: enable everyone; opt out of dependents with the env flag. */
-const INCLUDE_FAMILY = process.env.INCLUDE_PATIENT_FAMILY_MEMBERS !== 'false';
+/** Default: primary patients only; opt IN to dependents with the env flag. */
+const INCLUDE_FAMILY = process.env.INCLUDE_PATIENT_FAMILY_MEMBERS === 'true';
+
+/** Nothing is written unless `--apply` is passed. */
+const APPLY = process.argv.includes('--apply');
 
 /** Stored on the enrolment's `enrolledBy` (no FK; audit marker only). */
 const BACKFILL_ACTOR = 'patient-login-backfill';
@@ -60,33 +57,51 @@ async function main(): Promise<void> {
       select: { id: true, name: true },
     });
     logger.log(
-      `Enabling patient login across ${tenants.length} tenants ` +
+      `${APPLY ? 'APPLYING' : 'DRY RUN (nothing will be written; pass --apply)'}: ` +
+        `patient login across ${tenants.length} tenants ` +
         `(family members ${INCLUDE_FAMILY ? 'INCLUDED' : 'EXCLUDED'})…`,
     );
 
     let scanned = 0;
-    let newlyEnabled = 0; // fresh temp password set
+    let newlyEnabled = 0; // apply: fresh temp password set
     let alreadyHad = 0; // credentials already existed — password kept
-    let skipped = 0; // no mobile/email — cannot log in
+    let wouldNewIdentity = 0; // dry run: patient with no identity -> new separate identity
+    let wouldCreateLogin = 0; // dry run: identity exists, no login yet
     let errors = 0;
 
     for (const tenant of tenants) {
       // `patients` is RLS-scoped — read each tenant's rows under its tenant
       // context. Credential/person/enrolment writes happen inside the service's
       // own `withTenant` transaction.
-      const patients = await prisma.runWithTenant(tenant.id, () =>
+      const patients = await prisma.runWithTenant(tenant.id, async () =>
         prisma.patient.findMany({
           where: {
             tenantId: tenant.id,
             deletedAt: null,
             ...(INCLUDE_FAMILY ? {} : { isFamilyMember: false }),
           },
-          select: { id: true },
+          select: { id: true, personId: true },
         }),
       );
 
       for (const patient of patients) {
         scanned++;
+
+        if (!APPLY) {
+          // Read-only classification, no writes.
+          if (!patient.personId) {
+            wouldNewIdentity++;
+            continue;
+          }
+          const login = await prisma.personCredentials.findUnique({
+            where: { personId: patient.personId },
+            select: { id: true },
+          });
+          if (login) alreadyHad++;
+          else wouldCreateLogin++;
+          continue;
+        }
+
         try {
           const result = await credentials.ensureLoginCredentials(
             tenant.id,
@@ -97,25 +112,29 @@ async function main(): Promise<void> {
           if (result.credentialsAlreadyExisted) alreadyHad++;
           else newlyEnabled++;
         } catch (err) {
-          if (err instanceof PatientHasNoLoginIdentifierException) {
-            skipped++;
-          } else {
-            errors++;
-            logger.error(
-              `Failed for patient ${patient.id} (tenant ${tenant.id}): ` +
-                (err instanceof Error ? err.message : String(err)),
-            );
-          }
+          errors++;
+          logger.error(
+            `Failed for patient ${patient.id} (tenant ${tenant.id}): ` +
+              (err instanceof Error ? err.message : String(err)),
+          );
         }
       }
     }
 
-    logger.log(
-      `Done. Scanned ${scanned} patients — ${newlyEnabled} newly enabled, ` +
-        `${alreadyHad} already had credentials, ${skipped} skipped (no ` +
-        `mobile/email), ${errors} errors. Temp password: Password@123 ` +
-        `(forced change on first login).`,
-    );
+    if (APPLY) {
+      logger.log(
+        `Done. Scanned ${scanned} patients — ${newlyEnabled} newly enabled, ` +
+          `${alreadyHad} already had credentials, ${errors} errors. ` +
+          `Temp password: the shared patient temp password (forced change on first login).`,
+      );
+    } else {
+      logger.log(
+        `DRY RUN result. Scanned ${scanned} patients — would give a NEW separate identity ` +
+          `and login to ${wouldNewIdentity} patients with no identity, would create a ` +
+          `login for ${wouldCreateLogin} patients that have an identity but no login, ` +
+          `${alreadyHad} already have a login. Re-run with --apply to make these changes.`,
+      );
+    }
     if (errors > 0) process.exitCode = 1;
   } finally {
     await app.close();

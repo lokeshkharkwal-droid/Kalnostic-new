@@ -3,6 +3,7 @@ import { ExternalIdFormat } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PtCategoryService } from '../pt-category/pt-category.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
+import { PatientCredentialService } from '../patient-auth/patient-credential.service';
 import { PatientService } from './patient.service';
 import { CreatePatientDto } from './dto/create-patient.dto';
 import { PatientUmIdRequiredException } from './exceptions/patient.exceptions';
@@ -42,6 +43,11 @@ describe('PatientService.findAllForTenant scoping', () => {
       {} as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
       {} as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   });
 
@@ -269,6 +275,11 @@ describe('PatientService.findAllForTenant — family-aware search', () => {
       {} as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
       {} as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   });
 
@@ -436,6 +447,11 @@ describe('PatientService.remove — family links', () => {
       {} as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
       {} as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
 
     await service.remove('A', 't1');
@@ -498,6 +514,11 @@ describe('PatientService.create — manual UMID branch', () => {
       {} as unknown as PtCategoryService,
       externalIdServiceMock as unknown as ExternalIdService,
       {} as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   });
 
@@ -572,6 +593,11 @@ describe('PatientService medical-history symptoms', () => {
       {} as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
       {} as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   });
 

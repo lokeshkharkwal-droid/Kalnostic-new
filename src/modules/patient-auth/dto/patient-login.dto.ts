@@ -6,7 +6,7 @@ import { IsNotEmpty, IsString, MaxLength } from 'class-validator';
  * ("login then pick business").
  */
 export class PatientLoginDto {
-  /** Registered mobile or email (resolved in precedence order phone → email). */
+  /** Registered mobile, email, or generated username like `PTL-K7H4M2` (any case). */
   @IsString()
   @IsNotEmpty()
   @MaxLength(255)

@@ -3,6 +3,7 @@ import { AgeType, ExternalIdFormat } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PtCategoryService } from '../pt-category/pt-category.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
+import { PatientCredentialService } from '../patient-auth/patient-credential.service';
 import { PatientService } from './patient.service';
 
 /**
@@ -61,6 +62,11 @@ describe('PatientService — an age typed without a date of birth', () => {
         getConfiguredFormat: jest.fn().mockResolvedValue(ExternalIdFormat.NONE),
       } as unknown as ExternalIdService,
       { emitAsync: jest.fn() } as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   };
 

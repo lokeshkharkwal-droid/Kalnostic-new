@@ -101,8 +101,24 @@ export class PatientPasswordChangeRequiredException extends KaltrosException {
 }
 
 /**
- * 422 — cannot enable login because the patient has no usable identifier
- * (no mobile and no email to log in with).
+ * 409 — a new patient identity could not be created because its phone, email or
+ * generated username was taken by another identity at the same moment. Nothing was
+ * written; the staff action can simply be repeated.
+ */
+export class PatientLoginIdentityConflictException extends KaltrosException {
+  constructor(patientId: string) {
+    super(
+      'PATIENT_LOGIN_IDENTITY_CONFLICT',
+      'The login could not be created because its identifier was just taken. Please try again.',
+      { patientId },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 422 — kept for backward compatibility. A patient with no usable identifier now
+ * gets a generated username instead, so the credential service no longer throws it.
  */
 export class PatientHasNoLoginIdentifierException extends KaltrosException {
   constructor(patientId: string) {

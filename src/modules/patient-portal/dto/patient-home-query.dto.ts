@@ -1,4 +1,6 @@
+import { Transform } from 'class-transformer';
 import { IsOptional, IsUUID } from 'class-validator';
+import { lowerCaseId } from '../utils/query-input.util';
 
 /** Query string of `GET /patient-portal/home`. */
 export class PatientHomeQueryDto {
@@ -8,6 +10,7 @@ export class PatientHomeQueryDto {
    * it gives an empty summary, never somebody else's records.
    */
   @IsOptional()
+  @Transform(({ value }: { value: unknown }) => lowerCaseId(value))
   @IsUUID()
   patientId?: string;
 }

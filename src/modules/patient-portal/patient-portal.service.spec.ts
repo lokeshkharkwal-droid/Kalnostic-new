@@ -489,18 +489,34 @@ describe('PatientPortalService.getHome', () => {
       expect(home.stats.upcomingAppointments).toBe(0);
     });
 
-    it("keeps the balance as the person's OWN bills in every business, whatever is selected", async () => {
+    it('follows the Viewing selection: the balance covers exactly the selected people', async () => {
       const { service, prisma } = build(
         single({
           scopedIds: [DAUGHTER_A],
-          balance: { sum: 1340, bills: 5 },
+          balance: { sum: 250, bills: 1 },
         }),
       );
       const home = await service.getHome(PERSON, DAUGHTER_A);
       expect(at(prisma.order.aggregate, 'where.patientId')).toEqual({
-        in: [SELF_A],
+        in: [DAUGHTER_A],
       });
-      expect(home.stats.balanceDue).toBe(1340);
+      expect(at(prisma.order.count, 'where.patientId', 0)).toBeDefined();
+      expect(home.stats.balanceDue).toBe(250);
+      expect(home.stats.billsCount).toBe(1);
+    });
+
+    it('with nobody selected, the balance covers the person and every linked family member', async () => {
+      const { service, prisma } = build(
+        single({
+          scopedIds: [SELF_A, DAUGHTER_A],
+          balance: { sum: 1590, bills: 6 },
+        }),
+      );
+      const home = await service.getHome(PERSON);
+      expect(at(prisma.order.aggregate, 'where.patientId')).toEqual({
+        in: [SELF_A, DAUGHTER_A],
+      });
+      expect(home.stats.balanceDue).toBe(1590);
     });
 
     it('treats a null balance sum as 0', async () => {
@@ -613,7 +629,7 @@ describe('PatientPortalService.getHome', () => {
   });
 
   describe('Upcoming and Next appointment', () => {
-    it('counts appointments from the start of TODAY on the business clock', async () => {
+    it('counts upcoming appointments by the appointment TIME (now), not by the day', async () => {
       const { service, prisma } = build(single({ upcoming: 2 }));
       const home = await service.getHome(PERSON);
       expect(home.stats.upcomingAppointments).toBe(2);
@@ -622,24 +638,35 @@ describe('PatientPortalService.getHome', () => {
           (c[0] as { where?: { status?: unknown } }).where?.status ===
           OrderStatus.APPOINTMENT,
       );
-      // 15 Nov 00:00 India = 14 Nov 18:30 UTC.
-      expect(
-        (
-          at(prisma.order.count, 'where.appointmentAt.gte', idx) as Date
-        ).toISOString(),
-      ).toBe('2026-11-14T18:30:00.000Z');
+      const where = (prisma.order.count.mock.calls[idx] as unknown[])[0] as {
+        where: { OR: Array<{ appointmentAt?: { gte: Date } }> };
+      };
+      // The fake clock is 15 Nov 10:00 UTC: a time-of-day rule, never midnight.
+      expect(where.where.OR[0]?.appointmentAt?.gte.toISOString()).toBe(
+        '2026-11-15T10:00:00.000Z',
+      );
     });
 
-    it('leaves out completed, cancelled and rescheduled appointments', async () => {
+    it('uses the shared Upcoming rule: New and Confirmed while ahead, Checked-in and In-progress until Completed', async () => {
       const { service, prisma } = build(single());
       await service.getHome(PERSON);
-      expect(
-        at(prisma.order.findFirst, 'where.appointment.status.notIn'),
-      ).toEqual([
-        AppointmentStatus.COMPLETED,
-        AppointmentStatus.CANCELLED,
-        AppointmentStatus.RESCHEDULED,
+      const where = (prisma.order.findFirst.mock.calls[0] as unknown[])[0] as {
+        where: {
+          OR: Array<{
+            appointment: { status: { in: AppointmentStatus[] } };
+            appointmentAt?: { gte: Date };
+          }>;
+        };
+      };
+      expect(where.where.OR[0]?.appointment.status.in).toEqual([
+        AppointmentStatus.NEW,
+        AppointmentStatus.CONFIRMED,
       ]);
+      expect(where.where.OR[1]?.appointment.status.in).toEqual([
+        AppointmentStatus.CHECKED_IN,
+        AppointmentStatus.IN_PROGRESS,
+      ]);
+      expect(where.where.OR[1]?.appointmentAt).toBeUndefined();
     });
 
     it('returns no next appointment when there is none', async () => {
@@ -657,7 +684,8 @@ describe('PatientPortalService.getHome', () => {
             orderCode: 'APT-1',
             appointmentAt: new Date('2026-11-16T11:30:00.000Z'),
             appointmentType: AppointmentType.OPD,
-            orderNotes: 'test',
+            // An internal staff note: it must NOT reach the patient as a "reason".
+            orderNotes: 'call the patient before the visit',
             branchId: 'branch-9',
             branch: { name: 'OPD Branch' },
             patient: {
@@ -687,7 +715,7 @@ describe('PatientPortalService.getHome', () => {
         doctorSpeciality: 'Dentist',
         patientName: 'Riya Sharma',
         branchName: 'OPD Branch',
-        reason: 'test',
+        reason: null,
         status: AppointmentStatus.NEW,
         cancellationCutoffHours: 6,
         tenantId: ALPHA,
@@ -780,5 +808,189 @@ describe('PatientPortalService.getViewablePatientsAcrossBusinesses', () => {
     expect(await service.getViewablePatientsAcrossBusinesses(PERSON)).toEqual(
       [],
     );
+  });
+});
+
+describe('PatientPortalService.getHome: edge cases', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-11-15T10:00:00.000Z'));
+  });
+  afterEach(() => jest.useRealTimers());
+
+  const two = (): Record<string, TenantData> => ({
+    [ALPHA]: { name: 'Alpha Lab', ownIds: [SELF_A], scopedIds: [SELF_A] },
+    [BETA]: { name: 'Beta Lab', ownIds: [SELF_B], scopedIds: [SELF_B] },
+  });
+
+  it('breaks a tie between reports published at the same instant by id, the same way every time', async () => {
+    const when = '2026-11-16T10:00:00.000Z';
+    const data = two();
+    data[ALPHA].reports = [
+      reportRow({ id: 'z-report', publishedAt: new Date(when) }, { id: 'oz' }),
+      reportRow({ id: 'a-report', publishedAt: new Date(when) }, { id: 'oa' }),
+    ];
+    data[BETA].reports = [
+      reportRow({ id: 'm-report', publishedAt: new Date(when) }, { id: 'om' }),
+    ];
+    const first = await build(data).service.getHome(PERSON);
+    const second = await build(data).service.getHome(PERSON);
+    expect(first.reportsReady.map((r) => r.id)).toEqual([
+      'a-report',
+      'm-report',
+      'z-report',
+    ]);
+    expect(second.reportsReady.map((r) => r.id)).toEqual(
+      first.reportsReady.map((r) => r.id),
+    );
+  });
+
+  it('breaks a tie between appointments at the same time by the lab order (alphabetical)', async () => {
+    const same = new Date('2026-11-20T10:00:00.000Z');
+    const appt = (code: string) => ({
+      orderCode: code,
+      appointmentAt: same,
+      appointmentType: AppointmentType.DIAGNOSTIC,
+      orderNotes: null,
+      branchId: 'b1',
+      branch: { name: 'B' },
+      patient: {
+        salutation: null,
+        firstName: 'Amit',
+        middleName: null,
+        lastName: null,
+      },
+      appointment: { status: AppointmentStatus.NEW },
+      opd: null,
+    });
+    const data = two();
+    data[ALPHA].nextAppointment = appt('APT-ALPHA');
+    data[BETA].nextAppointment = appt('APT-BETA');
+    const home = await build(data).service.getHome(PERSON);
+    expect(home.nextAppointment?.orderCode).toBe('APT-ALPHA');
+  });
+
+  it('fails the WHOLE page, loudly, when one business cannot be read (it never shows a partial balance as if it were complete)', async () => {
+    const { service, prisma } = build(two());
+    prisma.order.aggregate.mockImplementation((args: unknown) =>
+      (args as { where: { tenantId: string } }).where.tenantId === BETA
+        ? Promise.reject(new Error('lab database unavailable'))
+        : Promise.resolve({ _sum: { balanceAmount: 100 } }),
+    );
+    await expect(service.getHome(PERSON)).rejects.toThrow(
+      'lab database unavailable',
+    );
+  });
+
+  it('does not query a business that is no longer in the tenants table (deleted)', async () => {
+    const { service, prisma } = build(two());
+    // the enrolment rows still name both, but the tenants table now has only Alpha
+    prisma.tenant.findMany.mockResolvedValue([
+      { id: ALPHA, name: 'Alpha Lab' },
+    ]);
+    const home = await service.getHome(PERSON);
+    expect(prisma.runWithTenant.mock.calls.map((c: unknown[]) => c[0])).toEqual(
+      [ALPHA],
+    );
+    expect(home.patient.tenantName).toBe('Alpha Lab');
+  });
+
+  describe('names', () => {
+    it('trims the first name', async () => {
+      const { service } = build(single(), {
+        person: { ...personRow, firstName: '  Amit  ' },
+      });
+      expect((await service.getHome(PERSON)).patient.firstName).toBe('Amit');
+    });
+
+    it('copes with a person who has only a first name', async () => {
+      const { service } = build(single(), {
+        person: { ...personRow, salutation: null, lastName: null },
+      });
+      const home = await service.getHome(PERSON);
+      expect(home.patient.name).toBe('Amit');
+      expect(home.patient.initials).toBe('A');
+    });
+
+    it('gives an empty first name (and no initials) rather than failing when the name is blank', async () => {
+      const { service } = build(single(), {
+        person: {
+          ...personRow,
+          salutation: null,
+          firstName: '   ',
+          lastName: null,
+        },
+      });
+      const home = await service.getHome(PERSON);
+      expect(home.patient.firstName).toBe('');
+      expect(home.patient.initials).toBe('');
+      expect(home.patient.name).toBe('');
+    });
+
+    it('handles non-Latin names and emoji', async () => {
+      const { service } = build(single(), {
+        person: {
+          ...personRow,
+          salutation: null,
+          firstName: 'अमित',
+          lastName: 'शर्मा',
+        },
+      });
+      const home = await service.getHome(PERSON);
+      expect(home.patient.name).toBe('अमित शर्मा');
+      expect(home.patient.firstName).toBe('अमित');
+    });
+  });
+
+  describe('thin data', () => {
+    it('keeps a next appointment that has no branch, no doctor and no status', async () => {
+      const { service, settings } = build(
+        single({
+          nextAppointment: {
+            orderCode: 'APT-9',
+            appointmentAt: new Date('2026-11-20T10:00:00.000Z'),
+            appointmentType: null,
+            orderNotes: null,
+            branchId: null,
+            branch: null,
+            patient: null,
+            appointment: null,
+            opd: null,
+          },
+        }),
+      );
+      const home = await service.getHome(PERSON);
+      expect(home.nextAppointment).toMatchObject({
+        branchName: null,
+        patientName: '',
+        status: null,
+        appointmentType: null,
+        cancellationCutoffHours: null,
+      });
+      expect(settings.resolve).not.toHaveBeenCalled();
+    });
+
+    it('keeps a report whose order has no branch', async () => {
+      const { service } = build(
+        single({ reports: [reportRow({}, { branch: null })] }),
+      );
+      const home = await service.getHome(PERSON);
+      expect(home.reportsReady[0]).toMatchObject({
+        branchName: null,
+        branchCity: null,
+      });
+    });
+
+    it('a person registered in a business but with no reports, bills or appointments gets zeros', async () => {
+      const { service } = build(single());
+      const home = await service.getHome(PERSON);
+      expect(home.stats).toEqual({
+        upcomingAppointments: 0,
+        reportsReady: 0,
+        unreadMessages: null,
+        balanceDue: 0,
+        billsCount: 0,
+      });
+    });
   });
 });

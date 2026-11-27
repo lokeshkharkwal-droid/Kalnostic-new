@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
@@ -19,6 +19,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { PtCategoryService } from '../pt-category/pt-category.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
+import { PatientCredentialService } from '../patient-auth/patient-credential.service';
 import { CreatePatientDto } from './dto/create-patient.dto';
 import { UpdatePatientDto } from './dto/update-patient.dto';
 import { UpdatePatientNotificationPreferencesDto } from './dto/update-patient-notification-preferences.dto';
@@ -33,6 +34,7 @@ import { CreatePatientDocumentDto } from './dto/create-patient-document.dto';
 import { UpdatePatientDocumentDto } from './dto/update-patient-document.dto';
 import {
   CrossTenantLookupResult,
+  FamilyMemberPortalLogin,
   FamilyMemberResult,
   FamilyMemberSummary,
   PatientWithFamily,
@@ -115,6 +117,8 @@ const FAMILY_MEMBER_SELECT = {
 const FAMILY_LINK_PERSON_SELECT = {
   ...FAMILY_MEMBER_SELECT,
   gender: true,
+  /** Internal: used to look up the member's own portal username, never returned as is. */
+  personId: true,
 } as const;
 
 /**
@@ -223,6 +227,7 @@ function summarizeFamilyPerson(
   linkId: string,
   relationship: Relationship,
   person: FamilyLinkPerson,
+  portalUsername?: string | null,
 ): FamilyMemberSummary {
   return {
     linkId,
@@ -235,6 +240,8 @@ function summarizeFamilyPerson(
       ageType: person.ageType,
       mobile: person.mobile,
       umId: person.umId,
+      // Only the family-card endpoint passes it, so other responses keep their shape.
+      ...(portalUsername !== undefined ? { portalUsername } : {}),
     },
   };
 }
@@ -292,11 +299,14 @@ export type PatientLabDocument = {
  */
 @Injectable()
 export class PatientService {
+  private readonly logger = new Logger(PatientService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly ptCategoryService: PtCategoryService,
     private readonly externalIdService: ExternalIdService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly patientCredentialService: PatientCredentialService,
   ) {}
 
   /**
@@ -1913,8 +1923,9 @@ export class PatientService {
     const anchor = await this.ensurePatient(patientId, tenantId);
     // The member's age is in years; save the date of birth it implies (today minus the age).
     const birthDate = await this.dobFromTypedAge(tenantId, dto.age, null);
+    let created: { link: PatientFamilyLink; member: Patient };
     try {
-      return await this.prisma.withTenant(tenantId, async (tx) => {
+      created = await this.prisma.withTenant(tenantId, async (tx) => {
         const member = await tx.patient.create({
           data: {
             firstName: dto.name,
@@ -1948,6 +1959,46 @@ export class PatientService {
       });
     } catch (e) {
       this.rethrowPatientWriteConflict(e, dto.mobile, dto.umId ?? null);
+    }
+    const portalLogin = await this.createFamilyMemberLogin(
+      tenantId,
+      created.member.id,
+      ctx.actorId ?? null,
+    );
+    return { ...created, portalLogin };
+  }
+
+  /**
+   * Give a freshly added family member her OWN portal login (decided 2026-11-26): a
+   * new platform identity with no phone and no email, a generated `PTL-` username, the
+   * shared temporary password, and the lab enrolment. Runs after the member and link
+   * are committed, through the credential service's explicit path, which never
+   * attaches her to the head's identity (her row carries the head's phone). Never
+   * throws: if it fails the member and link stay saved and `null` is returned so the
+   * caller can tell staff to enable the login again.
+   * @param tenantId tenant scope
+   * @param memberId the new family member's patient id
+   * @param actorId the acting staff person, or `null`
+   * @returns the member's username, or `null` when the login could not be created
+   */
+  private async createFamilyMemberLogin(
+    tenantId: string,
+    memberId: string,
+    actorId: string | null,
+  ): Promise<FamilyMemberPortalLogin | null> {
+    try {
+      const result = await this.patientCredentialService.ensureLoginCredentials(
+        tenantId,
+        memberId,
+        actorId ?? 'family-member-add',
+        { reset: false },
+      );
+      return { username: result.loginIdentifier };
+    } catch (e) {
+      this.logger.warn(
+        `Family member ${memberId} saved without a portal login: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return null;
     }
   }
 
@@ -2035,16 +2086,50 @@ export class PatientService {
         member: { select: FAMILY_LINK_PERSON_SELECT },
       },
     });
+    // The related people's own portal usernames, for the family card (generated
+    // `PTL-` usernames only; a person who logs in with a phone or email has none).
+    // `person_credentials` is a platform table, so no tenant context is needed.
+    const relatedPersonIds = [
+      ...new Set(
+        links
+          .map(
+            (l) => (l.patientId === patientId ? l.member : l.patient).personId,
+          )
+          .filter((id): id is string => !!id),
+      ),
+    ];
+    const logins = relatedPersonIds.length
+      ? await this.prisma.personCredentials.findMany({
+          where: {
+            personId: { in: relatedPersonIds },
+            isSystemGeneratedUsername: true,
+            deletedAt: null,
+          },
+          select: { personId: true, systemUsername: true },
+        })
+      : [];
+    const usernameByPerson = new Map(
+      logins.map((c) => [c.personId, c.systemUsername]),
+    );
+    const usernameOf = (personId: string | null): string | null =>
+      (personId ? usernameByPerson.get(personId) : null) ?? null;
+
     return links.map((l) =>
       l.patientId === patientId
         ? // this patient is the anchor → the member is the related person
-          summarizeFamilyPerson(l.id, l.relationship, l.member)
+          summarizeFamilyPerson(
+            l.id,
+            l.relationship,
+            l.member,
+            usernameOf(l.member.personId),
+          )
         : // this patient is the member → the anchor is the related person, shown
           // with the inverse relationship (using the anchor's gender)
           summarizeFamilyPerson(
             l.id,
             inverseRelationship(l.relationship, l.patient.gender),
             l.patient,
+            usernameOf(l.patient.personId),
           ),
     );
   }

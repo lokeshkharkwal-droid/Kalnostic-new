@@ -1,10 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import {
-  AppointmentStatus,
-  LabReportStatus,
-  OrderStatus,
-  Prisma,
-} from '@prisma/client';
+import { LabReportStatus, OrderStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotFoundException } from '../../common/exceptions/kaltros.exception';
 import { AppointmentSettingsService } from '../appointment-settings/appointment-settings.service';
@@ -18,14 +13,11 @@ import type {
 import type { PatientViewablePatientInBusiness } from './entities/patient-lab-order.entity';
 import { PatientScopeService } from './patient-scope.service';
 import { composePatientName } from './utils/compose-patient-name.util';
-import { startOfDayInZone, startOfMonthInZone } from './utils/zoned-date.util';
-
-/** Appointment statuses that are no longer "upcoming". */
-const TERMINAL_APPOINTMENT_STATUSES: AppointmentStatus[] = [
-  AppointmentStatus.COMPLETED,
-  AppointmentStatus.CANCELLED,
-  AppointmentStatus.RESCHEDULED,
-];
+import {
+  appointmentBaseWhere,
+  appointmentTabWhere,
+} from './utils/appointment-rules.util';
+import { startOfMonthInZone } from './utils/zoned-date.util';
 
 /** Order statuses that carry a real (billable) balance. */
 const BILLABLE_ORDER_STATUSES: OrderStatus[] = [
@@ -300,21 +292,15 @@ export class PatientPortalService {
         ),
         this.tenantService.getLocale(tenantId),
       ]);
-      const startOfToday = startOfDayInZone(now, locale.timezone);
       const [upcoming, next, reports, balance] = await Promise.all([
-        this.countUpcomingAppointments(tenantId, scopedIds, startOfToday),
-        this.findNextAppointment(
-          tenant,
-          scopedIds,
-          startOfToday,
-          locale.timezone,
-        ),
+        this.countUpcomingAppointments(tenantId, scopedIds, now),
+        this.findNextAppointment(tenant, scopedIds, now, locale.timezone),
         this.findReadyReports(
           tenant,
           scopedIds,
           startOfMonthInZone(now, locale.timezone),
         ),
-        this.computeBalance(tenantId, ownIds),
+        this.computeBalance(tenantId, scopedIds),
       ]);
       return { upcoming, next, reports, balance };
     });
@@ -331,23 +317,19 @@ export class PatientPortalService {
   }
 
   /**
-   * Count the patients' upcoming (non-terminal, today-or-later) appointments,
-   * across every branch (filtered by patient ids, not by branch).
-   * @param startOfToday midnight today on the business's clock
+   * Count the patients' upcoming appointments (the same rule as the Appointments
+   * page's Upcoming tab), across every branch (filtered by patient ids, not by branch).
+   * @param now the current instant
    */
   private countUpcomingAppointments(
     tenantId: string,
     patientIds: string[],
-    startOfToday: Date,
+    now: Date,
   ): Promise<number> {
     return this.prisma.order.count({
       where: {
-        tenantId,
-        patientId: { in: patientIds },
-        deletedAt: null,
-        status: OrderStatus.APPOINTMENT,
-        appointmentAt: { gte: startOfToday },
-        appointment: { status: { notIn: TERMINAL_APPOINTMENT_STATUSES } },
+        ...appointmentBaseWhere(tenantId, patientIds),
+        ...appointmentTabWhere('upcoming', now),
       },
     });
   }
@@ -356,31 +338,26 @@ export class PatientPortalService {
    * The business's next upcoming appointment (across its branches) with doctor,
    * speciality, patient and branch. The branch name is shown for context only —
    * it never filters.
-   * @param startOfToday midnight today on the business's clock
+   * @param now the current instant (upcoming = by appointment time, not by day)
    * @param timeZone the business's clock, handed to the screen
    */
   private async findNextAppointment(
     tenant: EnrolledTenant,
     patientIds: string[],
-    startOfToday: Date,
+    now: Date,
     timeZone: string,
   ): Promise<PatientPortalNextAppointment | null> {
     const { tenantId } = tenant;
     const order = await this.prisma.order.findFirst({
       where: {
-        tenantId,
-        patientId: { in: patientIds },
-        deletedAt: null,
-        status: OrderStatus.APPOINTMENT,
-        appointmentAt: { gte: startOfToday },
-        appointment: { status: { notIn: TERMINAL_APPOINTMENT_STATUSES } },
+        ...appointmentBaseWhere(tenantId, patientIds),
+        ...appointmentTabWhere('upcoming', now),
       },
       orderBy: { appointmentAt: 'asc' },
       select: {
         orderCode: true,
         appointmentAt: true,
         appointmentType: true,
-        orderNotes: true,
         branchId: true,
         branch: { select: { name: true } },
         patient: {
@@ -426,7 +403,9 @@ export class PatientPortalService {
       doctorSpeciality: doc?.category?.name ?? null,
       patientName: order.patient ? composePatientName(order.patient) : '',
       branchName: order.branch?.name ?? null,
-      reason: order.orderNotes ?? null,
+      // Always null for now: the order's staff notes are internal and must never be shown
+      // to a patient as a "reason". Where the real reason for visit is stored is still undecided.
+      reason: null,
       status: order.appointment?.status ?? null,
       cancellationCutoffHours: settings?.cancellationCutoffHours ?? null,
       tenantId,

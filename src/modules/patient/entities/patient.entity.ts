@@ -45,13 +45,33 @@ export interface FamilyMemberSummary {
     ageType: AgeType | null;
     mobile: string | null;
     umId: string | null;
+    /**
+     * The member's own patient-portal username (e.g. `PTL-K7H4M2`), or `null` when
+     * she has none. Present only on `GET /patients/:patientId/family-members` (the
+     * family card), never on the search or list responses.
+     */
+    portalUsername?: string | null;
   };
 }
 
-/** The created family link together with the newly created member patient. */
+/**
+ * The family member's own portal login created together with her (decided
+ * 2026-11-26). Only the username is returned; she signs in with it and the shared
+ * temporary password, and is made to change that at first login.
+ */
+export interface FamilyMemberPortalLogin {
+  username: string;
+}
+
+/**
+ * The created family link together with the newly created member patient and her
+ * own portal login. `portalLogin` is `null` when the login could not be created
+ * (the member and link are saved anyway; staff can enable it again).
+ */
 export interface FamilyMemberResult {
   link: PatientFamilyLink;
   member: Patient;
+  portalLogin: FamilyMemberPortalLogin | null;
 }
 
 /** A patient list row optionally carrying its active family members. */

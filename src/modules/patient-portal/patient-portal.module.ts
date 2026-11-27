@@ -6,6 +6,8 @@ import { OrderModule } from '../order/order.module';
 import { PatientAuthModule } from '../patient-auth/patient-auth.module';
 import { PdfReportTemplateModule } from '../pdf-report-template/pdf-report-template.module';
 import { TenantModule } from '../tenant/tenant.module';
+import { PatientAppointmentsController } from './patient-appointments.controller';
+import { PatientAppointmentsService } from './patient-appointments.service';
 import { PatientBillingController } from './patient-billing.controller';
 import { PatientBillingService } from './patient-billing.service';
 import { PatientLabOrdersController } from './patient-lab-orders.controller';
@@ -40,6 +42,7 @@ import { PatientTransactionService } from './patient-transaction.service';
   controllers: [
     PatientPortalController,
     PatientLabOrdersController,
+    PatientAppointmentsController,
     PatientBillingController,
     PatientTransactionController,
   ],
@@ -47,6 +50,7 @@ import { PatientTransactionService } from './patient-transaction.service';
     PatientPortalService,
     PatientScopeService,
     PatientLabOrdersService,
+    PatientAppointmentsService,
     PatientBillingService,
     PatientTransactionService,
   ],
