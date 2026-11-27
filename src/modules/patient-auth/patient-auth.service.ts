@@ -483,7 +483,7 @@ export class PatientAuthService {
 
   /**
    * Fetch the patient's row within a specific tenant under that tenant's RLS
-   * context (`runWithTenant`), so the scoped read resolves its row-level policy.
+   * context (`withTenant`), so the scoped read resolves its row-level policy.
    */
   private resolvePatientInTenant(
     tenantId: string,
@@ -496,12 +496,11 @@ export class PatientAuthService {
     middleName: string | null;
     lastName: string | null;
   } | null> {
-    // `async` + `await` so the (lazy) Prisma query runs INSIDE the tenant scope.
-    // Returning the bare query would hand it to the caller to start later, outside
-    // `runWithTenant`, where no tenant is set: with RLS enforced the row is then
-    // invisible and a valid patient is refused ("not enrolled").
-    return this.prisma.runWithTenant(tenantId, async () =>
-      this.prisma.patient.findFirst({
+    // The read runs inside `withTenant`'s transaction, which sets the lab for RLS
+    // before the query starts. A bare lazy query would run outside the tenant scope,
+    // where RLS hides the row and a valid patient is refused ("not enrolled").
+    return this.prisma.withTenant(tenantId, (tx) =>
+      tx.patient.findFirst({
         where: { tenantId, personId, deletedAt: null },
         select: {
           id: true,
