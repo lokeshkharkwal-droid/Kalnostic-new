@@ -20,7 +20,8 @@
  *
  * Scope: by default only primary (non-family) patients. Family members are dependents
  * added under a primary account; set `INCLUDE_PATIENT_FAMILY_MEMBERS=true` to include
- * them (each gets a separate identity with a generated username, never the head's).
+ * them (each gets a separate identity, never the head's: a generated username, or her
+ * own phone when it is valid, differs from her head's and no one else holds it).
  *
  * Run (preview only, changes nothing):  pnpm backfill:enable-patient-login
  * Run (apply):                           pnpm backfill:enable-patient-login -- --apply

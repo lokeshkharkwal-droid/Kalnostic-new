@@ -51,6 +51,29 @@ docs {
   **Delete Patient**.)
 
   `tenantId`/`branchId` are never accepted. A duplicate active `mobile` in the
-  tenant → 409 `PATIENT_MOBILE_CONFLICT`. 404 `PATIENT_NOT_FOUND` if
-  missing/other tenant.
+  tenant → 409 `PATIENT_MOBILE_CONFLICT`, however the number is written
+  (`98765 43210`, `98765-43210`, `+9198765…` count as the same number as `9876543210`;
+  family members, who share a household number, are exempt). An `email` that belongs to
+  ANOTHER person (any lab, any letter case) → 409 `PATIENT_EMAIL_CONFLICT`, like
+  registration (family members are exempt; her own email, or only a change of its letter
+  case, is fine). 404 `PATIENT_NOT_FOUND` if missing/other tenant.
+
+  **Portal login number:** when `mobile` really changes (a re-save of the same
+  number is ignored) and the new number is a valid mobile, the patient's portal login
+  number follows it, but only if she is the sole holder of her platform identity (no
+  other patient on it in this lab, not enrolled in another lab, not a staff member's
+  identity, not created by another lab), her identity phone was her old number, and
+  no other identity or login holds the new number. Otherwise only the patient record
+  changes and she keeps logging in with her old number (nothing is merged, no error).
+  The response is unchanged and the edit is never blocked by this. Two edits at the
+  same moment cannot split the identity and the login: the identity phone is only
+  overwritten while it still holds the old number.
+
+  **Portal login email:** when `email` really changes (not just its letter case) and she
+  had an email before, her login email follows it under the same safety rules as the
+  number: she is the sole holder of her identity, the identity's email was her old
+  email, it is not a staff member's or another lab's identity, and no other identity or
+  login holds the new address (any letter case). Otherwise only the patient record
+  changes and her login email stays as it was (no error). Her phone login is never
+  affected by an email edit.
 }

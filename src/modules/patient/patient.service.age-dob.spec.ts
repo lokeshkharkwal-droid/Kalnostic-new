@@ -18,8 +18,8 @@ describe('PatientService — an age typed without a date of birth', () => {
     d instanceof Date ? d.toISOString().slice(0, 10) : d;
 
   let tx: {
-    patient: { create: jest.Mock };
-    patientFamilyLink: { create: jest.Mock };
+    patient: { create: jest.Mock; updateMany: jest.Mock };
+    patientFamilyLink: { create: jest.Mock; findFirst: jest.Mock };
     person: { create: jest.Mock };
     medicalHistory: { createMany: jest.Mock; findMany: jest.Mock };
   };
@@ -34,8 +34,14 @@ describe('PatientService — an age typed without a date of birth', () => {
 
   const build = (timezone?: string) => {
     tx = {
-      patient: { create: jest.fn().mockResolvedValue({ id: 'new' }) },
-      patientFamilyLink: { create: jest.fn().mockResolvedValue({ id: 'l1' }) },
+      patient: {
+        create: jest.fn().mockResolvedValue({ id: 'new' }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      patientFamilyLink: {
+        create: jest.fn().mockResolvedValue({ id: 'l1' }),
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
       person: { create: jest.fn().mockResolvedValue({ id: 'per1' }) },
       medicalHistory: {
         createMany: jest.fn(),

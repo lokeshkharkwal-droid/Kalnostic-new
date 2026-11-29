@@ -117,6 +117,23 @@ export class PatientLoginIdentityConflictException extends KaltrosException {
 }
 
 /**
+ * 409 — two requests tried to give the same patient its first identity at the same
+ * moment and the other one won, so this attempt was rolled back. The credential
+ * service retries on its own (the patient now has an identity and is simply reused);
+ * this reaches a caller only if the patient is still contended after every retry.
+ */
+export class PatientIdentityRaceException extends KaltrosException {
+  constructor(patientId: string) {
+    super(
+      'PATIENT_LOGIN_IN_PROGRESS',
+      'Another request is creating this patient’s login right now. Please try again.',
+      { patientId },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
  * 422 — kept for backward compatibility. A patient with no usable identifier now
  * gets a generated username instead, so the credential service no longer throws it.
  */

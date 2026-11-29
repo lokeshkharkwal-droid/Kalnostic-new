@@ -8,6 +8,7 @@ import { MedicalHistoryController } from './medical-history.controller';
 import { FamilyMemberController } from './family-member.controller';
 import { PatientDocumentController } from './patient-document.controller';
 import { PatientService } from './patient.service';
+import { PatientPersonUnifyService } from './patient-person-unify.service';
 
 /**
  * Patient feature module. Exposes patient CRUD plus nested medical-history and
@@ -31,7 +32,7 @@ import { PatientService } from './patient.service';
     FamilyMemberController,
     PatientDocumentController,
   ],
-  providers: [PatientService],
-  exports: [PatientService],
+  providers: [PatientService, PatientPersonUnifyService],
+  exports: [PatientService, PatientPersonUnifyService],
 })
 export class PatientModule {}

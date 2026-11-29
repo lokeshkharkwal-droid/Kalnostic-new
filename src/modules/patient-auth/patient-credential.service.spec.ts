@@ -3,7 +3,11 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { PasswordService } from '../security/password.service';
 import { UsernameGeneratorService } from '../security/username-generator.service';
 import { PatientCredentialService } from './patient-credential.service';
-import { PatientLoginIdentityConflictException } from './exceptions/patient-auth.exceptions';
+import { NotFoundException } from '../../common/exceptions/kaltros.exception';
+import {
+  PatientIdentityRaceException,
+  PatientLoginIdentityConflictException,
+} from './exceptions/patient-auth.exceptions';
 
 const TENANT = 'tenant-1';
 const PATIENT = 'patient-1';
@@ -54,6 +58,8 @@ function buildTx(opts: {
     systemUsername: string | null;
   } | null;
   linkedPerson?: { id: string; phone: string | null; email: string | null };
+  /** Mobiles of the head(s) this family member is linked to (none = not linked). */
+  heads?: string[];
 }) {
   const created: { phone: string | null; email: string | null } = {
     phone: null,
@@ -62,17 +68,32 @@ function buildTx(opts: {
   const tx = {
     patient: {
       findFirst: jest.fn().mockResolvedValue(opts.patient),
-      update: jest.fn().mockResolvedValue({}),
+      // `{ count: 1 }` = the link was saved; `{ count: 0 }` = another request got there first.
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     person: {
       findFirst: jest
         .fn()
         .mockImplementation(
-          ({ where }: { where: { phone?: string; email?: string } }) => {
+          ({
+            where,
+          }: {
+            where: { phone?: string; email?: string | { equals: string } };
+          }) => {
             if (where.phone && opts.heldPhones?.includes(where.phone)) {
               return Promise.resolve({ id: 'someone-else' });
             }
-            if (where.email && opts.heldEmails?.includes(where.email)) {
+            // the service matches an email without regard to letter case
+            const asked =
+              typeof where.email === 'string'
+                ? where.email
+                : where.email?.equals;
+            if (
+              asked &&
+              opts.heldEmails?.some(
+                (h) => h.toLowerCase() === asked.toLowerCase(),
+              )
+            ) {
               return Promise.resolve({ id: 'someone-else' });
             }
             return Promise.resolve(null);
@@ -125,6 +146,13 @@ function buildTx(opts: {
       update: jest.fn().mockResolvedValue({}),
     },
     personTenantEnrollment: { upsert: jest.fn().mockResolvedValue({}) },
+    patientFamilyLink: {
+      findMany: jest
+        .fn()
+        .mockResolvedValue(
+          (opts.heads ?? []).map((m) => ({ patient: { mobile: m } })),
+        ),
+    },
   };
   return tx;
 }
@@ -199,6 +227,34 @@ describe('PatientCredentialService.ensureLoginCredentials', () => {
       expect(result.credentialsAlreadyExisted).toBe(true);
     });
 
+    it('logs an email-only identity in with that email (no PTL username), as an email-only patient gets at registration', async () => {
+      const tx = buildTx({
+        patient: row({ personId: 'person-mail', mobile: null }),
+        linkedPerson: {
+          id: 'person-mail',
+          phone: null,
+          email: 'mehta@example.com',
+        },
+      });
+      const { service, usernames } = build(tx);
+
+      const result = await run(service);
+
+      expect(usernames.generatePatientUsername).not.toHaveBeenCalled();
+      const data = (
+        tx.personCredentials.create.mock.calls[0] as [
+          { data: Record<string, unknown> },
+        ]
+      )[0].data;
+      expect(data).toMatchObject({
+        phone: null,
+        email: 'mehta@example.com',
+        systemUsername: null,
+        isSystemGeneratedUsername: false,
+      });
+      expect(result.loginIdentifier).toBe('mehta@example.com');
+    });
+
     it('gives a linked identity with no phone and no email a generated PTL username', async () => {
       const tx = buildTx({
         patient: row({ personId: 'person-fam' }),
@@ -235,8 +291,9 @@ describe('PatientCredentialService.ensureLoginCredentials', () => {
       // never updates an existing person (no attach), only creates a new one
       expect(tx.person.update).not.toHaveBeenCalled();
       expect(tx.person.create).toHaveBeenCalledTimes(1);
-      expect(tx.patient.update).toHaveBeenCalledWith({
-        where: { id: PATIENT },
+      // linked only while the patient still has no identity (guards the race)
+      expect(tx.patient.updateMany).toHaveBeenCalledWith({
+        where: { id: PATIENT, personId: null },
         data: { personId: 'person-new' },
       });
       const personData = (
@@ -323,19 +380,143 @@ describe('PatientCredentialService.ensureLoginCredentials', () => {
       expect(usernames.generatePatientUsername).toHaveBeenCalledTimes(1);
     });
 
-    it("never gives a family member's identity a phone or email, even when they are free", async () => {
-      const tx = buildTx({ patient: row({ isFamilyMember: true }) });
-      const { service, usernames } = build(tx);
+    it('never gives a family member an email, even when it is free', async () => {
+      const tx = buildTx({
+        patient: row({ isFamilyMember: true, mobile: null }),
+        heads: ['9000000001'],
+      });
+      const { service } = build(tx);
 
-      const result = await run(service);
+      await run(service);
 
       const personData = (
         tx.person.create.mock.calls[0] as [{ data: Record<string, unknown> }]
       )[0].data;
-      expect(personData.phone).toBeNull();
       expect(personData.email).toBeNull();
-      expect(usernames.generatePatientUsername).toHaveBeenCalledTimes(1);
-      expect(result.loginIdentifier).toBe('PTL-K7H4M2');
+    });
+
+    describe("a family member's own phone", () => {
+      const personDataOf = (tx: ReturnType<typeof buildTx>) =>
+        (
+          tx.person.create.mock.calls[0] as [{ data: Record<string, unknown> }]
+        )[0].data;
+
+      it('is stored on her identity and is her login when it is valid, differs from her head, and is free', async () => {
+        const tx = buildTx({
+          patient: row({ isFamilyMember: true, mobile: '91234 56789' }),
+          heads: ['9876543210'], // Amit's number
+        });
+        const { service, usernames } = build(tx);
+
+        const result = await run(service);
+
+        expect(personDataOf(tx)).toMatchObject({
+          phone: '9123456789', // normalised
+          email: null,
+        });
+        expect(usernames.generatePatientUsername).not.toHaveBeenCalled();
+        expect(result.loginIdentifier).toBe('9123456789');
+      });
+
+      it("is NOT stored when it is the household's (the head's) number: she gets a PTL- username", async () => {
+        const tx = buildTx({
+          patient: row({ isFamilyMember: true, mobile: '98765 43210' }),
+          heads: ['+91 9876543210'], // same number, different formatting
+        });
+        const { service, usernames } = build(tx);
+
+        const result = await run(service);
+
+        expect(personDataOf(tx).phone).toBeNull();
+        expect(usernames.generatePatientUsername).toHaveBeenCalledTimes(1);
+        expect(result.loginIdentifier).toBe('PTL-K7H4M2');
+      });
+
+      it('is NOT stored when she shares the number with ANY of her heads', async () => {
+        const tx = buildTx({
+          patient: row({ isFamilyMember: true, mobile: '9123456789' }),
+          heads: ['9876543210', '9123456789'],
+        });
+        const { service } = build(tx);
+
+        await run(service);
+
+        expect(personDataOf(tx).phone).toBeNull();
+      });
+
+      it('is NOT stored when another identity or login already holds it anywhere (no join, no steal)', async () => {
+        const tx = buildTx({
+          patient: row({ isFamilyMember: true, mobile: '9123456789' }),
+          heads: ['9876543210'],
+          heldPhones: ['9123456789'],
+        });
+        const { service, usernames } = build(tx);
+
+        const result = await run(service);
+
+        expect(personDataOf(tx).phone).toBeNull();
+        expect(tx.person.update).not.toHaveBeenCalled(); // never attaches to the holder
+        expect(usernames.generatePatientUsername).toHaveBeenCalledTimes(1);
+        expect(result.loginIdentifier).toBe('PTL-K7H4M2');
+      });
+
+      it('is NOT stored when she is not linked to any head (her own number cannot be told from the household)', async () => {
+        const tx = buildTx({
+          patient: row({ isFamilyMember: true, mobile: '9123456789' }),
+          heads: [],
+        });
+        const { service } = build(tx);
+
+        await run(service);
+
+        expect(personDataOf(tx).phone).toBeNull();
+      });
+
+      it('is NOT stored when it is not a valid mobile', async () => {
+        const tx = buildTx({
+          patient: row({ isFamilyMember: true, mobile: '12345' }),
+          heads: ['9876543210'],
+        });
+        const { service } = build(tx);
+
+        await run(service);
+
+        expect(personDataOf(tx).phone).toBeNull();
+        expect(tx.patientFamilyLink.findMany).not.toHaveBeenCalled(); // no point looking up heads
+      });
+
+      it('is only looked up for HER row: the links where she is the member, active only', async () => {
+        const tx = buildTx({
+          patient: row({ isFamilyMember: true, mobile: '9123456789' }),
+          heads: ['9876543210'],
+        });
+        const { service } = build(tx);
+
+        await run(service);
+
+        expect(tx.patientFamilyLink.findMany).toHaveBeenCalledWith({
+          where: { memberId: PATIENT, deletedAt: null },
+          select: { patient: { select: { mobile: true } } },
+        });
+      });
+
+      it('does not apply to a patient who already has an identity (kept as is)', async () => {
+        const tx = buildTx({
+          patient: row({
+            isFamilyMember: true,
+            personId: 'person-fam',
+            mobile: '9123456789',
+          }),
+          linkedPerson: { id: 'person-fam', phone: null, email: null },
+          heads: ['9876543210'],
+        });
+        const { service } = build(tx);
+
+        const result = await run(service);
+
+        expect(tx.person.create).not.toHaveBeenCalled();
+        expect(result.loginIdentifier).toBe('PTL-K7H4M2');
+      });
     });
   });
 
@@ -432,5 +613,302 @@ describe('PatientCredentialService.ensureLoginCredentials', () => {
     await expect(run(service)).rejects.toBeInstanceOf(
       PatientLoginIdentityConflictException,
     );
+  });
+
+  describe('two requests racing to give the same patient its first identity', () => {
+    /** A service whose transactions run against the given mock clients, one per attempt. */
+    const buildSequential = (...txs: ReturnType<typeof buildTx>[]) => {
+      const withTenant = jest.fn();
+      for (const t of txs) {
+        withTenant.mockImplementationOnce(
+          (_tenantId: string, fn: (c: unknown) => Promise<unknown>) => fn(t),
+        );
+      }
+      const service = new PatientCredentialService(
+        { withTenant } as unknown as PrismaService,
+        {
+          hash: jest.fn().mockResolvedValue('hashed-temp'),
+        } as unknown as PasswordService,
+        {
+          generatePatientUsername: jest.fn().mockResolvedValue('PTL-K7H4M2'),
+        } as unknown as UsernameGeneratorService,
+      );
+      return { service, withTenant };
+    };
+
+    /** An attempt that reads the patient with no identity but loses the link to another request. */
+    const losingAttempt = () => {
+      const tx = buildTx({ patient: row({ isFamilyMember: true }) });
+      tx.patient.updateMany.mockResolvedValue({ count: 0 });
+      return tx;
+    };
+
+    it('retries after losing, and reuses the identity the winner created (the loser keeps nothing)', async () => {
+      const retry = buildTx({
+        patient: row({ isFamilyMember: true, personId: 'person-won' }),
+        linkedPerson: { id: 'person-won', phone: null, email: null },
+        existingCredentials: {
+          id: 'cred-won',
+          phone: null,
+          email: null,
+          systemUsername: 'PTL-WINNR1',
+        },
+      });
+      const { service, withTenant } = buildSequential(losingAttempt(), retry);
+
+      const result = await run(service);
+
+      expect(withTenant).toHaveBeenCalledTimes(2);
+      expect(retry.person.create).not.toHaveBeenCalled();
+      expect(retry.personCredentials.create).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        personId: 'person-won',
+        credentialsAlreadyExisted: true,
+        loginIdentifier: 'PTL-WINNR1',
+      });
+    });
+
+    it('gives up with a typed 409 when it keeps losing', async () => {
+      const { service, withTenant } = buildSequential(
+        losingAttempt(),
+        losingAttempt(),
+        losingAttempt(),
+      );
+
+      await expect(run(service)).rejects.toBeInstanceOf(
+        PatientIdentityRaceException,
+      );
+      expect(withTenant).toHaveBeenCalledTimes(3);
+    });
+  });
+});
+
+/**
+ * Edge cases added by the 2026-11-28 edge-case round: lookups the earlier tests did not
+ * hit (deleted patient, retry limits, odd family numbers, email case). G2 (email case) is fixed and covered here.
+ */
+describe('PatientCredentialService — edge cases', () => {
+  const personDataOf = (tx: ReturnType<typeof buildTx>) =>
+    (tx.person.create.mock.calls[0] as [{ data: Record<string, unknown> }])[0]
+      .data;
+
+  it('says "not found" for a patient that does not exist or was deleted, and writes nothing', async () => {
+    const tx = buildTx({ patient: null });
+    const { service } = build(tx);
+
+    await expect(run(service)).rejects.toBeInstanceOf(NotFoundException);
+    expect(tx.person.create).not.toHaveBeenCalled();
+    expect(tx.personCredentials.create).not.toHaveBeenCalled();
+    expect(tx.personTenantEnrollment.upsert).not.toHaveBeenCalled();
+  });
+
+  it("only ever reads an ACTIVE patient of the caller's own lab", async () => {
+    const tx = buildTx({ patient: row() });
+    const { service } = build(tx);
+
+    await run(service);
+
+    expect(tx.patient.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: PATIENT, tenantId: TENANT, deletedAt: null },
+      }),
+    );
+  });
+
+  it('a reset on a patient with NO login yet creates one (not an update of nothing)', async () => {
+    const tx = buildTx({
+      patient: row({ personId: 'person-1' }),
+      linkedPerson: { id: 'person-1', phone: '9876543210', email: null },
+    });
+    const { service } = build(tx);
+
+    const result = await service.ensureLoginCredentials(
+      TENANT,
+      PATIENT,
+      ACTOR,
+      {
+        reset: true,
+      },
+    );
+
+    expect(tx.personCredentials.create).toHaveBeenCalledTimes(1);
+    expect(tx.personCredentials.update).not.toHaveBeenCalled();
+    expect(result.tempPassword).not.toBeNull();
+  });
+
+  it('a reset also clears a lock and the failed-attempt counter, so a locked patient can sign in with the temp password', async () => {
+    const tx = buildTx({
+      patient: row({ personId: 'person-1' }),
+      linkedPerson: { id: 'person-1', phone: '9876543210', email: null },
+      existingCredentials: {
+        id: 'cred-1',
+        phone: '9876543210',
+        email: null,
+        systemUsername: null,
+      },
+    });
+    const { service } = build(tx);
+
+    await service.ensureLoginCredentials(TENANT, PATIENT, ACTOR, {
+      reset: true,
+    });
+
+    expect(tx.personCredentials.update).toHaveBeenCalledWith({
+      where: { personId: 'person-1' },
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+      data: expect.objectContaining({
+        isTempPassword: true,
+        failedAttempts: 0,
+        lockedUntil: null,
+      }),
+    });
+  });
+
+  it('stops after 3 tries when every generated username is taken (no endless loop) and answers with the typed 409', async () => {
+    const tx = buildTx({ patient: row({ mobile: null, email: null }) });
+    tx.personCredentials.create.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('unique', {
+        code: 'P2002',
+        clientVersion: 'test',
+        meta: { target: ['person_credentials_system_username_key'] },
+      }),
+    );
+    const { service, usernames } = build(tx);
+
+    await expect(run(service)).rejects.toBeInstanceOf(
+      PatientLoginIdentityConflictException,
+    );
+    expect(usernames.generatePatientUsername).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not retry a phone/email clash (a retry cannot fix it)', async () => {
+    const tx = buildTx({ patient: row() });
+    tx.person.create.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('unique', {
+        code: 'P2002',
+        clientVersion: 'test',
+        meta: { target: ['persons_email_key'] },
+      }),
+    );
+    const { service } = build(tx);
+
+    await expect(run(service)).rejects.toBeInstanceOf(
+      PatientLoginIdentityConflictException,
+    );
+    expect(tx.person.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not swallow an unexpected database error as a "conflict"', async () => {
+    const tx = buildTx({ patient: row() });
+    tx.person.create.mockRejectedValue(new Error('connection reset'));
+    const { service } = build(tx);
+
+    await expect(run(service)).rejects.toThrow('connection reset');
+  });
+
+  describe("a family member's number (more cases)", () => {
+    it('is her own when her head has NO number at all', async () => {
+      const tx = buildTx({
+        patient: row({ isFamilyMember: true, mobile: '9123456789' }),
+        heads: [null as unknown as string],
+      });
+      const { service } = build(tx);
+
+      await run(service);
+
+      expect(personDataOf(tx).phone).toBe('9123456789');
+    });
+
+    it('is NOT used when she is linked to two heads and matches the SECOND one', async () => {
+      const tx = buildTx({
+        patient: row({ isFamilyMember: true, mobile: '9123456789' }),
+        heads: ['9876543210', '+91 91234-56789'],
+      });
+      const { service } = build(tx);
+
+      await run(service);
+
+      expect(personDataOf(tx).phone).toBeNull();
+    });
+
+    it("is NOT used when she is not linked to any head (her own number cannot be told from the household's)", async () => {
+      const tx = buildTx({
+        patient: row({ isFamilyMember: true, mobile: '9123456789' }),
+        heads: [],
+      });
+      const { service } = build(tx);
+
+      await run(service);
+
+      expect(personDataOf(tx).phone).toBeNull();
+    });
+
+    it('is NOT used when it is only 9 digits or starts with 5', async () => {
+      for (const bad of ['912345678', '5123456789']) {
+        const tx = buildTx({
+          patient: row({ isFamilyMember: true, mobile: bad }),
+          heads: ['9876543210'],
+        });
+        const { service } = build(tx);
+
+        await run(service);
+
+        expect(personDataOf(tx).phone).toBeNull();
+      }
+    });
+
+    it('is NOT used when a LOGIN (not just a person) already holds it', async () => {
+      const tx = buildTx({
+        patient: row({ isFamilyMember: true, mobile: '9123456789' }),
+        heads: ['9876543210'],
+      });
+      tx.personCredentials.findFirst.mockResolvedValue({ id: 'login-x' });
+      const { service } = build(tx);
+
+      await run(service);
+
+      expect(personDataOf(tx).phone).toBeNull();
+    });
+  });
+
+  describe('email handling for a patient with no identity yet', () => {
+    it('trims the email before storing it', async () => {
+      const tx = buildTx({
+        patient: row({ mobile: null, email: '  riya@example.com  ' }),
+      });
+      const { service } = build(tx);
+
+      await run(service);
+
+      expect(personDataOf(tx).email).toBe('riya@example.com');
+    });
+
+    it('a whitespace-only email is no email (generated username instead)', async () => {
+      const tx = buildTx({ patient: row({ mobile: null, email: '   ' }) });
+      const { service, usernames } = build(tx);
+
+      await run(service);
+
+      expect(personDataOf(tx).email).toBeNull();
+      expect(usernames.generatePatientUsername).toHaveBeenCalledTimes(1);
+    });
+
+    it('an email held in a different CASE counts as held (G2)', async () => {
+      const tx = buildTx({
+        patient: row({ mobile: null, email: 'RIYA@EXAMPLE.COM' }),
+      });
+      const holds = (where: { email?: unknown }) =>
+        where.email === 'riya@example.com' ||
+        (where.email as { mode?: string } | undefined)?.mode === 'insensitive';
+      tx.person.findFirst.mockImplementation(
+        ({ where }: { where: { email?: unknown } }) =>
+          Promise.resolve(holds(where) ? { id: 'someone-else' } : null),
+      );
+      const { service } = build(tx);
+
+      await run(service);
+
+      expect(personDataOf(tx).email).toBeNull();
+    });
   });
 });

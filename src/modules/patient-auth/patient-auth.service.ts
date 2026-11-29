@@ -5,6 +5,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash, randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PasswordService } from '../security/password.service';
+import { normalizePhone } from '../../common/utils/phone.util';
 import { InvalidPasswordException } from '../auth/exceptions/auth.exceptions';
 import { PatientLoginDto } from './dto/patient-login.dto';
 import { SelectBusinessDto } from './dto/select-business.dto';
@@ -22,6 +23,7 @@ import {
 import {
   LOCK_DURATION_MINUTES,
   MAX_FAILED_ATTEMPTS,
+  PATIENT_TEMP_PASSWORD,
   PATIENT_ACCESS_TOKEN_TYPE,
   PATIENT_BOOTSTRAP_TOKEN_TYPE,
   PATIENT_TOKEN_TYPE,
@@ -106,16 +108,7 @@ export class PatientAuthService {
     // stored uppercase and typed in any case, so the match uses the uppercased
     // value, exact (indexed). Staff usernames are lowercase and never match this.
     const identifier = dto.identifier.trim();
-    const credentials = await this.prisma.personCredentials.findFirst({
-      where: {
-        OR: [
-          { phone: identifier },
-          { email: identifier },
-          { systemUsername: identifier.toUpperCase() },
-        ],
-        deletedAt: null,
-      },
-    });
+    const credentials = await this.findLoginCredentials(identifier);
     if (!credentials) {
       throw new PatientInvalidCredentialsException();
     }
@@ -403,6 +396,13 @@ export class PatientAuthService {
     if (policyError) {
       throw new InvalidPasswordException(policyError);
     }
+    // The shared temporary password is known to everyone at the lab: it cannot be the
+    // password she keeps (G3).
+    if (dto.newPassword === PATIENT_TEMP_PASSWORD) {
+      throw new InvalidPasswordException(
+        'Choose a password different from the temporary one you were given',
+      );
+    }
     const newHash = await this.passwordService.hash(dto.newPassword);
     await this.prisma.personCredentials.update({
       where: { personId },
@@ -423,6 +423,45 @@ export class PatientAuthService {
   }
 
   // ── Private helpers ────────────────────────────────────────────────────────
+
+  /**
+   * Find the login for what was typed. First an EXACT match on phone, email or
+   * upper-cased username (so a stored login always wins over a look-alike). Only when
+   * that finds nothing, the forgiving forms people really type (G1): a number written as
+   * `+91 98765 43210`, `98765-43210` or `098765 43210` is matched by its 10-digit key
+   * (the form logins are stored in), and an email is matched without regard to letter
+   * case. A typed value with letters in it is never read as a number.
+   */
+  private async findLoginCredentials(identifier: string) {
+    const exact = await this.prisma.personCredentials.findFirst({
+      where: {
+        OR: [
+          { phone: identifier },
+          { email: identifier },
+          { systemUsername: identifier.toUpperCase() },
+        ],
+        deletedAt: null,
+      },
+    });
+    if (exact) {
+      return exact;
+    }
+    const looksLikeNumber = /^\+?[\d\s\-().]+$/.test(identifier);
+    const phoneKey = looksLikeNumber ? normalizePhone(identifier) : '';
+    const looksLikeEmail = identifier.includes('@');
+    const relaxed = [
+      ...(phoneKey && phoneKey !== identifier ? [{ phone: phoneKey }] : []),
+      ...(looksLikeEmail
+        ? [{ email: { equals: identifier, mode: 'insensitive' as const } }]
+        : []),
+    ];
+    if (relaxed.length === 0) {
+      return null;
+    }
+    return this.prisma.personCredentials.findFirst({
+      where: { OR: relaxed, deletedAt: null },
+    });
+  }
 
   /**
    * Increment the failed-attempt counter and lock the account once the ceiling
@@ -472,13 +511,30 @@ export class PatientAuthService {
       },
       orderBy: { name: 'asc' },
     });
-    return tenants.map((t) => ({
-      tenantId: t.id,
-      tenantName: t.name,
-      tenantSlug: t.slug,
-      shortName: t.shortName,
-      logoUrl: t.logoUrl,
-    }));
+    // The enrolment index outlives a deleted patient record. List only the labs where she
+    // still has an ACTIVE patient row, or the portal (which enters the first listed lab)
+    // would send her into a lab that refuses her while another lab still holds her (G6).
+    // `patients` is row-level-secured, so each lab is read inside its own tenant scope.
+    const active = await Promise.all(
+      tenants.map((t) =>
+        this.prisma.withTenant(
+          t.id,
+          async (tx) =>
+            (await tx.patient.count({
+              where: { tenantId: t.id, personId, deletedAt: null },
+            })) > 0,
+        ),
+      ),
+    );
+    return tenants
+      .filter((_t, i) => active[i])
+      .map((t) => ({
+        tenantId: t.id,
+        tenantName: t.name,
+        tenantSlug: t.slug,
+        shortName: t.shortName,
+        logoUrl: t.logoUrl,
+      }));
   }
 
   /**

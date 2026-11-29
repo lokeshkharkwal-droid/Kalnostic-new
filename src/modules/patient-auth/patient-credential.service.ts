@@ -6,7 +6,10 @@ import { PasswordService } from '../security/password.service';
 import { UsernameGeneratorService } from '../security/username-generator.service';
 import { NotFoundException } from '../../common/exceptions/kaltros.exception';
 import { isValidPhone, normalizePhone } from '../../common/utils/phone.util';
-import { PatientLoginIdentityConflictException } from './exceptions/patient-auth.exceptions';
+import {
+  PatientIdentityRaceException,
+  PatientLoginIdentityConflictException,
+} from './exceptions/patient-auth.exceptions';
 import { PATIENT_TEMP_PASSWORD } from './constants/patient-auth.constant';
 
 /** Outcome of enabling / resetting a patient's portal login. */
@@ -40,8 +43,11 @@ interface PatientForLogin {
   email: string | null;
 }
 
-/** Max attempts when a generated username is taken at the very same moment. */
-const MAX_USERNAME_ATTEMPTS = 3;
+/**
+ * Max attempts when a generated username is taken at the very same moment, or when
+ * another request gave the same patient its first identity a moment earlier.
+ */
+const MAX_ATTEMPTS = 3;
 
 /**
  * Staff-facing management of patient-portal login credentials. Enables a patient
@@ -73,7 +79,8 @@ export class PatientCredentialService {
    * (so a staff+patient hybrid's password is never clobbered). Runs in one
    * tenant transaction so the RLS-scoped `patients` read and the platform-table
    * writes commit together. A generated username that is taken at the very same
-   * moment is retried with a fresh one.
+   * moment is retried with a fresh one, and so is an attempt that lost a race with
+   * another request giving the same patient its first identity.
    * @param tenantId caller's tenant (from the JWT)
    * @param patientId the patient to enable
    * @param actorId the staff person performing this (enrolment audit trail)
@@ -100,13 +107,22 @@ export class PatientCredentialService {
           passwordHash,
         );
       } catch (e) {
+        // Another request linked this patient to an identity first and this attempt
+        // was rolled back (no orphan identity is left): retry, the patient now has
+        // one and is reused.
+        if (
+          e instanceof PatientIdentityRaceException &&
+          attempt < MAX_ATTEMPTS
+        ) {
+          continue;
+        }
         if (!this.isUniqueViolation(e)) {
           throw e;
         }
         // A taken generated username: retry the whole (rolled-back) transaction.
         if (
           this.violationTargets(e, 'system_username') &&
-          attempt < MAX_USERNAME_ATTEMPTS
+          attempt < MAX_ATTEMPTS
         ) {
           continue;
         }
@@ -211,9 +227,11 @@ export class PatientCredentialService {
    * The patient's platform identity: the one already linked, or — for a patient
    * with none — a NEW identity created from the patient's own fields. **Never
    * looks for an existing person to attach to.** A phone or email is copied onto
-   * the new identity only when no other identity holds it (both are unique), and
-   * never for a family member (her identity has no phone or email). The date of
-   * birth is not copied (it is often an estimate).
+   * the new identity only when no other identity holds it (both are unique). A
+   * family member never gets an email, and gets a phone only when it is clearly HER
+   * OWN number (see {@link familyOwnPhone}); otherwise her identity has no phone or
+   * email and she logs in with a generated username. The date of birth is not
+   * copied (it is often an estimate).
    */
   private async resolveIdentity(
     tx: Prisma.TransactionClient,
@@ -228,9 +246,12 @@ export class PatientCredentialService {
       return patient.personId;
     }
 
-    const useContact = !patient.isFamilyMember;
-    const phone = useContact ? await this.freePhone(tx, patient.mobile) : null;
-    const email = useContact ? await this.freeEmail(tx, patient.email) : null;
+    const phone = patient.isFamilyMember
+      ? await this.familyOwnPhone(tx, patient)
+      : await this.freePhone(tx, patient.mobile);
+    const email = patient.isFamilyMember
+      ? null
+      : await this.freeEmail(tx, patient.email);
 
     const created = await tx.person.create({
       data: {
@@ -248,10 +269,16 @@ export class PatientCredentialService {
       },
       select: { id: true },
     });
-    await tx.patient.update({
-      where: { id: patient.id },
+    // Link only if the patient STILL has no identity. A second request for the same
+    // patient waits here for the first to commit, then matches no row: it rolls back
+    // (taking its new person with it) instead of leaving an orphan login behind.
+    const linked = await tx.patient.updateMany({
+      where: { id: patient.id, personId: null },
       data: { personId: created.id },
     });
+    if (linked.count === 0) {
+      throw new PatientIdentityRaceException(patient.id);
+    }
     return created.id;
   }
 
@@ -287,6 +314,36 @@ export class PatientCredentialService {
     });
   }
 
+  /**
+   * A family member's own phone for her new identity, or null. A family row usually
+   * carries the household number, so the number is used only when ALL hold:
+   * - it is a valid mobile;
+   * - she is linked to at least one head (otherwise her own number cannot be told
+   *   from the household's) and it DIFFERS from every linked head's number;
+   * - no identity or login anywhere on the platform holds it ({@link freePhone}).
+   * Otherwise null: she keeps a phone-less identity and a generated username.
+   */
+  private async familyOwnPhone(
+    tx: Prisma.TransactionClient,
+    patient: PatientForLogin,
+  ): Promise<string | null> {
+    const own = normalizePhone(patient.mobile);
+    if (!isValidPhone(own)) {
+      return null;
+    }
+    const heads = await tx.patientFamilyLink.findMany({
+      where: { memberId: patient.id, deletedAt: null },
+      select: { patient: { select: { mobile: true } } },
+    });
+    if (heads.length === 0) {
+      return null;
+    }
+    if (heads.some((h) => normalizePhone(h.patient.mobile) === own)) {
+      return null;
+    }
+    return this.freePhone(tx, patient.mobile);
+  }
+
   /** The normalised phone when it is valid and no identity or login holds it, else null. */
   private async freePhone(
     tx: Prisma.TransactionClient,
@@ -318,13 +375,15 @@ export class PatientCredentialService {
     if (!trimmed) {
       return null;
     }
+    // Letter case never makes an email "different" (G2).
+    const sameEmail = { equals: trimmed, mode: 'insensitive' as const };
     const [person, login] = await Promise.all([
       tx.person.findFirst({
-        where: { email: trimmed },
+        where: { email: sameEmail },
         select: { id: true },
       }),
       tx.personCredentials.findFirst({
-        where: { email: trimmed },
+        where: { email: sameEmail },
         select: { id: true },
       }),
     ]);

@@ -67,11 +67,23 @@ docs {
   ## Portal login for the new member
 
   The member also gets her OWN patient-portal login, created in the same call by a
-  separate path: a NEW platform identity with no phone and no email (the shared
-  household number is never attached to her), a generated username `PTL-` + 6
-  characters (e.g. `PTL-K7H4M2`), and the shared temporary password (changed at
-  first login). Response `data`: `{ link, member, portalLogin }` where
-  `portalLogin` is `{ username }`, or `null` when the login could not be created
-  (the member and link are saved anyway). The temporary password is never returned.
-  She signs in at **03 Patient Login** with the username.
+  separate path: a NEW platform identity (never the head's), with no email. If the
+  `mobile` you sent is HER OWN number (a valid mobile that differs from the head's
+  number and that no other identity or login holds), it is stored on her identity
+  and she signs in with it. Otherwise (the usual shared household number, an invalid
+  number, or one already in use) her identity has no phone and she gets a generated
+  username `PTL-` + 6 characters (e.g. `PTL-K7H4M2`). Either way the shared
+  temporary password applies (changed at first login). Response `data`:
+  `{ link, member, portalLogin }` where `portalLogin` is `{ username }` (the
+  identifier she signs in with: the `PTL-` username, or her own mobile number), or
+  `null` when the login could not be created (the member and link are saved anyway).
+  The temporary password is never returned. She signs in at **03 Patient Login**.
+
+  ## Double submit
+
+  The same request repeated within 30 seconds (same head, `name` ignoring case,
+  `relationship` and `mobile`) is treated as a double submit: nothing new is created,
+  and the response is the member and link the first request saved, with her login
+  username. Requests for the same head are serialised, so two sent at the same
+  moment also give one member.
 }
