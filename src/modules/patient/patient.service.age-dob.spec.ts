@@ -3,6 +3,7 @@ import { AgeType, ExternalIdFormat } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PtCategoryService } from '../pt-category/pt-category.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
+import { PatientCredentialService } from '../patient-auth/patient-credential.service';
 import { PatientService } from './patient.service';
 
 /**
@@ -17,8 +18,8 @@ describe('PatientService — an age typed without a date of birth', () => {
     d instanceof Date ? d.toISOString().slice(0, 10) : d;
 
   let tx: {
-    patient: { create: jest.Mock };
-    patientFamilyLink: { create: jest.Mock };
+    patient: { create: jest.Mock; updateMany: jest.Mock };
+    patientFamilyLink: { create: jest.Mock; findFirst: jest.Mock };
     person: { create: jest.Mock };
     medicalHistory: { createMany: jest.Mock; findMany: jest.Mock };
   };
@@ -33,8 +34,14 @@ describe('PatientService — an age typed without a date of birth', () => {
 
   const build = (timezone?: string) => {
     tx = {
-      patient: { create: jest.fn().mockResolvedValue({ id: 'new' }) },
-      patientFamilyLink: { create: jest.fn().mockResolvedValue({ id: 'l1' }) },
+      patient: {
+        create: jest.fn().mockResolvedValue({ id: 'new' }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      patientFamilyLink: {
+        create: jest.fn().mockResolvedValue({ id: 'l1' }),
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
       person: { create: jest.fn().mockResolvedValue({ id: 'per1' }) },
       medicalHistory: {
         createMany: jest.fn(),
@@ -61,6 +68,11 @@ describe('PatientService — an age typed without a date of birth', () => {
         getConfiguredFormat: jest.fn().mockResolvedValue(ExternalIdFormat.NONE),
       } as unknown as ExternalIdService,
       { emitAsync: jest.fn() } as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   };
 

@@ -5,9 +5,13 @@ meta {
 }
 
 get {
-  url: {{baseUrl}}/patient-portal/home
+  url: {{baseUrl}}/patient-portal/home?patientId=
   body: none
   auth: bearer
+}
+
+params:query {
+  ~patientId:
 }
 
 auth:bearer {
@@ -15,16 +19,47 @@ auth:bearer {
 }
 
 docs {
-  Composed home-summary for the patient portal, scoped to the session's patient +
-  tenant (from the patient JWT). Read-only; best-effort (a thin/absent source
-  yields a zero/empty value rather than failing the page).
+  Composed home summary for the patient portal, scoped to the logged-in PERSON and
+  consolidated across EVERY business (lab) they are enrolled in, and every branch
+  within each. There is no single active business: each business is read inside its
+  own tenant context and the slices are merged. Read-only; best-effort (a thin or
+  absent source yields a zero/empty value rather than failing the page).
+
+  Query (optional): `patientId` narrows the appointment and report parts to ONE
+  viewable patient (the person themself or a linked family member). It can only
+  narrow each business's scope: a business that patient does not belong to adds
+  nothing, and an id outside every scope gives an empty summary. A malformed id is
+  `400`.
+
+  Whose records: `upcomingAppointments`, `reportsReady`, `nextAppointment` and
+  `reportsReady[]` cover the person's own record(s) plus linked family members in
+  each business (same scope as Lab Orders). `balanceDue` / `billsCount` use the
+  same scope: all viewable people when `patientId` is omitted, only that patient's
+  bills when it is given.
 
   Response `data`:
-  - `patient`: `{ patientId, name, initials, platformMrn, photoUrl, tenantId, tenantName }`
+  - `patient`: `{ patientId, name, firstName, initials, platformMrn, photoUrl, tenantId, tenantName }`
+    (identity comes from the platform person; `patientId` and `tenantId` are empty
+    strings; `tenantName` is the business name, or "All businesses" for several;
+    `name` includes the salutation, e.g. "Mr Amit Sharma"; `firstName` does not: the
+    greeting uses it)
   - `stats`: `{ upcomingAppointments, reportsReady, unreadMessages, balanceDue, billsCount }`
-    (`balanceDue` is whole rupees; `unreadMessages` is `0` until a patient inbox exists)
-  - `nextAppointment`: `{ orderCode, appointmentAt, appointmentType, doctorName, branchName, reason, status }` or `null`
-  - `reportsReady`: up to 5 `{ id, testName, orderCode, publishedAt }` (PUBLISHED reports)
+    (all summed across businesses; `upcomingAppointments` and `nextAppointment` use the
+    same Upcoming rule as the Appointments page: New and Confirmed until the appointment
+    TIME passes, Checked-in and In-progress until Completed; `reportsReady` = reports published in the CURRENT
+    CALENDAR MONTH, each business counted on its own clock; `balanceDue` is whole
+    rupees; `unreadMessages` is `null` until a patient inbox exists: the screen shows
+    "coming soon")
+  - `nextAppointment`: the single earliest across businesses
+    `{ orderCode, appointmentAt, appointmentType, doctorName, doctorSpeciality, patientName, branchName, reason, status, cancellationCutoffHours, tenantId, tenantName, timeZone }` or `null`
+    (`timeZone` is that business's clock; `cancellationCutoffHours` is the branch's
+    "cancellation closes N hours before" setting; `reason` is always null for now: the order's internal staff notes are never shown to the patient)
+  - `reportsReady`: the 5 newest (all time) across businesses
+    `{ id, orderId, testName, orderNo, orderDate, branchName, branchCity, patientId, patientName, publishedAt, tenantId, tenantName }`
+    (PUBLISHED reports of placed orders; a cancelled order's reports are left out; a
+    report with no publish date sorts last. `orderDate` is the ORDER date
+    `YYYY-MM-DD`. Open the PDF with
+    `GET /patient-portal/lab-orders/{orderId}/reports/{id}/pdf?tenantId={tenantId}`)
   - `recentMessages`: `[]` (no patient inbox model yet)
 
   Requires a patient JWT; on a temp-password session returns `403

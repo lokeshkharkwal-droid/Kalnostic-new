@@ -1,0 +1,63 @@
+meta {
+  name: 08 Appointments List
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{baseUrl}}/patient-portal/appointments?tab=upcoming&page=1&limit=10
+  body: none
+  auth: bearer
+}
+
+params:query {
+  tab: upcoming
+  page: 1
+  limit: 10
+  ~status:
+  ~tenantId:
+  ~patientId:
+  ~type:
+  ~visit:
+  ~search:
+}
+
+auth:bearer {
+  token: {{patientAccessToken}}
+}
+
+docs {
+  The patient's appointments (orders saved as APPOINTMENT) across EVERY business the
+  person is enrolled in and every branch within each. Read-only. Each business is read
+  for its first `page x limit` rows, merged and sliced to the page; `meta.total` is the
+  sum of the per-business totals.
+
+  Scope comes from the patient JWT (the person): in each business the person's own
+  record plus linked family members (the same scope as Home and Lab Orders).
+
+  Which tab an appointment is in (one rule, shared with the Home card):
+  - `upcoming` (default): New, Confirmed, Checked-in, In-progress. New and Confirmed leave
+    Upcoming at the appointment TIME (not at midnight); Checked-in and In-progress stay
+    until Completed. Soonest first.
+  - `tentative` = New and `confirmed` = Confirmed: filters INSIDE upcoming. Soonest first.
+  - `history`: everything else (Completed, Cancelled, Rescheduled, and a New or Confirmed
+    appointment whose time has passed). Newest first.
+
+  Query (all optional):
+  - `tab`: upcoming | tentative | confirmed | history
+  - `status`: narrow further to one status (mostly useful on history)
+  - `page` (default 1), `limit` (default 10, max 100)
+  - `tenantId`: narrow to ONE business; only ever intersected with the person's businesses
+  - `patientId`: narrow to ONE viewable patient; an id outside the scope gives an empty list
+  - `type`: DIAGNOSTIC | OPD | RADIOLOGY ("Appointment with")
+  - `visit`: CLINIC | HOME | TELECONSULTATION ("Consultation type")
+  - `search`: appointment number, patient, doctor or branch (literal text, % and _ are not wildcards)
+
+  Response `data[]`:
+  `{ orderId, code, appointmentAt, status, appointmentType, patientId, patientName, isSelf,
+     doctorName, doctorSpeciality, branchName, visit, paidAmount, netAmount, balanceAmount,
+     reason, cancellationCutoffHours, tenantId, tenantName, timeZone }`
+  `appointmentAt` is a UTC instant; show it on `timeZone` (the lab's clock). `reason` is
+  always null for now (where to store it is not decided). Errors: 400 for a bad filter, 401
+  without a patient token (a staff token is refused).
+}

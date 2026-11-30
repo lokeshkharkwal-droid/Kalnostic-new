@@ -5,9 +5,13 @@ meta {
 }
 
 get {
-  url: {{baseUrl}}/patient-portal/lab-orders/{{patientLabOrderId}}
+  url: {{baseUrl}}/patient-portal/lab-orders/{{patientLabOrderId}}?tenantId=
   body: none
   auth: bearer
+}
+
+params:query {
+  ~tenantId: {{patientBusinessId}}
 }
 
 auth:bearer {
@@ -25,7 +29,12 @@ docs {
   patient in the session's scope; every other case (not yours, not a lab order,
   unknown id) is the same `404 PATIENT_LAB_ORDER_NOT_FOUND`.
 
-  Response `data`: everything in the list row, plus
+  Which business: `tenantId` (optional query) names the business the order belongs
+  to, as returned on the list row. Without it the session's own business is used. It
+  is always checked against the businesses the person is enrolled in: any other
+  value is the same plain `404 PATIENT_LAB_ORDER_NOT_FOUND`.
+
+  Response `data`: everything in the list row (including `tenantId` / `tenantName`), plus
   - `orderTime`, `referringDoctorName` (or `null`), `billNo` (per-tenant bill id, or `null`)
   - `testRows[]`: `{ reportId, testName, groupName, isPublished, publishedAt }`
     - a panel expands into its member tests (`groupName` = the panel name),
