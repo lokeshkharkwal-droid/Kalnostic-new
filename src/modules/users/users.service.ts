@@ -780,7 +780,7 @@ export class UsersService {
                 dateOfBirth: new Date(dto.dateOfBirth),
                 gender: dto.gender,
                 bloodGroup: dto.bloodGroup ?? null,
-                phone: dto.mobileNumber,
+                phone: personLink.phone,
                 email: dto.email,
                 address: (dto.address ??
                   Prisma.JsonNull) as Prisma.InputJsonValue,
@@ -808,7 +808,8 @@ export class UsersService {
       }
 
       await this.upsertStaffCredentials(tx, person.id, {
-        phone: dto.mobileNumber,
+        phone:
+          personLink.mode === 'create' ? personLink.phone : dto.mobileNumber,
         email: dto.email,
         username: dto.username,
         passwordHash,
@@ -962,7 +963,7 @@ export class UsersService {
                 lastName,
                 dateOfBirth: new Date('1990-01-01'),
                 gender: Gender.PREFER_NOT_TO_SAY,
-                phone: dto.mobileNumber ?? null,
+                phone: personLink.phone,
                 email: dto.email ?? null,
                 nationality: 'Indian',
                 ownerTenantId: tenantId,
@@ -981,7 +982,10 @@ export class UsersService {
       }
 
       await this.upsertStaffCredentials(tx, created.id, {
-        phone: dto.mobileNumber ?? null,
+        phone:
+          personLink.mode === 'create'
+            ? personLink.phone
+            : (dto.mobileNumber ?? null),
         email: dto.email ?? null,
         username,
         passwordHash,
@@ -2975,25 +2979,36 @@ export class UsersService {
     }
   }
 
-  /** Throw if the phone/email is already registered to another person. */
   /**
    * Decide how a new staff member connects to the shared `Person` identity, keyed
-   * on **phone** (the global de-dup key — same basis as patient creation). This is
-   * what lets "Create Patient → Create Staff with the same phone" succeed instead
-   * of being blocked: an existing person (e.g. a patient) is REUSED and gains staff
-   * identity, rather than a duplicate person being rejected.
+   * on **phone** (the global de-dup key — same basis as patient creation).
    *
-   * - Existing person for this phone, NOT yet staff in this tenant → `reuse`.
+   * - Existing person for this phone that is a **patient only** (not staff) →
+   *   `create` a SEPARATE person with **no phone** (`phone: null`). A patient and a
+   *   staff member never share one person, because they would share one login: the
+   *   staff password would replace the patient's and open her patient portal. The
+   *   phone stays with the patient (`Person.phone` is unique); the staff member signs
+   *   in with their email or username. Same rule as registering a patient whose phone
+   *   a staff member holds.
+   * - Existing person for this phone, NOT a patient and not yet staff in this tenant
+   *   (for example staff of another lab) → `reuse`.
    * - Existing person already a staff member of THIS tenant → `PersonAlreadyStaffException`.
    * - A DIFFERENT person already owns the given email → `PersonEmailTakenException`
-   *   (email can't be attached to two identities).
-   * - No person for this phone → `create` a fresh one.
+   *   (email can't be attached to two identities; this includes the patient's own
+   *   email when she holds it).
+   * - No person for this phone → `create` a fresh one that keeps the phone.
+   *
+   * @returns `reuse` with the person to extend, or `create` with the phone the new
+   *   person (and its login) may hold: the given phone, or `null` when a patient owns it
    */
   private async resolveStaffPersonForCreate(
     tenantId: string,
     phone?: string | null,
     email?: string | null,
-  ): Promise<{ mode: 'create' } | { mode: 'reuse'; personId: string }> {
+  ): Promise<
+    | { mode: 'create'; phone: string | null }
+    | { mode: 'reuse'; personId: string }
+  > {
     // Match the patient flow: `Person.phone` is stored normalized (canonical
     // 10-digit), so normalize before looking up or the reuse would miss a patient
     // entered with a country code / spaces.
@@ -3001,7 +3016,7 @@ export class UsersService {
     const byPhone = normalized
       ? await this.prisma.person.findFirst({
           where: { phone: normalized, deletedAt: null },
-          select: { id: true },
+          select: { id: true, isPatient: true, isStaff: true },
         })
       : null;
 
@@ -3012,6 +3027,20 @@ export class UsersService {
       });
       if (membership) {
         throw new PersonAlreadyStaffException(byPhone.id, tenantId);
+      }
+      if (byPhone.isPatient && !byPhone.isStaff) {
+        // Keep the patient's identity and login untouched; the staff member gets
+        // their own person without the phone.
+        if (email) {
+          const emailHolder = await this.prisma.person.findFirst({
+            where: { email, deletedAt: null },
+            select: { id: true },
+          });
+          if (emailHolder) {
+            throw new PersonEmailTakenException(email);
+          }
+        }
+        return { mode: 'create', phone: null };
       }
       if (email) {
         const byEmail = await this.prisma.person.findFirst({
@@ -3035,7 +3064,7 @@ export class UsersService {
         throw new PersonEmailTakenException(email);
       }
     }
-    return { mode: 'create' };
+    return { mode: 'create', phone: phone ?? null };
   }
 
   /**
