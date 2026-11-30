@@ -4,6 +4,7 @@ import { PasswordService } from '../security/password.service';
 import { UsernameGeneratorService } from '../security/username-generator.service';
 import { PatientCredentialService } from './patient-credential.service';
 import { NotFoundException } from '../../common/exceptions/kaltros.exception';
+import { PATIENT_TOKEN_TYPE } from './constants/patient-auth.constant';
 import {
   PatientIdentityRaceException,
   PatientLoginIdentityConflictException,
@@ -60,6 +61,11 @@ function buildTx(opts: {
   linkedPerson?: { id: string; phone: string | null; email: string | null };
   /** Mobiles of the head(s) this family member is linked to (none = not linked). */
   heads?: string[];
+  /** The lab enrolment already exists. */
+  existingEnrolment?: boolean;
+  /** Phones / emails another login (of a DIFFERENT person) already holds. */
+  loginHoldsPhone?: string[];
+  loginHoldsEmail?: string[];
 }) {
   const created: { phone: string | null; email: string | null } = {
     phone: null,
@@ -124,7 +130,37 @@ function buildTx(opts: {
       ),
     },
     personCredentials: {
-      findFirst: jest.fn().mockResolvedValue(null),
+      findFirst: jest.fn().mockImplementation(
+        ({
+          where,
+        }: {
+          where: {
+            phone?: string;
+            email?: string | { equals: string };
+            personId?: unknown;
+          };
+        }) => {
+          // The "does ANOTHER login hold this handle" check made when a login is created.
+          if (where.personId) {
+            if (where.phone && opts.loginHoldsPhone?.includes(where.phone)) {
+              return Promise.resolve({ id: 'other-login' });
+            }
+            const asked =
+              typeof where.email === 'string'
+                ? where.email
+                : where.email?.equals;
+            if (
+              asked &&
+              opts.loginHoldsEmail?.some(
+                (h) => h.toLowerCase() === asked.toLowerCase(),
+              )
+            ) {
+              return Promise.resolve({ id: 'other-login' });
+            }
+          }
+          return Promise.resolve(null);
+        },
+      ),
       findUnique: jest.fn().mockResolvedValue(opts.existingCredentials ?? null),
       create: jest.fn().mockImplementation(
         ({
@@ -145,7 +181,13 @@ function buildTx(opts: {
       ),
       update: jest.fn().mockResolvedValue({}),
     },
-    personTenantEnrollment: { upsert: jest.fn().mockResolvedValue({}) },
+    personTenantEnrollment: {
+      findUnique: jest
+        .fn()
+        .mockResolvedValue(opts.existingEnrolment ? { id: 'enr-1' } : null),
+      upsert: jest.fn().mockResolvedValue({}),
+    },
+    refreshToken: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
     patientFamilyLink: {
       findMany: jest
         .fn()
@@ -909,6 +951,325 @@ describe('PatientCredentialService — edge cases', () => {
       await run(service);
 
       expect(personDataOf(tx).email).toBeNull();
+    });
+  });
+  describe('a handle another login already holds (F5, decided 2026-11-30)', () => {
+    const linked = (phone: string | null, email: string | null) => ({
+      patient: row({ personId: 'person-1' }),
+      linkedPerson: { id: 'person-1', phone, email },
+    });
+    const createdData = (tx: ReturnType<typeof buildTx>) =>
+      (
+        tx.personCredentials.create.mock.calls[0] as [
+          { data: Record<string, unknown> },
+        ]
+      )[0].data;
+
+    it('leaves a held PHONE off and signs her in by her email instead (no failure)', async () => {
+      const tx = buildTx({
+        ...linked('9876543210', 'meena@example.com'),
+        loginHoldsPhone: ['9876543210'],
+      });
+      const { service, usernames } = build(tx);
+
+      const result = await run(service);
+
+      expect(createdData(tx)).toMatchObject({
+        phone: null,
+        email: 'meena@example.com',
+        systemUsername: null,
+      });
+      expect(usernames.generatePatientUsername).not.toHaveBeenCalled();
+      expect(result.loginIdentifier).toBe('meena@example.com');
+      expect(result.handleFallback).toBe(true);
+    });
+
+    it('gives a generated PTL- name when the phone is held and she has no email', async () => {
+      const tx = buildTx({
+        ...linked('9876543210', null),
+        loginHoldsPhone: ['9876543210'],
+      });
+      const { service, usernames } = build(tx);
+
+      const result = await run(service);
+
+      expect(usernames.generatePatientUsername).toHaveBeenCalledTimes(1);
+      expect(createdData(tx)).toMatchObject({
+        phone: null,
+        email: null,
+        systemUsername: 'PTL-K7H4M2',
+        isSystemGeneratedUsername: true,
+      });
+      expect(result.loginIdentifier).toBe('PTL-K7H4M2');
+      expect(result.handleFallback).toBe(true);
+    });
+
+    it('keeps the phone and drops a held EMAIL (any letter case)', async () => {
+      const tx = buildTx({
+        ...linked('9876543210', 'Meena@Example.com'),
+        loginHoldsEmail: ['meena@example.com'],
+      });
+      const { service } = build(tx);
+
+      const result = await run(service);
+
+      expect(createdData(tx)).toMatchObject({
+        phone: '9876543210',
+        email: null,
+      });
+      expect(result.handleFallback).toBe(true);
+    });
+
+    it('gives a PTL- name when BOTH the phone and the email are held', async () => {
+      const tx = buildTx({
+        ...linked('9876543210', 'meena@example.com'),
+        loginHoldsPhone: ['9876543210'],
+        loginHoldsEmail: ['meena@example.com'],
+      });
+      const { service, usernames } = build(tx);
+
+      await run(service);
+
+      expect(usernames.generatePatientUsername).toHaveBeenCalledTimes(1);
+      expect(createdData(tx)).toMatchObject({ phone: null, email: null });
+    });
+
+    it('is not a fallback when nothing is held: the login uses her own phone and email', async () => {
+      const tx = buildTx(linked('9876543210', 'meena@example.com'));
+      const { service } = build(tx);
+
+      const result = await run(service);
+
+      expect(createdData(tx)).toMatchObject({
+        phone: '9876543210',
+        email: 'meena@example.com',
+      });
+      expect(result.handleFallback).toBe(false);
+    });
+
+    it("asks only about OTHER people's logins (her own login never counts as a clash)", async () => {
+      const tx = buildTx(linked('9876543210', 'meena@example.com'));
+      const { service } = build(tx);
+
+      await run(service);
+
+      const asks = (
+        tx.personCredentials.findFirst.mock.calls as Array<
+          [{ where: { personId?: unknown } }]
+        >
+      ).map((c) => c[0].where.personId);
+      expect(asks).toEqual([{ not: 'person-1' }, { not: 'person-1' }]);
+    });
+
+    it('still turns a race (taken at the very same moment) into the typed 409', async () => {
+      const tx = buildTx(linked('9876543210', null));
+      tx.personCredentials.create.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('unique', {
+          code: 'P2002',
+          clientVersion: 'x',
+          meta: { target: ['person_credentials_phone_key'] },
+        }),
+      );
+      const { service } = build(tx);
+
+      await expect(run(service)).rejects.toBeInstanceOf(
+        PatientLoginIdentityConflictException,
+      );
+    });
+  });
+
+  describe('the shared temporary password is hashed once, not for every patient (F8)', () => {
+    it('hashes once for many patients', async () => {
+      const tx = buildTx({ patient: row() });
+      const { service, passwords } = build(tx);
+
+      await run(service);
+      await run(service);
+      await run(service);
+
+      expect(passwords.hash).toHaveBeenCalledTimes(1);
+      expect(tx.personCredentials.create).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not hash at all for a patient who already has a login', async () => {
+      const tx = buildTx({
+        patient: row({ personId: 'person-1' }),
+        linkedPerson: { id: 'person-1', phone: '9876543210', email: null },
+        existingCredentials: {
+          id: 'cred-1',
+          phone: '9876543210',
+          email: null,
+          systemUsername: null,
+        },
+      });
+      const { service, passwords } = build(tx);
+
+      await run(service);
+
+      expect(passwords.hash).not.toHaveBeenCalled();
+    });
+
+    it('does not remember a failed hash: the next patient tries again', async () => {
+      const tx = buildTx({ patient: row() });
+      const { service, passwords } = build(tx);
+      passwords.hash.mockRejectedValueOnce(new Error('cpu hiccup'));
+
+      await expect(run(service)).rejects.toThrow('cpu hiccup');
+      await expect(run(service)).resolves.toBeDefined();
+
+      expect(passwords.hash).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('the preview runs the same steps as the real run and saves nothing (F7)', () => {
+    const preview = (service: PatientCredentialService) =>
+      service.ensureLoginCredentials(TENANT, PATIENT, ACTOR, {
+        reset: false,
+        dryRun: true,
+      });
+
+    it('reports what the real run would do, flagged as a preview', async () => {
+      const tx = buildTx({ patient: row() });
+      const { service } = build(tx);
+
+      const result = await preview(service);
+
+      expect(result).toMatchObject({
+        preview: true,
+        identityCreated: true,
+        credentialsAlreadyExisted: false,
+        enrolmentAdded: true,
+      });
+      // the real run reports the same facts, not flagged as a preview
+      const real = await run(service);
+      expect(real).toMatchObject({
+        preview: false,
+        identityCreated: true,
+        credentialsAlreadyExisted: false,
+        enrolmentAdded: true,
+      });
+    });
+
+    it('rolls its transaction back: the work is thrown away, never committed', async () => {
+      const tx = buildTx({ patient: row() });
+      const { service, prisma } = build(tx);
+
+      await preview(service);
+
+      // the transaction callback ended by throwing (that is what makes the database roll back)
+      const callback = prisma.withTenant.mock.results[0]!
+        .value as Promise<unknown>;
+      await expect(callback).rejects.toThrow('rolled back');
+    });
+
+    it('sees a missing lab enrolment on a patient who already has a login', async () => {
+      const tx = buildTx({
+        patient: row({ personId: 'person-1' }),
+        linkedPerson: { id: 'person-1', phone: '9876543210', email: null },
+        existingCredentials: {
+          id: 'cred-1',
+          phone: '9876543210',
+          email: null,
+          systemUsername: null,
+        },
+      });
+      const { service } = build(tx);
+
+      const result = await preview(service);
+
+      expect(result).toMatchObject({
+        credentialsAlreadyExisted: true,
+        enrolmentAdded: true,
+        identityCreated: false,
+      });
+    });
+
+    it('sees that the enrolment is already there', async () => {
+      const tx = buildTx({
+        patient: row({ personId: 'person-1' }),
+        linkedPerson: { id: 'person-1', phone: '9876543210', email: null },
+        existingCredentials: {
+          id: 'cred-1',
+          phone: '9876543210',
+          email: null,
+          systemUsername: null,
+        },
+        existingEnrolment: true,
+      });
+      const { service } = build(tx);
+
+      const result = await preview(service);
+
+      expect(result.enrolmentAdded).toBe(false);
+    });
+
+    it('shows the same fallback the real run would use', async () => {
+      const tx = buildTx({
+        patient: row({ personId: 'person-1' }),
+        linkedPerson: {
+          id: 'person-1',
+          phone: '9876543210',
+          email: 'meena@example.com',
+        },
+        loginHoldsPhone: ['9876543210'],
+      });
+      const { service } = build(tx);
+
+      const result = await preview(service);
+
+      expect(result).toMatchObject({
+        handleFallback: true,
+        loginIdentifier: 'meena@example.com',
+        preview: true,
+      });
+    });
+
+    it('fails exactly like the real run when something really cannot be done', async () => {
+      const tx = buildTx({ patient: null });
+      const { service } = build(tx);
+
+      await expect(preview(service)).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+
+  describe('a staff reset ends her existing sessions', () => {
+    it('revokes her patient refresh tokens when the password is reset', async () => {
+      const tx = buildTx({
+        patient: row({ personId: 'person-1' }),
+        linkedPerson: { id: 'person-1', phone: '9876543210', email: null },
+        existingCredentials: {
+          id: 'cred-1',
+          phone: '9876543210',
+          email: null,
+          systemUsername: null,
+        },
+      });
+      const { service } = build(tx);
+
+      await service.ensureLoginCredentials(TENANT, PATIENT, ACTOR, {
+        reset: true,
+      });
+
+      expect(tx.refreshToken.updateMany).toHaveBeenCalledWith({
+        where: {
+          personId: 'person-1',
+          tokenType: PATIENT_TOKEN_TYPE,
+          isRevoked: false,
+        },
+        data: { isRevoked: true },
+      });
+    });
+
+    it('leaves her sessions alone when the login is only enabled (not reset)', async () => {
+      const tx = buildTx({
+        patient: row({ personId: 'person-1' }),
+        linkedPerson: { id: 'person-1', phone: '9876543210', email: null },
+      });
+      const { service } = build(tx);
+
+      await run(service);
+
+      expect(tx.refreshToken.updateMany).not.toHaveBeenCalled();
     });
   });
 });

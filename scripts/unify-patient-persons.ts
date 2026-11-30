@@ -6,8 +6,9 @@
  * `Person`, so they get one login in the all-labs portal, like a patient registered today.
  * Rules (see `PatientPersonUnifyService`): phone only, never by email; skips a phone held by
  * a staff Person or a soft-deleted Person; skips anything that would put two patients of one
- * lab on one Person; never touches family members or existing links; creates NO logins and NO
- * enrolments (run `enable-patient-login` afterwards).
+ * lab on one Person; leaves out patients saved as DRAFT or marked inactive (run it again once
+ * they are completed); never touches family members or existing links; creates NO logins and
+ * NO enrolments (run `enable-patient-login` afterwards).
  *
  * Safe to repeat. A failure in one phone group is logged and the run continues.
  * Writes an audit file (patient ids, Person ids, last four phone digits; no names, emails or
@@ -62,7 +63,8 @@ async function main(): Promise<void> {
 
     const s = report.skipped;
     logger.log(
-      `${APPLY ? 'Done' : 'DRY RUN result'}. Examined ${report.scanned} patients without a Person: ` +
+      `${APPLY ? 'Done' : 'DRY RUN result'}. Examined ${report.scanned} patients without a Person ` +
+        `(${report.leftOutDraftOrInactive} draft or inactive patients left out on purpose): ` +
         `${APPLY ? '' : 'would '}link ${report.linkedToExisting} to an existing Person, ` +
         `${APPLY ? '' : 'would '}create ${report.personsCreated} new Persons (linking ${report.linkedToNew} patients to them). ` +
         `Skipped: ${s.no_valid_phone} without a valid phone, ${s.phone_held_by_deleted_person} phone held by a soft-deleted Person, ` +

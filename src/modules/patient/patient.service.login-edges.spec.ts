@@ -121,6 +121,109 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
     );
   });
 
+  describe("a number that belongs to a STAFF member's account (F3, decided 2026-11-30)", () => {
+    it('never attaches the patient to the staff account: she gets her OWN account without that phone', async () => {
+      prismaMock.person.findFirst.mockResolvedValueOnce({
+        id: 'staff-person',
+        isStaff: true,
+      });
+
+      await service.create('t1', { ...base, mobile: '9876543210' }, ctx);
+
+      // a new account, and it does NOT carry the staff member's phone
+      expect(txMock.person.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ phone: null }),
+        }),
+      );
+      expect(txMock.patient.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ personId: 'person-new' }),
+        }),
+      );
+      // and the staff member's account is never touched
+      expect(txMock.person.update).not.toHaveBeenCalled();
+    });
+
+    it('still saves the number on her own patient record', async () => {
+      prismaMock.person.findFirst.mockResolvedValueOnce({
+        id: 'staff-person',
+        isStaff: true,
+      });
+
+      await service.create('t1', { ...base, mobile: '9876543210' }, ctx);
+
+      expect(txMock.patient.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ mobile: '9876543210' }),
+        }),
+      );
+    });
+
+    it('her own account carries her email when no account holds it, so she can sign in with it', async () => {
+      prismaMock.person.findFirst
+        .mockResolvedValueOnce(null) // the email: nobody holds it
+        .mockResolvedValueOnce({ id: 'staff-person', isStaff: true }); // the phone: a staff member
+
+      await service.create(
+        't1',
+        { ...base, mobile: '9876543210', email: 'riya@example.com' },
+        ctx,
+      );
+
+      expect(txMock.person.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            phone: null,
+            email: 'riya@example.com',
+          }),
+        }),
+      );
+    });
+
+    it("refuses an email some account holds, the staff member's own included", async () => {
+      prismaMock.person.findFirst
+        .mockResolvedValueOnce({ id: 'staff-person' }) // the email is the staff member's
+        .mockResolvedValueOnce({ id: 'staff-person', isStaff: true });
+
+      await expect(
+        service.create(
+          't1',
+          { ...base, mobile: '9876543210', email: 'staff@example.com' },
+          ctx,
+        ),
+      ).rejects.toBeInstanceOf(PatientEmailConflictException);
+      expect(txMock.person.create).not.toHaveBeenCalled();
+    });
+
+    it('still refuses a second patient of this lab with the same number (the same-lab rule comes first)', async () => {
+      prismaMock.person.findFirst.mockResolvedValueOnce({
+        id: 'staff-person',
+        isStaff: true,
+      });
+      prismaMock.patient.findFirst.mockResolvedValue({ id: 'earlier' });
+
+      await expect(
+        service.create('t1', { ...base, mobile: '9876543210' }, ctx),
+      ).rejects.toBeInstanceOf(PatientMobileConflictException);
+    });
+
+    it('an ordinary (non-staff) account is still joined by phone, as before', async () => {
+      prismaMock.person.findFirst.mockResolvedValueOnce({
+        id: 'person-9',
+        isStaff: false,
+      });
+
+      await service.create('t1', { ...base, mobile: '9876543210' }, ctx);
+
+      expect(txMock.person.create).not.toHaveBeenCalled();
+      expect(txMock.patient.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ personId: 'person-9' }),
+        }),
+      );
+    });
+  });
   it('refuses a number that belongs to one identity together with an email of ANOTHER identity', async () => {
     prismaMock.person.findFirst
       .mockResolvedValueOnce({ id: 'person-email' }) // by email
@@ -178,19 +281,26 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
 
 describe('PatientService.update — mobile edit (edge cases)', () => {
   let tx: {
+    $queryRaw: jest.Mock;
+    $executeRawUnsafe: jest.Mock;
     person: {
       findUnique: jest.Mock;
       findFirst: jest.Mock;
       updateMany: jest.Mock;
     };
     personCredentials: { findFirst: jest.Mock; updateMany: jest.Mock };
-    personTenantEnrollment: { count: jest.Mock };
-    patient: { count: jest.Mock };
+    patient: {
+      count: jest.Mock;
+      findFirst: jest.Mock;
+      findMany: jest.Mock;
+      update: jest.Mock;
+    };
   };
   let prisma: {
     withTenant: jest.Mock;
     patient: { findFirst: jest.Mock; update: jest.Mock };
     person: { findFirst: jest.Mock };
+    personTenantEnrollment: { findMany: jest.Mock };
   };
   let service: PatientService;
   const stored = (over: Record<string, unknown> = {}) => ({
@@ -198,6 +308,7 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
     tenantId: 't1',
     branchId: 'b1',
     personId: 'person-1',
+    firstName: 'Riya',
     mobile: '9876543210',
     ptCategoryId: null,
     isFamilyMember: false,
@@ -213,10 +324,11 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
 
   beforeEach(() => {
     tx = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      $executeRawUnsafe: jest.fn().mockResolvedValue(0),
       person: {
         findUnique: jest.fn().mockResolvedValue({
           phone: '9876543210',
-          ownerTenantId: 't1',
           isStaff: false,
         }),
         findFirst: jest.fn().mockResolvedValue(null),
@@ -226,8 +338,13 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
         findFirst: jest.fn().mockResolvedValue(null),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
-      personTenantEnrollment: { count: jest.fn().mockResolvedValue(0) },
-      patient: { count: jest.fn().mockResolvedValue(0) },
+      patient: {
+        count: jest.fn().mockResolvedValue(0),
+        // her record, read again inside the lock
+        findFirst: jest.fn().mockResolvedValue({ mobile: '9876543210' }),
+        findMany: jest.fn().mockResolvedValue([{ firstName: 'Riya' }]),
+        update: jest.fn().mockResolvedValue({ id: 'p1' }),
+      },
     };
     prisma = {
       withTenant: jest.fn((_t: string, fn: (c: unknown) => unknown) => fn(tx)),
@@ -236,6 +353,7 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
         update: jest.fn().mockResolvedValue({ id: 'p1' }),
       },
       person: { findFirst: jest.fn().mockResolvedValue(null) },
+      personTenantEnrollment: { findMany: jest.fn().mockResolvedValue([]) },
     };
     service = new PatientService(
       prisma as unknown as PrismaService,
@@ -250,15 +368,16 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
     prisma.patient.findFirst.mockImplementation(
       ownRowOnly(stored({ mobile: null })),
     );
-    tx.person.findUnique.mockResolvedValue({
-      phone: null,
-      ownerTenantId: 't1',
-      isStaff: false,
+    tx.person.findUnique.mockResolvedValue({ phone: null, isStaff: false });
+    tx.patient.findFirst.mockResolvedValue({ mobile: null });
+
+    const result = await edit('9123456789');
+
+    expect(tx.patient.update).toHaveBeenCalledTimes(1);
+    expect(result.loginNumber).toEqual({
+      status: 'blocked',
+      reason: 'ACCOUNT_NOT_IN_SYNC',
     });
-
-    await edit('9123456789');
-
-    expect(prisma.patient.update).toHaveBeenCalledTimes(1);
     expect(tx.person.updateMany).not.toHaveBeenCalled();
     expect(tx.personCredentials.updateMany).not.toHaveBeenCalled();
   });
@@ -266,25 +385,29 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
   it('does not move the login of a staff member who is also a patient', async () => {
     tx.person.findUnique.mockResolvedValue({
       phone: '9876543210',
-      ownerTenantId: null,
       isStaff: true,
     });
 
-    await edit('9123456789');
+    const result = await edit('9123456789');
 
     expect(tx.person.updateMany).not.toHaveBeenCalled();
+    expect(result.loginNumber).toEqual({
+      status: 'blocked',
+      reason: 'STAFF_ACCOUNT',
+    });
   });
 
-  it('does not move the login when another lab owns the identity', async () => {
+  it('DOES move the login when ANOTHER lab created the identity (several labs are allowed since 2026-11-30)', async () => {
+    // the identity's owner lab is no longer part of the rule
     tx.person.findUnique.mockResolvedValue({
       phone: '9876543210',
-      ownerTenantId: 'other-lab',
       isStaff: false,
     });
 
-    await edit('9123456789');
+    const result = await edit('9123456789');
 
-    expect(tx.person.updateMany).not.toHaveBeenCalled();
+    expect(tx.person.updateMany).toHaveBeenCalledTimes(1);
+    expect(result.loginNumber).toEqual({ status: 'moved' });
   });
 
   it('does not move the login while ANOTHER active patient row in this lab shares the identity', async () => {
@@ -305,13 +428,13 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
     );
 
     await expect(edit('9123456789')).resolves.toBeDefined();
-    expect(prisma.patient.update).toHaveBeenCalledTimes(1);
+    expect(tx.patient.update).toHaveBeenCalledTimes(1);
   });
 
-  it('a database failure inside the sync is swallowed too', async () => {
+  it('if the transaction itself cannot run, the whole edit fails: nothing is half-saved', async () => {
     prisma.withTenant.mockRejectedValue(new Error('connection lost'));
 
-    await expect(edit('9123456789')).resolves.toBeDefined();
+    await expect(edit('9123456789')).rejects.toThrow('connection lost');
   });
 
   it('a mobile with only letters is saved on the patient but never reaches the login', async () => {
@@ -376,8 +499,14 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
     });
 
     it('is allowed when nobody else has it', async () => {
+      // her record holds a DIFFERENT number now, so the edit really changes it
+      prisma.patient.findFirst.mockImplementation(
+        ownRowOnly(stored({ mobile: '9123456789' })),
+      );
+      tx.patient.findFirst.mockResolvedValue({ mobile: '9123456789' });
+
       await expect(edit('98765 43210')).resolves.toBeDefined();
-      expect(prisma.patient.update).toHaveBeenCalledTimes(1);
+      expect(tx.patient.update).toHaveBeenCalledTimes(1);
     });
 
     it('is not checked when the number did not change (same number written differently)', async () => {
@@ -410,6 +539,8 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
 
 describe('PatientService.update — email edit (G7)', () => {
   let tx: {
+    $queryRaw: jest.Mock;
+    $executeRawUnsafe: jest.Mock;
     person: {
       findUnique: jest.Mock;
       findFirst: jest.Mock;
@@ -417,12 +548,18 @@ describe('PatientService.update — email edit (G7)', () => {
     };
     personCredentials: { findFirst: jest.Mock; updateMany: jest.Mock };
     personTenantEnrollment: { count: jest.Mock };
-    patient: { count: jest.Mock };
+    patient: {
+      count: jest.Mock;
+      findFirst: jest.Mock;
+      findMany: jest.Mock;
+      update: jest.Mock;
+    };
   };
   let prisma: {
     withTenant: jest.Mock;
     patient: { findFirst: jest.Mock; update: jest.Mock };
     person: { findFirst: jest.Mock };
+    personTenantEnrollment: { findMany: jest.Mock };
   };
   let service: PatientService;
   const OLD = 'riya@x.com';
@@ -433,6 +570,7 @@ describe('PatientService.update — email edit (G7)', () => {
     tenantId: 't1',
     branchId: 'b1',
     personId: 'person-1',
+    firstName: 'Riya',
     mobile: '9876543210',
     email: OLD,
     ptCategoryId: null,
@@ -454,6 +592,8 @@ describe('PatientService.update — email edit (G7)', () => {
 
   beforeEach(() => {
     tx = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      $executeRawUnsafe: jest.fn().mockResolvedValue(0),
       person: {
         findUnique: jest.fn().mockResolvedValue(identity()),
         findFirst: jest.fn().mockResolvedValue(null),
@@ -464,7 +604,12 @@ describe('PatientService.update — email edit (G7)', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       personTenantEnrollment: { count: jest.fn().mockResolvedValue(0) },
-      patient: { count: jest.fn().mockResolvedValue(0) },
+      patient: {
+        count: jest.fn().mockResolvedValue(0),
+        findFirst: jest.fn().mockResolvedValue({ mobile: '9876543210' }),
+        findMany: jest.fn().mockResolvedValue([{ firstName: 'Riya' }]),
+        update: jest.fn().mockResolvedValue({ id: 'p1' }),
+      },
     };
     prisma = {
       withTenant: jest.fn((_t: string, fn: (c: unknown) => unknown) => fn(tx)),
@@ -473,6 +618,7 @@ describe('PatientService.update — email edit (G7)', () => {
         update: jest.fn().mockResolvedValue({ id: 'p1' }),
       },
       person: { findFirst: jest.fn().mockResolvedValue(null) },
+      personTenantEnrollment: { findMany: jest.fn().mockResolvedValue([]) },
     };
     service = new PatientService(
       prisma as unknown as PrismaService,

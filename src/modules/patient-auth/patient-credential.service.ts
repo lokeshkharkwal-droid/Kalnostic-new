@@ -10,7 +10,10 @@ import {
   PatientIdentityRaceException,
   PatientLoginIdentityConflictException,
 } from './exceptions/patient-auth.exceptions';
-import { PATIENT_TEMP_PASSWORD } from './constants/patient-auth.constant';
+import {
+  PATIENT_TEMP_PASSWORD,
+  PATIENT_TOKEN_TYPE,
+} from './constants/patient-auth.constant';
 
 /** Outcome of enabling / resetting a patient's portal login. */
 export interface PatientCredentialResult {
@@ -25,6 +28,28 @@ export interface PatientCredentialResult {
   tempPassword: string | null;
   /** True when the person already had login credentials (left untouched on issue). */
   credentialsAlreadyExisted: boolean;
+  /** True when this call gave the patient a NEW platform identity. */
+  identityCreated: boolean;
+  /** True when this call added the patient's lab enrolment (false: it was already there). */
+  enrolmentAdded: boolean;
+  /**
+   * True when the login does NOT use the identity's own phone or email because another login
+   * already holds it: she signs in by her email or a generated `PTL-` name instead (decided
+   * 2026-11-30). Staff must tell her how to sign in.
+   */
+  handleFallback: boolean;
+  /** True when this was a preview: everything ran, then was rolled back, nothing is saved. */
+  preview: boolean;
+}
+
+/**
+ * Thrown on purpose at the end of a preview so the transaction rolls back and nothing is saved.
+ * It carries the result the real run would have produced.
+ */
+class LoginPreviewRollback extends Error {
+  constructor(readonly result: PatientCredentialResult) {
+    super('login preview (rolled back)');
+  }
 }
 
 /** The patient columns the credential flow needs. */
@@ -67,11 +92,31 @@ const MAX_ATTEMPTS = 3;
 export class PatientCredentialService {
   private readonly logger = new Logger(PatientCredentialService.name);
 
+  /**
+   * The bcrypt hash of the shared temporary password, made once and then reused (hashing costs
+   * about a third of a second; doing it for every patient made the backfill slow). Made only when a
+   * login is actually created or reset.
+   */
+  private tempPasswordHash: Promise<string> | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly passwordService: PasswordService,
     private readonly usernameGenerator: UsernameGeneratorService,
   ) {}
+
+  /** The shared temporary password's hash: computed on first use, reused after that. */
+  private getTempPasswordHash(): Promise<string> {
+    if (!this.tempPasswordHash) {
+      this.tempPasswordHash = this.passwordService
+        .hash(PATIENT_TEMP_PASSWORD)
+        .catch((e: unknown) => {
+          this.tempPasswordHash = null; // do not cache a failure
+          throw e;
+        });
+    }
+    return this.tempPasswordHash;
+  }
 
   /**
    * Enable or reset a patient's portal login. On `reset`, an existing password is
@@ -84,7 +129,9 @@ export class PatientCredentialService {
    * @param tenantId caller's tenant (from the JWT)
    * @param patientId the patient to enable
    * @param actorId the staff person performing this (enrolment audit trail)
-   * @param options `reset: true` to force the password back to the temp password
+   * @param options `reset: true` to force the password back to the temp password;
+   *   `dryRun: true` to run exactly the same steps, report what they would do, and then
+   *   roll everything back so NOTHING is saved (the preview of the backfill script)
    * @throws NotFoundException when the patient doesn't exist in the tenant
    * @throws PatientLoginIdentityConflictException when a phone, email or username
    *   was taken by another identity at the same moment (nothing is written)
@@ -93,20 +140,16 @@ export class PatientCredentialService {
     tenantId: string,
     patientId: string,
     actorId: string,
-    options: { reset: boolean },
+    options: { reset: boolean; dryRun?: boolean },
   ): Promise<PatientCredentialResult> {
-    const passwordHash = await this.passwordService.hash(PATIENT_TEMP_PASSWORD);
-
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.runEnsure(
-          tenantId,
-          patientId,
-          actorId,
-          options,
-          passwordHash,
-        );
+        return await this.runEnsure(tenantId, patientId, actorId, options);
       } catch (e) {
+        // A preview ends by rolling back on purpose; its result is the answer.
+        if (e instanceof LoginPreviewRollback) {
+          return e.result;
+        }
         // Another request linked this patient to an identity first and this attempt
         // was rolled back (no orphan identity is left): retry, the patient now has
         // one and is reused.
@@ -136,91 +179,134 @@ export class PatientCredentialService {
     tenantId: string,
     patientId: string,
     actorId: string,
-    options: { reset: boolean },
-    passwordHash: string,
+    options: { reset: boolean; dryRun?: boolean },
   ): Promise<PatientCredentialResult> {
     return this.prisma.withTenant(tenantId, async (tx) => {
-      const patient = await tx.patient.findFirst({
-        where: { id: patientId, tenantId, deletedAt: null },
-        select: {
-          id: true,
-          personId: true,
-          branchId: true,
-          isFamilyMember: true,
-          salutation: true,
-          firstName: true,
-          middleName: true,
-          lastName: true,
-          gender: true,
-          bloodGroup: true,
-          mobile: true,
-          email: true,
-        },
-      });
-      if (!patient) {
-        throw new NotFoundException('Patient', patientId);
-      }
-
-      const personId = await this.resolveIdentity(tx, tenantId, patient);
-      const person = await tx.person.findUniqueOrThrow({
-        where: { id: personId },
-        select: { id: true, phone: true, email: true },
-      });
-
-      const existing = await tx.personCredentials.findUnique({
-        where: { personId },
-        select: { id: true, phone: true, email: true, systemUsername: true },
-      });
-
-      let credentials = existing;
-      let tempPasswordSet = false;
-      if (!existing) {
-        credentials = await this.createCredentials(tx, person, passwordHash);
-        tempPasswordSet = true;
-      } else if (options.reset) {
-        await tx.personCredentials.update({
-          where: { personId },
-          data: {
-            passwordHash,
-            isTempPassword: true,
-            failedAttempts: 0,
-            lockedUntil: null,
-          },
-        });
-        tempPasswordSet = true;
-      }
-
-      // Platform-level (RLS-exempt) enrolment index used by patient login to list
-      // the patient's businesses without reading the RLS-scoped `patients` table.
-      await tx.personTenantEnrollment.upsert({
-        where: { personId_tenantId: { personId, tenantId } },
-        create: {
-          personId,
-          tenantId,
-          branchId: patient.branchId,
-          enrolledBy: actorId,
-        },
-        update: {},
-      });
-
-      const loginIdentifier =
-        credentials?.phone ??
-        credentials?.email ??
-        credentials?.systemUsername ??
-        person.phone ??
-        person.email ??
-        '';
-      this.logger.log(
-        `Patient login ${options.reset ? 'reset' : 'enabled'}: patient ${patientId} (person ${personId}) in tenant ${tenantId} by ${actorId}`,
-      );
-      return {
+      const result = await this.ensureInTransaction(
+        tx,
+        tenantId,
         patientId,
-        personId,
-        loginIdentifier,
-        tempPassword: tempPasswordSet ? PATIENT_TEMP_PASSWORD : null,
-        credentialsAlreadyExisted: !!existing,
-      };
+        actorId,
+        options,
+      );
+      if (options.dryRun) {
+        // Roll back on purpose: the preview did every step, nothing is saved.
+        throw new LoginPreviewRollback({ ...result, preview: true });
+      }
+      return result;
     });
+  }
+
+  /** The steps of {@link ensureLoginCredentials} inside one tenant transaction. */
+  private async ensureInTransaction(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    patientId: string,
+    actorId: string,
+    options: { reset: boolean },
+  ): Promise<PatientCredentialResult> {
+    const patient = await tx.patient.findFirst({
+      where: { id: patientId, tenantId, deletedAt: null },
+      select: {
+        id: true,
+        personId: true,
+        branchId: true,
+        isFamilyMember: true,
+        salutation: true,
+        firstName: true,
+        middleName: true,
+        lastName: true,
+        gender: true,
+        bloodGroup: true,
+        mobile: true,
+        email: true,
+      },
+    });
+    if (!patient) {
+      throw new NotFoundException('Patient', patientId);
+    }
+
+    const identity = await this.resolveIdentity(tx, tenantId, patient);
+    const personId = identity.personId;
+    const person = await tx.person.findUniqueOrThrow({
+      where: { id: personId },
+      select: { id: true, phone: true, email: true },
+    });
+
+    const existing = await tx.personCredentials.findUnique({
+      where: { personId },
+      select: { id: true, phone: true, email: true, systemUsername: true },
+    });
+
+    let credentials = existing;
+    let tempPasswordSet = false;
+    let handleFallback = false;
+    if (!existing) {
+      const created = await this.createCredentials(
+        tx,
+        person,
+        await this.getTempPasswordHash(),
+      );
+      credentials = created;
+      handleFallback = created.handleFallback;
+      tempPasswordSet = true;
+    } else if (options.reset) {
+      await tx.personCredentials.update({
+        where: { personId },
+        data: {
+          passwordHash: await this.getTempPasswordHash(),
+          isTempPassword: true,
+          failedAttempts: 0,
+          lockedUntil: null,
+        },
+      });
+      // A staff reset must end her existing sessions too: a session opened before the reset
+      // would otherwise keep working with the old password's access.
+      await tx.refreshToken.updateMany({
+        where: { personId, tokenType: PATIENT_TOKEN_TYPE, isRevoked: false },
+        data: { isRevoked: true },
+      });
+      tempPasswordSet = true;
+    }
+
+    // Platform-level (RLS-exempt) enrolment index used by patient login to list
+    // the patient's businesses without reading the RLS-scoped `patients` table.
+    const hadEnrolment = !!(await tx.personTenantEnrollment.findUnique({
+      where: { personId_tenantId: { personId, tenantId } },
+      select: { id: true },
+    }));
+    await tx.personTenantEnrollment.upsert({
+      where: { personId_tenantId: { personId, tenantId } },
+      create: {
+        personId,
+        tenantId,
+        branchId: patient.branchId,
+        enrolledBy: actorId,
+      },
+      update: {},
+    });
+
+    const loginIdentifier =
+      credentials?.phone ??
+      credentials?.email ??
+      credentials?.systemUsername ??
+      person.phone ??
+      person.email ??
+      '';
+    this.logger.log(
+      `Patient login ${options.reset ? 'reset' : 'enabled'}: patient ${patientId} (person ${personId}) in tenant ${tenantId} by ${actorId}`,
+    );
+    return {
+      patientId,
+      personId,
+      loginIdentifier,
+      tempPassword: tempPasswordSet ? PATIENT_TEMP_PASSWORD : null,
+      credentialsAlreadyExisted: !!existing,
+      identityCreated: identity.created,
+      enrolmentAdded: !hadEnrolment,
+      handleFallback,
+      preview: false,
+    };
   }
 
   /**
@@ -237,13 +323,13 @@ export class PatientCredentialService {
     tx: Prisma.TransactionClient,
     tenantId: string,
     patient: PatientForLogin,
-  ): Promise<string> {
+  ): Promise<{ personId: string; created: boolean }> {
     if (patient.personId) {
       await tx.person.update({
         where: { id: patient.personId },
         data: { isPatient: true },
       });
-      return patient.personId;
+      return { personId: patient.personId, created: false };
     }
 
     const phone = patient.isFamilyMember
@@ -279,12 +365,18 @@ export class PatientCredentialService {
     if (linked.count === 0) {
       throw new PatientIdentityRaceException(patient.id);
     }
-    return created.id;
+    return { personId: created.id, created: true };
   }
 
   /**
    * Create the login: the identity's phone and email when it has them, otherwise a
    * generated `PTL-` username (flagged system-generated). Fixed temp password.
+   *
+   * **A handle another login already holds is left off, not an error** (decided 2026-11-30):
+   * login phone and email are unique, and in old data another login can hold the number or the
+   * email of an identity that does not list it. The patient then signs in by the other handle
+   * (her email) or a generated `PTL-` name, and the identity still keeps its phone. This is what
+   * the old backfill migration did for the handle, plus the `PTL-` fallback it lacked.
    */
   private async createCredentials(
     tx: Prisma.TransactionClient,
@@ -295,16 +387,42 @@ export class PatientCredentialService {
     phone: string | null;
     email: string | null;
     systemUsername: string | null;
+    handleFallback: boolean;
   }> {
-    const needsUsername = !person.phone && !person.email;
+    const [phoneHeld, emailHeld] = await Promise.all([
+      person.phone
+        ? tx.personCredentials.findFirst({
+            where: { phone: person.phone, personId: { not: person.id } },
+            select: { id: true },
+          })
+        : null,
+      person.email
+        ? tx.personCredentials.findFirst({
+            where: {
+              email: { equals: person.email, mode: 'insensitive' },
+              personId: { not: person.id },
+            },
+            select: { id: true },
+          })
+        : null,
+    ]);
+    const phone = phoneHeld ? null : person.phone;
+    const email = emailHeld ? null : person.email;
+    const handleFallback = !!phoneHeld || !!emailHeld;
+    if (handleFallback) {
+      this.logger.warn(
+        `Person ${person.id}: her ${phoneHeld ? 'phone' : ''}${phoneHeld && emailHeld ? ' and ' : ''}${emailHeld ? 'email' : ''} ${phoneHeld && emailHeld ? 'are' : 'is'} already held by another login, so her login uses ${phone || email ? 'the other handle' : 'a generated PTL- name'}`,
+      );
+    }
+    const needsUsername = !phone && !email;
     const systemUsername = needsUsername
       ? await this.usernameGenerator.generatePatientUsername()
       : null;
-    return tx.personCredentials.create({
+    const created = await tx.personCredentials.create({
       data: {
         personId: person.id,
-        phone: person.phone,
-        email: person.email,
+        phone,
+        email,
         systemUsername,
         isSystemGeneratedUsername: needsUsername,
         passwordHash,
@@ -312,6 +430,7 @@ export class PatientCredentialService {
       },
       select: { id: true, phone: true, email: true, systemUsername: true },
     });
+    return { ...created, handleFallback };
   }
 
   /**

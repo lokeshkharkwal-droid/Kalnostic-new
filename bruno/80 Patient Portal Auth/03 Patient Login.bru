@@ -51,7 +51,7 @@ docs {
   Captures `patientBootstrapToken`. Exchange it at **Select Business**.
 
   Enforces the shared lockout (10 fails → 15 min). Errors: `401
-  PATIENT_INVALID_CREDENTIALS`; `423 PATIENT_ACCOUNT_LOCKED`; `403
-  PATIENT_ACCOUNT_INACTIVE`; `403 PATIENT_NO_LOGIN_ACCESS` (identity not enrolled
+  PATIENT_INVALID_CREDENTIALS` (also for an inactive or removed account, which answers
+  exactly like a wrong password so its state is not revealed); `423 PATIENT_ACCOUNT_LOCKED`; `403 PATIENT_NO_LOGIN_ACCESS` (identity not enrolled
   as a patient anywhere — staff must run **Issue Patient Credentials** first).
 }

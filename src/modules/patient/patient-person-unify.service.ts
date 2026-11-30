@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { PatientStatus, Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { isValidPhone, normalizePhone } from '../../common/utils/phone.util';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -35,11 +35,19 @@ export interface UnifyReport {
   apply: boolean;
   startedAt: string;
   finishedAt: string;
-  /** Patients examined: active-or-not, not deleted, not family, with no Person yet. */
+  /** Patients examined: active, not DRAFT, not deleted, not family, with no Person yet. */
   scanned: number;
+  /**
+   * Patients left out on purpose because they are saved as DRAFT or marked inactive (decided
+   * 2026-11-30). Not part of `scanned`. Run the step again once a draft is completed.
+   */
+  leftOutDraftOrInactive: number;
   /** Patients linked to a Person that already existed (would be linked, in a dry run). */
   linkedToExisting: number;
-  /** New Persons created (would be created, in a dry run). */
+  /**
+   * New Persons created (would be created, in a dry run). In a real run a Person is counted
+   * only when THIS run created it, never one found because another run made it first.
+   */
   personsCreated: number;
   /** Patients linked to a Person created in this run (would be linked, in a dry run). */
   linkedToNew: number;
@@ -82,6 +90,9 @@ interface Candidate {
  * - **Skips same-lab conflicts**: it never puts two active non-family patients of one lab
  *   on one Person (registration refuses that too, and edits stop moving the login when it
  *   happens).
+ * - **Leaves out patients saved as DRAFT or marked inactive** (decided 2026-11-30): they are not
+ *   joined to any Person. They are counted in the report; once a draft is completed (or a patient
+ *   is reactivated) run this step again, it is safe to repeat.
  * - Family members are never touched. Existing links are never changed.
  * - Creates **no logins and no enrolments**: run `enable-patient-login` afterwards.
  * - A new Person copies only name, gender, blood group, phone and (if free) email: not the
@@ -111,6 +122,7 @@ export class PatientPersonUnifyService {
       startedAt,
       finishedAt: startedAt,
       scanned: 0,
+      leftOutDraftOrInactive: 0,
       linkedToExisting: 0,
       personsCreated: 0,
       linkedToNew: 0,
@@ -137,8 +149,13 @@ export class PatientPersonUnifyService {
         await this.processGroup(phone, rows, options.apply, report);
       } catch (e) {
         report.errors++;
+        // A patient that already has an audit line (linked before the failure) keeps it: one
+        // line per patient. Only the patients without an outcome yet are marked as failed.
+        const done = new Set(report.entries.map((x) => x.patientId));
         for (const row of rows) {
-          this.skip(report, row, phone, 'error');
+          if (!done.has(row.id)) {
+            this.skip(report, row, phone, 'error');
+          }
         }
         this.logger.error(
           `Phone group ending ${phone.slice(-4)} failed and was skipped: ${e instanceof Error ? e.message : String(e)}`,
@@ -163,6 +180,22 @@ export class PatientPersonUnifyService {
       select: { id: true },
     });
     for (const { id: tenantId } of tenants) {
+      // Drafts and inactive patients are left out (decided 2026-11-30); count them so the
+      // report says how many were skipped on purpose.
+      report.leftOutDraftOrInactive += await this.prisma.withTenant(
+        tenantId,
+        (tx) =>
+          tx.patient.count({
+            where: {
+              tenantId,
+              deletedAt: null,
+              isFamilyMember: false,
+              personId: null,
+              OR: [{ isActive: false }, { status: PatientStatus.DRAFT }],
+            },
+          }),
+        { timeout: 60_000 },
+      );
       const rows = (await this.prisma.withTenant(
         tenantId,
         (tx) =>
@@ -172,6 +205,8 @@ export class PatientPersonUnifyService {
               deletedAt: null,
               isFamilyMember: false,
               personId: null,
+              isActive: true,
+              status: { not: PatientStatus.DRAFT },
             },
             select: {
               id: true,
@@ -240,7 +275,10 @@ export class PatientPersonUnifyService {
 
     // Labs that already have an active non-family patient on this Person: linking another
     // one there would put two patients of one lab on one Person.
+    // The group's own patients never count against themselves: one that another run linked a
+    // moment ago is "already linked" (decided below), not a same-lab conflict.
     const takenLabs = new Set<string>();
+    const ownIds = rows.map((r) => r.id);
     if (existing) {
       for (const tenantId of new Set(rows.map((r) => r.tenantId))) {
         const already = await this.prisma.withTenant(tenantId, (tx) =>
@@ -250,6 +288,7 @@ export class PatientPersonUnifyService {
               personId: existing.id,
               deletedAt: null,
               isFamilyMember: false,
+              id: { notIn: ownIds },
             },
           }),
         );
@@ -272,11 +311,19 @@ export class PatientPersonUnifyService {
     }
 
     let personId: string | null = existing?.id ?? null;
-    const createdHere = !existing;
+    let createdHere = !existing;
     if (createdHere) {
-      report.personsCreated++;
       if (apply) {
-        personId = await this.createPerson(phone, eligible[0]!);
+        const made = await this.createPerson(phone, eligible[0]!);
+        personId = made.id;
+        // Count a Person only when THIS run created it. If a simultaneous run made it first
+        // we reuse it: the patients are linked to an existing Person.
+        createdHere = made.created;
+        if (made.created) {
+          report.personsCreated++;
+        }
+      } else {
+        report.personsCreated++;
       }
     }
 
@@ -321,7 +368,10 @@ export class PatientPersonUnifyService {
    * created it first (phone unique), use that one; if the email was taken at the same
    * moment, create it without the email.
    */
-  private async createPerson(phone: string, from: Candidate): Promise<string> {
+  private async createPerson(
+    phone: string,
+    from: Candidate,
+  ): Promise<{ id: string; created: boolean }> {
     let email = await this.freeEmail(from.email);
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -341,7 +391,7 @@ export class PatientPersonUnifyService {
           },
           select: { id: true },
         });
-        return created.id;
+        return { id: created.id, created: true };
       } catch (e) {
         if (
           !(
@@ -358,7 +408,7 @@ export class PatientPersonUnifyService {
             select: { id: true, deletedAt: true, isStaff: true },
           });
           if (winner && !winner.deletedAt && !winner.isStaff) {
-            return winner.id;
+            return { id: winner.id, created: false };
           }
           throw e;
         }

@@ -93,7 +93,8 @@ export class PatientAuthService {
    * @returns `{ bootstrapToken, mustChangePassword, businesses }`
    * @throws PatientInvalidCredentialsException on unknown identifier / bad password
    * @throws PatientAccountLockedException when locked
-   * @throws PatientAccountInactiveException when the person is inactive
+   * (An inactive or removed person is reported as PatientInvalidCredentialsException, like a
+   * wrong password: F12, decided 2026-11-30.)
    * @throws PatientNoLoginAccessException when the identity has no patient enrolment
    */
   async login(
@@ -121,7 +122,12 @@ export class PatientAuthService {
       select: { id: true, isActive: true, isPatient: true, platformMrn: true },
     });
     if (!person || !person.isActive) {
-      throw new PatientAccountInactiveException(credentials.personId);
+      // Decided 2026-11-30 (F12): a removed or inactive account answers exactly like a wrong
+      // password, so nobody can learn an account's state without knowing its password. The same
+      // password work is done so the answer also takes the same time. (A LOCKED account still
+      // says so above: the patient needs to know to wait, and locking takes 10 failed tries.)
+      await this.passwordService.verify(dto.password, credentials.passwordHash);
+      throw new PatientInvalidCredentialsException();
     }
 
     const passwordMatch = await this.passwordService.verify(

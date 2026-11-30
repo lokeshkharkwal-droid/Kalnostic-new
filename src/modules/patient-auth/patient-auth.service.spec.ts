@@ -189,7 +189,7 @@ describe('PatientAuthService', () => {
       });
     });
 
-    it('refuses an inactive person before checking the password', async () => {
+    it('an inactive person gets the SAME answer as a wrong password (F12), so her state is not revealed', async () => {
       prisma.person.findFirst.mockResolvedValue({
         id: PERSON,
         isActive: false,
@@ -198,16 +198,33 @@ describe('PatientAuthService', () => {
       });
 
       await expect(login()).rejects.toBeInstanceOf(
-        PatientAccountInactiveException,
+        PatientInvalidCredentialsException,
       );
-      expect(pw.verify).not.toHaveBeenCalled();
+      // the same password work is done, so the answer also takes the same time
+      expect(pw.verify).toHaveBeenCalledTimes(1);
+      // and it is not counted as a failed attempt (nothing to lock)
+      expect(prisma.personCredentials.update).not.toHaveBeenCalled();
     });
 
-    it('refuses a login whose person row is gone (deleted)', async () => {
+    it('a login whose person row is gone (deleted) also answers like a wrong password', async () => {
       prisma.person.findFirst.mockResolvedValue(null);
 
       await expect(login()).rejects.toBeInstanceOf(
-        PatientAccountInactiveException,
+        PatientInvalidCredentialsException,
+      );
+    });
+
+    it('a LOCKED account still says so (decided: the patient needs to know to wait)', async () => {
+      prisma.personCredentials.findFirst.mockResolvedValue({
+        id: 'cred-1',
+        personId: PERSON,
+        passwordHash: 'hash',
+        isTempPassword: false,
+        lockedUntil: new Date(Date.now() + 60_000),
+      });
+
+      await expect(login()).rejects.toBeInstanceOf(
+        PatientAccountLockedException,
       );
     });
 

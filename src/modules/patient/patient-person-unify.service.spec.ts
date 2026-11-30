@@ -38,6 +38,8 @@ interface Setup {
   /** Labs that already have an active non-family patient on a given Person: `${personId}@${tenantId}`. */
   taken?: string[];
   heldEmails?: string[];
+  /** Patients left out because they are DRAFT or inactive, per lab (the count query). */
+  leftOut?: Record<string, number>;
 }
 
 /** A mock database exposing exactly what the service touches, plus handles to inspect writes. */
@@ -81,11 +83,17 @@ function build(setup: Setup) {
       count: jest
         .fn()
         .mockImplementation(
-          ({ where }: { where: { personId: string; tenantId: string } }) =>
+          ({
+            where,
+          }: {
+            where: { personId: string | null; tenantId: string; OR?: unknown };
+          }) =>
             Promise.resolve(
-              setup.taken?.includes(`${where.personId}@${where.tenantId}`)
-                ? 1
-                : 0,
+              where.OR
+                ? (setup.leftOut?.[where.tenantId] ?? 0) // the draft / inactive count
+                : setup.taken?.includes(`${where.personId}@${where.tenantId}`)
+                  ? 1
+                  : 0,
             ),
         ),
       updateMany,
@@ -130,7 +138,7 @@ const linkedIds = (m: jest.Mock) =>
 
 describe('PatientPersonUnifyService', () => {
   describe('which patients are read', () => {
-    it('reads, inside each lab, only active-or-not, non-deleted, non-family patients with NO Person', async () => {
+    it('reads, inside each lab, only active, non-DRAFT, non-deleted, non-family patients with NO Person', async () => {
       const { service, txs } = build({
         rows: [{ id: 'p1', tenantId: T('A'), mobile: '9876543210' }],
       });
@@ -144,9 +152,37 @@ describe('PatientPersonUnifyService', () => {
             deletedAt: null,
             isFamilyMember: false,
             personId: null,
+            isActive: true,
+            status: { not: 'DRAFT' },
           },
         }),
       );
+    });
+
+    it('counts the draft and inactive patients it left out, per lab, and reports the total', async () => {
+      const { service, txs, updateMany } = build({
+        rows: [
+          { id: 'a', tenantId: T('A'), mobile: '9876543210' },
+          { id: 'b', tenantId: T('B'), mobile: '9111111111' },
+        ],
+        leftOut: { [T('A')]: 2, [T('B')]: 1 },
+      });
+
+      const r = await service.unify({ apply: true });
+
+      expect(r.leftOutDraftOrInactive).toBe(3);
+      // the count asks for exactly the patients the main read leaves out
+      expect(txs[T('A')]!.patient.count).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            personId: null,
+            OR: [{ isActive: false }, { status: 'DRAFT' }],
+          }),
+        }),
+      );
+      // left-out patients are not part of the examined total and are never linked
+      expect(r.scanned).toBe(2);
+      expect(linkedIds(updateMany).sort()).toEqual(['a', 'b']);
     });
 
     it('skips a patient without a valid phone and never touches her', async () => {
@@ -370,6 +406,14 @@ describe('PatientPersonUnifyService', () => {
         expect.objectContaining({ data: { personId: 'winner' } }),
       );
       expect(r.errors).toBe(0);
+      // the Person was made by the OTHER run: this run created none and joined an existing one
+      expect(r.personsCreated).toBe(0);
+      expect(r.linkedToNew).toBe(0);
+      expect(r.linkedToExisting).toBe(1);
+      expect(r.entries[0]).toMatchObject({
+        action: 'link_existing',
+        personId: 'winner',
+      });
     });
   });
 
@@ -527,6 +571,54 @@ describe('PatientPersonUnifyService', () => {
       expect(r.errors).toBe(1);
       expect(r.skipped.error).toBe(1);
       expect(linkedIds(updateMany)).toEqual(['good']);
+    });
+
+    it('a failure half-way through a group gives each patient ONE audit line: the one linked before it keeps hers', async () => {
+      const { service, updateMany } = build({
+        rows: [
+          { id: 'a', tenantId: T('A'), mobile: '9876543210', createdAt: at(1) },
+          { id: 'b', tenantId: T('B'), mobile: '9876543210', createdAt: at(2) },
+        ],
+      });
+      updateMany
+        .mockResolvedValueOnce({ count: 1 }) // a is linked
+        .mockRejectedValueOnce(new Error('connection reset')); // b fails
+
+      const r = await service.unify({ apply: true });
+
+      expect(r.errors).toBe(1);
+      expect(r.entries).toHaveLength(2); // one line per patient, none doubled
+      expect(r.entries.find((e) => e.patientId === 'a')).toMatchObject({
+        action: 'create_and_link',
+      });
+      expect(r.entries.find((e) => e.patientId === 'b')).toMatchObject({
+        action: 'skip',
+        reason: 'error',
+      });
+      expect(r.skipped.error).toBe(1);
+      expect(r.linkedToNew).toBe(1);
+    });
+
+    it('a patient another run linked a moment ago is "already linked", NOT a same-lab conflict', async () => {
+      const { service, updateMany, txs } = build({
+        rows: [{ id: 'a', tenantId: T('A'), mobile: '9876543210' }],
+        persons: { '9876543210': { id: 'person-x' } },
+      });
+      updateMany.mockResolvedValue({ count: 0 });
+
+      const r = await service.unify({ apply: true });
+
+      // the same-lab check never counts the group's own patients against themselves
+      expect(txs[T('A')]!.patient.count).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            personId: 'person-x',
+            id: { notIn: ['a'] },
+          }),
+        }),
+      );
+      expect(r.skipped.already_linked).toBe(1);
+      expect(r.skipped.same_lab_conflict).toBe(0);
     });
 
     it('an unexpected database failure while reading is not swallowed as "nothing to do"', async () => {

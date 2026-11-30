@@ -6,7 +6,7 @@ export class PatientInvalidCredentialsException extends KaltrosException {
   constructor() {
     super(
       'PATIENT_INVALID_CREDENTIALS',
-      'Invalid credentials',
+      'Invalid credentials, or the account is unavailable. Contact your lab if you cannot sign in.',
       {},
       HttpStatus.UNAUTHORIZED,
     );

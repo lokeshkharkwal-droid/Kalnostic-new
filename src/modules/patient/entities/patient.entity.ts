@@ -111,8 +111,6 @@ export interface CrossTenantPatientMatch {
     phone: string | null;
     email: string | null;
     address: unknown;
-    aadhaarNumber: string | null;
-    panNumber: string | null;
     emergencyContactName: string | null;
     emergencyContactNumber: string | null;
   };
@@ -134,6 +132,36 @@ export interface CrossTenantPatientMatch {
 }
 
 /** Result of `GET /patients/cross-tenant-lookup`: a match, or `null` when none. */
+/**
+ * Why a patient's login number did NOT follow an edit of her mobile (the edit itself was saved).
+ * - `STAFF_ACCOUNT`: the account belongs to a staff member.
+ * - `ACCOUNT_NOT_IN_SYNC`: her account does not hold her old number (it is already different).
+ * - `ANOTHER_RECORD_IN_THIS_LAB`: another record of this lab shares her account.
+ * - `NAME_DIFFERS_ACROSS_LABS`: her first name differs between her records, so the account may be
+ *   shared by two people.
+ * - `NUMBER_IN_USE`: another account or login already holds the new number.
+ * - `SYNC_FAILED`: it could not be checked or done (see the server log).
+ */
+export type LoginNumberBlockReason =
+  | 'STAFF_ACCOUNT'
+  | 'ACCOUNT_NOT_IN_SYNC'
+  | 'ANOTHER_RECORD_IN_THIS_LAB'
+  | 'NAME_DIFFERS_ACROSS_LABS'
+  | 'NUMBER_IN_USE'
+  | 'SYNC_FAILED';
+
+/**
+ * What happened to the patient's portal login number when her record was edited:
+ * `moved` (it now follows her new mobile), `not_applicable` (the mobile did not change, is not a
+ * valid mobile, or she has no platform account), or `blocked` (see `reason`).
+ */
+export interface LoginNumberOutcome {
+  status: 'moved' | 'not_applicable' | 'blocked';
+  reason?: LoginNumberBlockReason;
+}
+
+/** The result of editing a patient: the saved patient plus what happened to her login number. */
+export type PatientUpdateResult = Patient & { loginNumber: LoginNumberOutcome };
 export interface CrossTenantLookupResult {
   match: CrossTenantPatientMatch | null;
 }

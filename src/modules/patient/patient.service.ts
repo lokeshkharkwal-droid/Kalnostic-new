@@ -34,6 +34,9 @@ import { CreatePatientDocumentDto } from './dto/create-patient-document.dto';
 import { UpdatePatientDocumentDto } from './dto/update-patient-document.dto';
 import {
   CrossTenantLookupResult,
+  LoginNumberBlockReason,
+  LoginNumberOutcome,
+  PatientUpdateResult,
   FamilyMemberPortalLogin,
   FamilyMemberResult,
   FamilyMemberSummary,
@@ -442,8 +445,9 @@ export class PatientService {
     if (!isValidPhone(normalized)) {
       return { match: null };
     }
+    // A staff member's account is never offered as a patient identity (F3).
     const person = await this.prisma.person.findFirst({
-      where: { phone: normalized, deletedAt: null },
+      where: { phone: normalized, deletedAt: null, isStaff: false },
     });
     if (!person) {
       return { match: null };
@@ -484,8 +488,8 @@ export class PatientService {
           phone: person.phone,
           email: person.email,
           address: person.address,
-          aadhaarNumber: person.aadhaarNumber,
-          panNumber: person.panNumber,
+          // Aadhaar and PAN are NOT returned: this lookup is open to every lab's staff (decided
+          // 2026-11-30). Reusing the identity (importFromPerson) still copies them on the server.
           emergencyContactName: person.emergencyContactName,
           emergencyContactNumber: person.emergencyContactNumber,
         },
@@ -514,7 +518,7 @@ export class PatientService {
     ctx: PatientWriteContext,
   ): Promise<PatientWithHistory> {
     const person = await this.prisma.person.findFirst({
-      where: { id: personId, deletedAt: null },
+      where: { id: personId, deletedAt: null, isStaff: false },
     });
     if (!person || !person.phone) {
       throw new PersonNotFoundException(personId);
@@ -622,7 +626,7 @@ export class PatientService {
     }
     const existing = await this.prisma.person.findFirst({
       where: { phone: normalized, deletedAt: null },
-      select: { id: true },
+      select: { id: true, isStaff: true },
     });
     if (!existing) {
       // Brand-new phone → a new identity. Its email must be free, or it would be
@@ -647,6 +651,17 @@ export class PatientService {
     });
     if (localActive) {
       throw new PatientMobileConflictException(dto.mobile ?? '');
+    }
+    // The number belongs to a STAFF member's account. Never attach a patient to it (decided
+    // 2026-11-30, F3): the staff login would open the patient's records in the portal. She gets
+    // her OWN separate account without that phone (a phone can belong to one account only), so
+    // she signs in by her email or a generated PTL- name, as unify and enable already do. An
+    // email that any account holds, the staff member's included, is refused as elsewhere.
+    if (existing.isStaff) {
+      if (personByEmail) {
+        throw new PatientEmailConflictException(email ?? '');
+      }
+      return { mode: 'create', phone: null };
     }
     // The email, when supplied, must not belong to a DIFFERENT person than the one
     // this phone resolves to (an inconsistent "person X's phone + person Y's email").
@@ -1292,7 +1307,7 @@ export class PatientService {
     tenantId: string,
     dto: UpdatePatientDto,
     ctx: PatientWriteContext = { branchId: null },
-  ): Promise<Patient> {
+  ): Promise<PatientUpdateResult> {
     const existing = await this.ensurePatient(id, tenantId);
     const patch: UpdatePatientDto = { ...dto };
     // Patient details are editable tenant-wide, but PT Category is a per-branch
@@ -1335,17 +1350,19 @@ export class PatientService {
           ? undefined
           : null;
     try {
-      const updated = await this.prisma.patient.update({
-        where: { id },
-        data: {
+      // A changed mobile also moves her login number, but only when that is safe; the result
+      // says whether it moved and, if not, why. It never blocks the edit itself.
+      const { updated, loginNumber } = await this.saveWithLoginNumber(
+        tenantId,
+        id,
+        {
           ...rest,
           ...(birthDate !== undefined ? { dateOfBirth: birthDate } : {}),
           updatedBy: actorId ?? null,
         },
-      });
-      // A changed mobile also moves her login number, but only when that is safe.
-      // Runs after the edit is saved and never throws, so it can never block an edit.
-      await this.syncIdentityPhone(tenantId, existing, dto.mobile);
+        existing,
+        dto.mobile,
+      );
       await this.syncIdentityEmail(tenantId, existing, dto.email);
       // Fire-and-forget: confirm the profile change to the patient. Handled by
       // ClinicalEventListener (patient_profile_update).
@@ -1355,7 +1372,7 @@ export class PatientService {
         patientId: id,
         actorId: actorId ?? null, // `{updated_by}`
       });
-      return updated;
+      return { ...updated, loginNumber };
     } catch (e) {
       this.rethrowPatientWriteConflict(
         e,
@@ -1552,102 +1569,219 @@ export class PatientService {
   }
 
   /**
-   * After a patient's mobile is edited, carry the new number to her platform identity
-   * (`Person.phone`) and login (`PersonCredentials.phone`), so she logs in with the
-   * number she now has. Only when ALL of these hold; otherwise only the patient row
-   * keeps the new number and nothing else changes (no error, nothing is merged):
-   * - the mobile really changed (Create Order re-saves the patient on every order, so
-   *   an unchanged number is ignored) and the new number is a valid mobile;
-   * - the identity's phone is this patient's old number (a family member's identity
-   *   has no phone and is left alone);
-   * - the identity is not a staff member's, and not owned by another lab;
-   * - the patient is the only one on that identity: no other active patient row in
-   *   this lab and no enrolment in another lab (`patients` is RLS-scoped, so another
-   *   lab's rows are invisible here; the platform-level enrolment is the cross-lab
-   *   signal);
-   * - no other identity or login holds the new number.
-   * Runs in its own transaction AFTER the edit is saved: a number taken at the same
-   * moment (unique violation) simply skips the sync instead of losing the edit.
-   * Never throws.
+   * Save a patient edit and, when her mobile changed, carry the new number to her platform
+   * identity (`Person.phone`) and her login (`PersonCredentials.phone`), so she signs in with the
+   * number she now has.
+   *
+   * The record, the identity and the login are written in ONE transaction while her account is
+   * locked, and her record is re-read INSIDE the lock. So two edits at the same moment cannot
+   * interleave: the second waits, then moves the number from what the first one saved. (Before,
+   * the record and the identity were separate steps and could end up on different numbers.)
+   *
+   * The login number follows the edit only when ALL of these hold; otherwise only her patient
+   * record keeps the new number, nothing else changes, and the result says why:
+   * - the mobile really changed (Create Order re-saves the patient on every order, so an unchanged
+   *   number is ignored), the new number is a valid mobile, and she has a platform identity;
+   * - the identity is not a staff member's and still holds her old number;
+   * - no other record of THIS lab shares the identity;
+   * - her first name is the same on every record she has, in every lab where she is registered
+   *   (a different name may mean two people share the account);
+   * - no other identity or login, deleted ones included, holds the new number.
+   * Being registered in several labs no longer blocks it (decided 2026-11-30): each lab's own
+   * record changes when that lab edits it, and the first edit moves the shared login.
+   * The identity step never blocks the edit: if it cannot be done the edit is still saved.
    * @param tenantId tenant scope
+   * @param id the patient being edited
+   * @param data the validated fields to save
    * @param existing the patient row as it was before the edit
    * @param newMobile the mobile in the edit payload, or `undefined` when not sent
+   * @returns the saved patient and what happened to her login number
    */
-  private async syncIdentityPhone(
+  private async saveWithLoginNumber(
     tenantId: string,
+    id: string,
+    data: Prisma.PatientUncheckedUpdateInput,
     existing: Patient,
     newMobile: string | undefined,
-  ): Promise<void> {
-    if (newMobile === undefined || !existing.personId) {
-      return;
-    }
-    const oldPhone = normalizePhone(existing.mobile);
-    const newPhone = normalizePhone(newMobile);
-    if (newPhone === oldPhone || !isValidPhone(newPhone)) {
-      return;
-    }
+  ): Promise<{ updated: Patient; loginNumber: LoginNumberOutcome }> {
     const personId = existing.personId;
-    try {
-      const synced = await this.prisma.withTenant(tenantId, async (tx) => {
-        const person = await tx.person.findUnique({
-          where: { id: personId },
-          select: { phone: true, ownerTenantId: true, isStaff: true },
-        });
-        if (!person || person.isStaff || person.phone !== oldPhone) {
-          return false;
-        }
-        if (person.ownerTenantId && person.ownerTenantId !== tenantId) {
-          return false;
-        }
-        const [otherLabs, otherRows, heldByPerson, heldByLogin] =
-          await Promise.all([
-            tx.personTenantEnrollment.count({
-              where: { personId, tenantId: { not: tenantId }, deletedAt: null },
-            }),
-            tx.patient.count({
-              where: {
-                personId,
-                tenantId,
-                deletedAt: null,
-                id: { not: existing.id },
-              },
-            }),
-            tx.person.findFirst({
-              where: { phone: newPhone, id: { not: personId } },
-              select: { id: true },
-            }),
-            tx.personCredentials.findFirst({
-              where: { phone: newPhone, personId: { not: personId } },
-              select: { id: true },
-            }),
-          ]);
-        if (otherLabs > 0 || otherRows > 0 || heldByPerson || heldByLogin) {
-          return false;
-        }
-        // Only if the identity STILL holds the old number: a simultaneous edit that got
-        // here first already moved it, and overwriting that would leave the identity and
-        // the login on different numbers (G5). Then nothing else is changed.
-        const moved = await tx.person.updateMany({
-          where: { id: personId, phone: oldPhone },
-          data: { phone: newPhone },
-        });
-        if (moved.count === 0) {
-          return false;
-        }
-        await tx.personCredentials.updateMany({
-          where: { personId, phone: oldPhone },
-          data: { phone: newPhone },
-        });
-        return true;
+    const newPhone = normalizePhone(newMobile);
+    const applies =
+      newMobile !== undefined &&
+      !!personId &&
+      newPhone !== normalizePhone(existing.mobile) &&
+      isValidPhone(newPhone);
+    if (!applies || !personId) {
+      const updated = await this.prisma.patient.update({ where: { id }, data });
+      return { updated, loginNumber: { status: 'not_applicable' } };
+    }
+
+    // Her other labs' records are separate row-level-security scopes, so their names are read
+    // before the transaction (a small window, and it only ever blocks, never moves).
+    const names = await this.firstNamesAcrossLabs(
+      personId,
+      existing.firstName,
+      tenantId,
+    );
+    return this.prisma.withTenant(tenantId, async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "persons" WHERE "id" = ${personId} FOR UPDATE`;
+      const fresh = await tx.patient.findFirst({
+        where: { id, tenantId, deletedAt: null },
+        select: { mobile: true },
       });
-      if (synced) {
-        this.logger.log(
-          `Patient ${existing.id}: login number moved to the new mobile (person ${personId})`,
-        );
+      const updated = await tx.patient.update({ where: { id }, data });
+      const freshOld = normalizePhone(fresh?.mobile ?? existing.mobile);
+      if (newPhone === freshOld) {
+        // another edit saved this very number a moment ago: nothing to move
+        return { updated, loginNumber: { status: 'not_applicable' } };
       }
+      const loginNumber = await this.moveLoginNumber(tx, {
+        tenantId,
+        patientId: id,
+        personId,
+        oldPhone: freshOld,
+        newPhone,
+        names,
+      });
+      return { updated, loginNumber };
+    });
+  }
+
+  /**
+   * The names check of {@link saveWithLoginNumber}: is her first name the same on EVERY active
+   * primary record she has, in every lab where she is registered? Reads each lab inside its own
+   * scope. Letter case and extra spaces do not count as a difference.
+   * @returns `agree`, `differ`, or `unknown` when another lab could not be read
+   */
+  private async firstNamesAcrossLabs(
+    personId: string,
+    editedFirstName: string,
+    currentTenantId: string,
+  ): Promise<'agree' | 'differ' | 'unknown'> {
+    const key = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+    try {
+      const enrolments = await this.prisma.personTenantEnrollment.findMany({
+        where: { personId, deletedAt: null },
+        select: { tenantId: true },
+      });
+      const labs = new Set<string>([
+        currentTenantId,
+        ...enrolments.map((e) => e.tenantId),
+      ]);
+      const names = new Set<string>([key(editedFirstName)]);
+      for (const lab of labs) {
+        const rows = await this.prisma.withTenant(lab, (tx) =>
+          tx.patient.findMany({
+            where: { personId, deletedAt: null, isFamilyMember: false },
+            select: { firstName: true },
+          }),
+        );
+        for (const r of rows) {
+          names.add(key(r.firstName));
+        }
+      }
+      return names.size === 1 ? 'agree' : 'differ';
     } catch (e) {
       this.logger.warn(
-        `Patient ${existing.id} mobile saved, but her login number was not updated: ${e instanceof Error ? e.message : String(e)}`,
+        `Could not compare her names across labs: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return 'unknown';
+    }
+  }
+
+  /**
+   * The identity + login half of {@link saveWithLoginNumber}, inside its transaction (her account
+   * is already locked). Checks every condition; on any failure the identity and login are left
+   * exactly as they were and the reason is returned. The two writes sit behind a savepoint, so a
+   * failure there (a number taken at the very same instant) cannot lose the patient edit.
+   */
+  private async moveLoginNumber(
+    tx: Prisma.TransactionClient,
+    a: {
+      tenantId: string;
+      patientId: string;
+      personId: string;
+      oldPhone: string;
+      newPhone: string;
+      names: 'agree' | 'differ' | 'unknown';
+    },
+  ): Promise<LoginNumberOutcome> {
+    const blocked = (reason: LoginNumberBlockReason): LoginNumberOutcome => ({
+      status: 'blocked',
+      reason,
+    });
+    const person = await tx.person.findUnique({
+      where: { id: a.personId },
+      select: { phone: true, isStaff: true },
+    });
+    if (!person) {
+      return blocked('ACCOUNT_NOT_IN_SYNC');
+    }
+    if (person.isStaff) {
+      return blocked('STAFF_ACCOUNT');
+    }
+    if (person.phone !== a.oldPhone) {
+      return blocked('ACCOUNT_NOT_IN_SYNC');
+    }
+    const [otherRows, heldByPerson, heldByLogin] = await Promise.all([
+      tx.patient.count({
+        where: {
+          personId: a.personId,
+          tenantId: a.tenantId,
+          deletedAt: null,
+          id: { not: a.patientId },
+        },
+      }),
+      tx.person.findFirst({
+        where: { phone: a.newPhone, id: { not: a.personId } },
+        select: { id: true },
+      }),
+      tx.personCredentials.findFirst({
+        where: { phone: a.newPhone, personId: { not: a.personId } },
+        select: { id: true },
+      }),
+    ]);
+    if (otherRows > 0) {
+      return blocked('ANOTHER_RECORD_IN_THIS_LAB');
+    }
+    if (a.names === 'differ') {
+      return blocked('NAME_DIFFERS_ACROSS_LABS');
+    }
+    if (a.names === 'unknown') {
+      return blocked('SYNC_FAILED');
+    }
+    if (heldByPerson || heldByLogin) {
+      return blocked('NUMBER_IN_USE');
+    }
+    await tx.$executeRawUnsafe('SAVEPOINT login_number_move');
+    try {
+      // Only if the identity STILL holds the old number: a simultaneous change that got here
+      // first already moved it, and overwriting that would leave the identity and the login on
+      // different numbers.
+      const moved = await tx.person.updateMany({
+        where: { id: a.personId, phone: a.oldPhone },
+        data: { phone: a.newPhone },
+      });
+      if (moved.count === 0) {
+        await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT login_number_move');
+        return blocked('ACCOUNT_NOT_IN_SYNC');
+      }
+      await tx.personCredentials.updateMany({
+        where: { personId: a.personId, phone: a.oldPhone },
+        data: { phone: a.newPhone },
+      });
+      await tx.$executeRawUnsafe('RELEASE SAVEPOINT login_number_move');
+      this.logger.log(
+        `Patient ${a.patientId}: her login number moved to the new mobile (person ${a.personId})`,
+      );
+      return { status: 'moved' };
+    } catch (e) {
+      await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT login_number_move');
+      this.logger.warn(
+        `Patient ${a.patientId} mobile saved, but her login number was not updated: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return blocked(
+        this.isUniqueViolation(e) ? 'NUMBER_IN_USE' : 'SYNC_FAILED',
       );
     }
   }
