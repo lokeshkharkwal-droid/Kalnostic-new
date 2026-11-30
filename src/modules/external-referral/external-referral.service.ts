@@ -12,6 +12,9 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { BranchService } from '../branch/branch.service';
 import { ReferralListAssignmentService } from '../referral-list/referral-list-assignment.service';
+import { ReferralEditLogService } from '../referral-edit-log/referral-edit-log.service';
+import { ReferralEditLogEntry } from '../referral-edit-log/entities/referral-edit-log.entity';
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 import { ReferralPanelSettingsService } from '../referral-panel-settings/referral-panel-settings.service';
 import { ReferralUsageService } from '../referral-usage/referral-usage.service';
 import { CreateExternalReferralDto } from './dto/create-external-referral.dto';
@@ -70,6 +73,7 @@ export class ExternalReferralService {
     private readonly branchService: BranchService,
     private readonly listAssignmentService: ReferralListAssignmentService,
     private readonly referralUsage: ReferralUsageService,
+    private readonly referralEditLog: ReferralEditLogService,
   ) {}
 
   /**
@@ -456,6 +460,9 @@ export class ExternalReferralService {
    * when any related field is present. When an active branch is supplied and either
    * `branchLabTestListId`/`branchLabPanelListId` is present, the per-branch Lab Test
    * / Lab Panel List assignment is re-applied. All in one transaction.
+   * Every save that changes at least one stored field (or the branch's lists)
+   * appends one Edit History Log entry (next version, actor, edited field keys)
+   * inside the same transaction; a no-op save records nothing.
    * @param id external referral id
    * @param tenantId tenant scope
    * @param branchId active branch from the JWT (null → no list assignment written)
@@ -532,27 +539,68 @@ export class ExternalReferralService {
     }
 
     await this.prisma.withTenant(tenantId, async (tx) => {
-      await tx.externalReferral.update({ where: { id }, data });
-    });
-
-    if (
-      branchId &&
-      (dto.branchLabTestListId !== undefined ||
-        dto.branchLabPanelListId !== undefined)
-    ) {
-      await this.listAssignmentService.upsert(
+      const before = await tx.externalReferral.findFirstOrThrow({
+        where: { id, tenantId },
+      });
+      const after = await tx.externalReferral.update({ where: { id }, data });
+      const lists =
+        branchId &&
+        (dto.branchLabTestListId !== undefined ||
+          dto.branchLabPanelListId !== undefined)
+          ? await this.listAssignmentService.upsert(
+              tenantId,
+              branchId,
+              actorId,
+              ReferralType.EXTERNAL,
+              id,
+              {
+                branchLabTestListId: dto.branchLabTestListId,
+                branchLabPanelListId: dto.branchLabPanelListId,
+              },
+              tx,
+            )
+          : null;
+      await this.referralEditLog.recordChangesInTx(tx, {
         tenantId,
         branchId,
         actorId,
-        ReferralType.EXTERNAL,
-        id,
-        {
-          branchLabTestListId: dto.branchLabTestListId,
-          branchLabPanelListId: dto.branchLabPanelListId,
-        },
-      );
-    }
+        referralType: ReferralType.EXTERNAL,
+        referralId: id,
+        before,
+        after,
+        lists,
+      });
+    });
+
     return this.findById(id, tenantId, branchId);
+  }
+
+  /**
+   * A page of the external referral's Edit History Log (one entry per saved edit that
+   * changed at least one field), newest version first.
+   * @param id external referral id
+   * @param tenantId tenant scope
+   * @param query page / limit (default 10, max 50)
+   * @throws ExternalReferralNotFoundException if missing/soft-deleted (or another tenant's)
+   */
+  async findEditHistory(
+    id: string,
+    tenantId: string,
+    query: PaginationQueryDto,
+  ): Promise<PaginatedResult<ReferralEditLogEntry>> {
+    const exists = await this.prisma.externalReferral.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!exists) {
+      throw new ExternalReferralNotFoundException(id);
+    }
+    return this.referralEditLog.list(
+      tenantId,
+      ReferralType.EXTERNAL,
+      id,
+      query,
+    );
   }
 
   /**

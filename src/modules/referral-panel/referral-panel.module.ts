@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { BranchModule } from '../branch/branch.module';
+import { ReferralEditLogModule } from '../referral-edit-log/referral-edit-log.module';
 import { ReferralListModule } from '../referral-list/referral-list.module';
 import { ReferralPanelSettingsModule } from '../referral-panel-settings/referral-panel-settings.module';
 import { ReferralUsageModule } from '../referral-usage/referral-usage.module';
@@ -23,6 +24,7 @@ import { ReferralPanelUserService } from './referral-panel-user.service';
   imports: [
     PrismaModule,
     BranchModule,
+    ReferralEditLogModule,
     ReferralListModule,
     ReferralPanelSettingsModule,
     ReferralUsageModule,

@@ -1,10 +1,11 @@
 import { Injectable } from '@nestjs/common';
-import { ReferralListAssignment, ReferralType } from '@prisma/client';
+import { Prisma, ReferralListAssignment, ReferralType } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PtCategoryService } from '../pt-category/pt-category.service';
 import { ResolveListsQueryDto } from './dto/resolve-lists-query.dto';
 import {
   LabListRef,
+  ListAssignmentChange,
   ReferralListAssignmentView,
   ReferralListSelection,
   ResolvedLists,
@@ -51,6 +52,10 @@ export class ReferralListAssignmentService {
    * @param referralType which referral kind
    * @param referralId the referral row id
    * @param selection the chosen list ids (either may be null)
+   * @param client transaction client to write through (defaults to the root
+   *   client) — referral updates pass their `tx` so the assignment and the edit
+   *   log commit together
+   * @returns which of the two lists actually changed (vs the active assignment)
    */
   async upsert(
     tenantId: string,
@@ -59,15 +64,21 @@ export class ReferralListAssignmentService {
     referralType: ReferralType,
     referralId: string,
     selection: ReferralListSelection,
-  ): Promise<void> {
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<ListAssignmentChange> {
     const testListId = selection.branchLabTestListId ?? null;
     const panelListId = selection.branchLabPanelListId ?? null;
-    const existing = await this.prisma.referralListAssignment.findFirst({
+    const existing = await client.referralListAssignment.findFirst({
       where: { tenantId, branchId, referralType, referralId },
     });
+    const active = existing && !existing.deletedAt ? existing : null;
+    const change: ListAssignmentChange = {
+      testListChanged: (active?.branchLabTestListId ?? null) !== testListId,
+      panelListChanged: (active?.branchLabPanelListId ?? null) !== panelListId,
+    };
 
     if (existing) {
-      await this.prisma.referralListAssignment.update({
+      await client.referralListAssignment.update({
         where: { id: existing.id },
         data: {
           branchLabTestListId: testListId,
@@ -77,12 +88,12 @@ export class ReferralListAssignmentService {
           updatedBy: actorId,
         },
       });
-      return;
+      return change;
     }
     if (testListId === null && panelListId === null) {
-      return;
+      return change;
     }
-    await this.prisma.referralListAssignment.create({
+    await client.referralListAssignment.create({
       data: {
         tenantId,
         branchId,
@@ -94,6 +105,7 @@ export class ReferralListAssignmentService {
         updatedBy: actorId,
       },
     });
+    return change;
   }
 
   /**
