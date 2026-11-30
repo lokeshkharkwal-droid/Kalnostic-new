@@ -1,0 +1,57 @@
+meta {
+  name: Subscription Report
+  type: http
+  seq: 30
+}
+
+get {
+  url: {{baseUrl}}/siteadmin/tenants/{{tenantId}}/subscription-report
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{siteAdminToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200)
+  })
+}
+
+docs {
+  # Business Usage Report  (SiteAdmin)
+
+  Powers the SiteAdmin businesses › Actions › **Report** screen — a clone of the
+  legacy EzHealthTrack `reporting/admin/business` page.
+
+  Returns the per-business usage the external **Subscription service** acquired from
+  Kalnostics' inbound business-feature API: the monthly **bills**, each with its
+  per-feature **usage line items** (`products`). Kalnostics stores no usage locally
+  (send-only), so this is proxied live from the Subscription service's `/bills` API
+  (keyed by the tenant's integer `business_id` = `legacyTenantId` / `exchangeTenantId`).
+
+  - Auth: SiteAdmin JWT (`{{siteAdminToken}}`), permission `business:read`.
+  - Path: the tenant UUID.
+  - Returns `{ businessId, bills: [{ bill_period, reference_number, bill_status,
+    total_price, products: [{ feature_code, quantity, free_quantity, unit_price,
+    total_price }] }] }`.
+
+  Response envelope (Kalnostics standard):
+  ```json
+  { "success": true, "data": {
+      "businessId": 805,
+      "bills": [
+        { "bill_period": "2026-10-01 00:00:00", "reference_number": "EZSB-1/2026/000002",
+          "bill_status": "New", "total_price": "20301.00",
+          "products": [
+            { "feature_code": "lab-diagnostic", "quantity": 19, "free_quantity": 1, "unit_price": 500, "total_price": 9500 },
+            { "feature_code": "whatsapp", "quantity": 304, "free_quantity": 100, "unit_price": 0.5, "total_price": 152 }
+          ] }
+      ] }, "meta": { "timestamp": "…" } }
+  ```
+
+  Empty `bills` when the business is registered but has no bills yet. Requires
+  `SUBSCRIPTION_API_*` configured and the tenant registered on the Subscription server.
+}

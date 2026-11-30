@@ -5,14 +5,14 @@ meta {
 }
 
 get {
-  url: {{baseUrl}}/subscription/api/generate-business-feature-report?business_id={{subscriptionBusinessId}}&report_context=yesterday
+  url: {{subscriptionBaseUrl}}/subscription/api/generateBusinessFeatureReport?business_id={{subscriptionBusinessId}}&report_context=monthly
   body: none
   auth: none
 }
 
 params:query {
   business_id: {{subscriptionBusinessId}}
-  report_context: yesterday
+  report_context: monthly
 }
 
 headers {
@@ -20,69 +20,98 @@ headers {
   secret: {{subscriptionApiSecret}}
 }
 
-vars:pre-request {
-  subscriptionBusinessId: 347
-  subscriptionApiKey: business_ezhealthtrack_com
-  subscriptionApiSecret: bus_ez_msg@123!
-}
-
 tests {
-  test("200 OK (HTTP)", function () {
+  test("HTTP 200", function () {
     expect(res.getStatus()).to.equal(200);
   });
-  test("EZHT envelope", function () {
-    expect(res.getBody().s).to.be.oneOf(["200", "500"]);
+  test("EZHT envelope s=200|500", function () {
+    expect(String(res.getBody().s)).to.be.oneOf(["200", "500"]);
   });
 }
 
 docs {
-  # Generate Business Feature Report (INBOUND — called by the subscription scheduler)
+  # Generate Business Feature Report  (INBOUND — called by the subscription scheduler)
 
-  The **inbound** usage-reporting endpoint, ported from EzHealthTrack
-  `subscription/api/generateBusinessFeatureReport`. The external **subscription
-  scheduler** (not a browser) calls this per business, daily and monthly, to pull
-  that tenant's usage metrics.
+  Scheduled daily/monthly per-tenant usage report, ported 1:1 from EzHealthTrack
+  `subscription/api/generateBusinessFeatureReport`.
 
-  - **Auth:** NOT a business JWT. The route is `@Public()` and authenticated by the
-    shared `key` / `secret` headers (must equal `SUBSCRIPTION_API_KEY` /
-    `SUBSCRIPTION_API_SECRET` on the server). Fail-closed: a missing/incorrect pair
-    → `401 SUBSCRIPTION_API_UNAUTHORIZED`. (Set the `subscriptionApiKey` /
-    `subscriptionApiSecret` pre-request vars to your local env values.)
-  - **`business_id`** (required) — the integer id the subscription service keys the
-    client by. Resolved server-side to a tenant via `Tenant.legacyTenantId` →
-    `exchangeTenantId`. A business id with no matching tenant returns HTTP 200 with
-    body `{ s: "500", m: "Business not found!" }` (legacy contract).
-  - **`report_context`** (optional, default `yesterday`): `yesterday` / `today` →
-    the **daily** feature set for that day; `monthly` → the **monthly** feature set
-    for the current calendar month.
+  ## How to run it
+  - Set the env (Local): `subscriptionApiKey` (= `SUBSCRIPTION_API_KEY`, default
+    `kalnostic_com`), the **secret** var `subscriptionApiSecret` (= your
+    `SUBSCRIPTION_API_SECRET` — paste it once in Bruno → Environment → secret vars),
+    and `subscriptionBusinessId` (an integer business id that resolves to a tenant,
+    i.e. a tenant whose `legacyTenantId`/`exchangeTenantId` = this value).
+  - The server must be running the **updated build** (these routes are new). Base is
+    `subscriptionBaseUrl` = bare host (`http://localhost:3000`) — these routes are
+    served **outside** `/api/v1`.
 
-  Response is the raw EzHealthTrack envelope (NOT the Kalnostics `{ success, data,
-  meta }` wrapper — this route bypasses the global interceptor):
+  ## Request
+  - Method/URL: `GET /subscription/api/generateBusinessFeatureReport`
+  - Auth: `key` + `secret` headers (NOT a JWT). Wrong/absent → `401`.
+  - Query:
+    - `business_id` (required, integer)
+    - `report_context` (optional, default `yesterday`): `yesterday` / `today` →
+      the **daily** feature set for that day; `monthly` → the **monthly** feature
+      set for the current calendar month.
+
+  ## Response format
+  Raw EzHealthTrack envelope (NOT the `{ success, data, meta }` wrapper):
 
   ```json
   {
     "s": "200",
     "m": "Business feature report",
     "data": {
-      "business_id": 347,
-      "report_type": "daily",
-      "report_context": "yesterday",
-      "date_from": "2026-11-25 00:00:00",
-      "date_to": "2026-11-25 23:59:59",
+      "business_id": 805,
+      "report_type": "monthly",
+      "report_context": "monthly",
+      "date_from": "2026-11-01 00:00:00",
+      "date_to": "2026-11-30 23:59:59",
       "features": {
-        "order_count": { "count": 12 },
-        "order_amount": { "value": 48200 },
-        "sms": { "count": 30 },
-        "transaction_successful": { "count": 9 },
-        "transaction_failed": { "count": 0 }
+        "branch": { "count": 22 },
+        "diagnostic": { "count": 20 },
+        "radiology": { "count": 1 },
+        "collection_center": { "count": 1 },
+        "inventory": { "count": 0 },
+        "branch-inventory": { "count": 22 },
+        "users": { "count": 11 },
+        "user-doctor": { "count": 5 },
+        "user-assistant": { "count": 1 },
+        "user-web-b2b": { "count": 2 },
+        "user-sales": { "count": 1 },
+        "user-phlebo": { "count": 1 },
+        "user-web": { "count": 3 },
+        "machine-interface": { "count": 10 },
+        "adapter": { "count": 10 },
+        "opd": { "count": 0 }, "ipd": { "count": 0 }, "cms": { "count": 0 },
+        "user-app-sales": { "count": 0 }, "user-app-phlebo": { "count": 0 }
       }
     }
   }
   ```
 
-  Each feature carries a `count` (integer metric) or a `value` (money/aggregate).
-  **Send-only:** nothing is persisted locally — the data lives only in this
-  response. Metrics with no Kalnostics source yet are emitted as `0`:
-  `transaction_failed`, `transaction_commission_ez`/`_pg`, `whatsapp_marketing`,
-  `cms`, `user-app-sales`/`user-app-phlebo`, `adapter_filled`.
+  With `report_context=yesterday` the `features` map instead holds the daily set
+  (orders / payments / messaging):
+
+  ```json
+  "features": {
+    "order_count": { "count": 12 }, "order_amount": { "value": 48200 },
+    "discount_amount": { "value": 1500 }, "billed_amount": { "value": 46700 },
+    "transaction_successful": { "count": 9 }, "transaction_successful_amount": { "value": 46700 },
+    "transaction_refunded": { "count": 1 }, "transaction_refunded_amount": { "value": 500 },
+    "sms": { "count": 30 }, "email": { "count": 12 }, "whatsapp": { "count": 30 },
+    "adapter_filled": { "count": 0 }, "transaction_failed": { "count": 0 },
+    "whatsapp_marketing": { "count": 0 },
+    "transaction_commission_ez": { "value": 0 }, "transaction_commission_pg": { "value": 0 }
+  }
+  ```
+
+  ## Format rules
+  - Every feature is `{ "count": <int> }` OR `{ "value": <number> }` — counts are
+    whole numbers; `*_amount` / commission are monetary `value`s (rupees; may carry
+    decimals from the payment ledger).
+  - A business id that doesn't resolve to a tenant → HTTP 200 + `{ "s": "500", "m":
+    "Business not found!" }`.
+  - See the folder docs for the full feature-code reference (what each code measures
+    and which ones are currently 0-stubbed).
 }

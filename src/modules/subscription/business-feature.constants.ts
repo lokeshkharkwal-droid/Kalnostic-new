@@ -59,6 +59,21 @@ export type BusinessFeatureCode =
   (typeof BUSINESS_FEATURE)[keyof typeof BUSINESS_FEATURE];
 
 /**
+ * Aliases from the Subscription service's canonical feature **slugs** (as seeded in
+ * `olabs_subscription_features`) to our internal metric codes, for the few that
+ * differ. The scheduler/bill generator sends the plan's feature slug as the
+ * requested code; we compute the metric under its internal code and also echo it
+ * back under the requested slug so the bill line maps 1:1. Keep this in sync with
+ * the seeded feature catalogue.
+ */
+export const INBOUND_FEATURE_ALIASES: Record<string, BusinessFeatureCode> = {
+  'lab-diagnostic': BUSINESS_FEATURE.DIAGNOSTIC,
+  'lab-radiology': BUSINESS_FEATURE.RADIOLOGY,
+  'collection-branch': BUSINESS_FEATURE.COLLECTION_CENTER,
+  'machine-interfacing': BUSINESS_FEATURE.MACHINE_INTERFACE,
+};
+
+/**
  * The **daily** feature set (ports `BusinessFeature::$business_feature_daily_report`).
  * These are period-bounded activity counts/sums over a single day.
  */

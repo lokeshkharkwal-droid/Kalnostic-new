@@ -1,0 +1,82 @@
+meta {
+  name: 00 Business Login
+  type: http
+  seq: 0
+}
+
+post {
+  url: {{baseUrl}}/auth/login
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "identifier": "{{adminPhone}}",
+    "password": "{{adminPassword}}",
+    "tenantSlug": "{{tenantSlug}}"
+  }
+}
+
+vars:pre-request {
+  adminPhone: priya@email.com
+  adminPassword: Password@123
+  tenantSlug: acme-diagnostics
+}
+
+script:post-response {
+  const responseData = res.getBody();
+  if (responseData && responseData.success && responseData.data) {
+    bru.setVar("businessAccessToken", responseData.data.accessToken);
+    if (responseData.data.refreshToken) {
+      bru.setVar("businessRefreshToken", responseData.data.refreshToken);
+    }
+  }
+}
+
+tests {
+  test("HTTP 200 (or 401 on bad creds)", function () {
+    expect(res.getStatus()).to.be.oneOf([200, 401]);
+  });
+  test("captured businessAccessToken", function () {
+    if (res.getStatus() === 200) {
+      expect(bru.getVar("businessAccessToken")).to.be.a("string");
+    }
+  });
+}
+
+docs {
+  # 00 Business Login  (run FIRST for the outbound requests 01–07)
+
+  Mirrors `04 Business Auth › Login`, placed here so this folder is **self-contained**
+  — it captures `businessAccessToken`, which the business-user outbound proxy requests
+  (`01 Get Subscription` … `07 Download Bill PDF`) use via `auth: bearer`.
+
+  Fields:
+  - `identifier` — phone / email / system_username (precedence phone → email → username).
+  - `password`.
+  - `tenantSlug` — tenant subdomain slug (**required for staff login**).
+
+  Defaults point at the seeded tenant admin (`priya@email.com` / `Password@123` /
+  `acme-diagnostics`). Change them to a tenant that:
+  - you can log in as, AND
+  - has an integer `business_id` (`legacyTenantId`/`exchangeTenantId`) — otherwise the
+    outbound calls return `SUBSCRIPTION_BUSINESS_ID_MISSING` (409). Use folder `83`
+    (SiteAdmin) to register/sync a tenant first if needed.
+
+  ## IMPORTANT — the three PUBLIC endpoints need NO login
+  `08 Generate Business Feature Report`, `09 Business Feature Count` and
+  `10 Change Business Status` authenticate with the `key` / `secret` headers
+  (`subscriptionApiKey` + the secret var `subscriptionApiSecret`), NOT a JWT. You can
+  run those on their own without this login — just set the env vars (see folder docs →
+  Setup for testing).
+
+  ## Run order for the whole folder
+  1. `00 Business Login`  → `businessAccessToken`
+  2. `01–07`  outbound proxy (business JWT) — register / plans / change-plan / bills
+  3. `08–10`  inbound PUBLIC usage APIs (key/secret) — report / count / status
+}

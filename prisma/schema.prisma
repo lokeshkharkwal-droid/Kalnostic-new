@@ -9925,3 +9925,35 @@ enum BranchListSyncKind {
   LAB_TEST
   LAB_PANEL
 }
+
+/// Monthly per-tenant subscription **usage snapshot** — the Kalnostics equivalent
+/// of the EzHealthTrack `business_subscription_report` table. Each active row holds
+/// one feature's value for one month (`featureCount` for counts, `featureValue` for
+/// money/aggregate). Populated by `SubscriptionReportSnapshotService` (a daily cron
+/// refreshes the current month; a backfill seeds past months) and read by the
+/// SiteAdmin business report's month-wise tables — so every month-wise column comes
+/// from one consistent local store (exactly like EzHealthTrack). Re-running a month
+/// deactivates its prior rows (`status = 0`) and inserts fresh ones, so reads take
+/// the single active row per (tenant, feature, month). Tenant-scoped (RLS policy in
+/// prisma/rls.sql).
+model BusinessSubscriptionReport {
+  id              String    @id @default(uuid())
+  tenantId        String    @map("tenant_id")
+  reportType      String    @map("report_type") // 'monthly' (daily reserved)
+  featureCode     String    @map("feature_code")
+  featureCount    Int?      @map("feature_count")
+  featureValue    Decimal?  @map("feature_value") @db.Decimal(14, 2)
+  /// The period this row represents — the first day of the month (00:00:00).
+  dateTransaction DateTime  @map("date_transaction")
+  dateFrom        DateTime  @map("date_from")
+  dateTo          DateTime  @map("date_to")
+  status          Int       @default(1) // 1 = active, 0 = superseded
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+  deletedAt       DateTime? @map("deleted_at")
+
+  @@index([tenantId])
+  @@index([tenantId, reportType, dateTransaction])
+  @@index([deletedAt])
+  @@map("business_subscription_report")
+}

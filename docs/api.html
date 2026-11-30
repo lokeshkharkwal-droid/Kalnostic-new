@@ -350,7 +350,7 @@ Pagination metadata is returned in <code>meta</code>.</p>
   <tr><td>SiteAdminRole</td><td>CONTENT_ADMIN, OPERATIONS_ADMIN, FULL_ADMIN, SUPER_OWNER (cumulative)</td></tr>
   <tr><td>Gender</td><td>MALE, FEMALE, OTHER, PREFER_NOT_TO_SAY</td></tr>
   <tr><td>BloodGroup</td><td>A_POS, A_NEG, B_POS, B_NEG, O_POS, O_NEG, AB_POS, AB_NEG, UNKNOWN</td></tr>
-  <tr><td>Profile keys</td><td>business_admin, branch_admin, doctor, lab_technician, receptionist, patient</td></tr>
+  <tr><td>Profile keys</td><td>business_admin, branch_admin, doctor, lab_technician, receptionist, patient (+ the User Management v2.0 roles, incl. <code>typist</code>; full list: <code>GET /users/manage/roles</code>)</td></tr>
 </table>
 
 <h2 id="profiles">Business profiles &amp; branches</h2>
@@ -364,6 +364,7 @@ profiles have <code>branch_id = NULL</code>.</p>
   <tr><td><code>doctor</code></td><td>Doctor</td><td>Branch</td><td>OPD, IPD, DIAGNOSTIC</td></tr>
   <tr><td><code>lab_technician</code></td><td>Lab Technician</td><td>Branch</td><td>DIAGNOSTIC, IPD</td></tr>
   <tr><td><code>receptionist</code></td><td>Receptionist</td><td>Branch</td><td>DIAGNOSTIC, OPD, IPD, PHARMACY, FRANCHISE</td></tr>
+  <tr><td><code>typist</code></td><td>Typist</td><td>Branch</td><td>DIAGNOSTIC, RADIOLOGY, BLOOD_BANK, COMBINED, TECHNICIAN (default modules: lab_operations + registration)</td></tr>
   <tr><td><code>patient</code></td><td>Patient</td><td>Tenant-level</td><td>— (no branch)</td></tr>
 </table>
 
@@ -1536,22 +1537,24 @@ dateFrom=ISO&amp;dateTo=ISO  # optional inclusive date-range filter</pre>
 
 <!-- ───────────────────────── SUBSCRIPTION USAGE API ───────────────────────── -->
 <h2 id="subscription-usage">Subscription Usage API <span style="font-size:13px;color:var(--muted)">(inbound — called by the subscription scheduler)</span></h2>
-<div class="note">The external <b>subscription service</b> pulls per-tenant usage metrics from Kalnostics
-(ported from EzHealthTrack <code>subscription/api/*</code>). These routes are <b>Public</b> (no business JWT);
-they authenticate with the shared <code>key</code> / <code>secret</code> headers
-(= <code>SUBSCRIPTION_API_KEY</code> / <code>SUBSCRIPTION_API_SECRET</code>), checked constant-time and
-<b>fail-closed</b> (<code>401 SUBSCRIPTION_API_UNAUTHORIZED</code>). <code>business_id</code> (integer) is
-resolved to a tenant via <code>legacyTenantId</code> → <code>exchangeTenantId</code>; no match returns
-HTTP 200 with <code>{ s:"500", m:"Business not found!" }</code>. Responses are the raw EzHealthTrack
-<code>{ s, m, data }</code> envelope (these routes <b>bypass the global response interceptor</b>), and the
-flow is <b>send-only</b> — nothing is persisted. Each metric carries a <code>count</code> or a
-<code>value</code>; metrics with no source yet (<code>transaction_failed</code>,
-<code>transaction_commission_ez/pg</code>, <code>whatsapp_marketing</code>, <code>cms</code>,
-<code>user-app-sales/phlebo</code>, <code>adapter_filled</code>) are emitted as <code>0</code>.</div>
+<div class="note">The external <b>subscription service</b> calls Kalnostics (ported 1:1 from EzHealthTrack
+<code>subscription/api/*</code>). These routes keep their <b>exact legacy URLs</b> and are served
+<b>outside the <code>/api/v1</code> prefix</b> (excluded in <code>main.ts</code>, like the EMI routes),
+so the scheduler calls the same <code>/subscription/api/…</code> URLs with only a host change. They are
+<b>Public</b> (no business JWT) and authenticate with the shared <code>key</code> / <code>secret</code>
+headers (= <code>SUBSCRIPTION_API_KEY</code> / <code>SUBSCRIPTION_API_SECRET</code>), checked
+constant-time and <b>fail-closed</b> (<code>401 SUBSCRIPTION_API_UNAUTHORIZED</code>).
+<code>business_id</code> (integer) is resolved to a tenant via <code>legacyTenantId</code> →
+<code>exchangeTenantId</code>; no match returns HTTP 200 with <code>{ s:"500", m:"Business not found!" }</code>.
+Responses are the raw EzHealthTrack <code>{ s, m, data }</code> envelope (these routes <b>bypass the global
+response interceptor</b>). Usage reporting is <b>send-only</b> (nothing persisted); metrics with no source
+yet (<code>transaction_failed</code>, <code>transaction_commission_ez/pg</code>,
+<code>whatsapp_marketing</code>, <code>cms</code>, <code>user-app-sales/phlebo</code>,
+<code>adapter_filled</code>) are emitted as <code>0</code>.</div>
 
 <div class="ep" id="subscription-generate-report">
-  <div><span class="m get">GET</span><span class="path">/api/v1/subscription/api/generate-business-feature-report</span></div>
-  <div class="tags"><span class="tag">Public</span><span class="tag">key/secret headers</span></div>
+  <div><span class="m get">GET</span><span class="path">/subscription/api/generateBusinessFeatureReport</span></div>
+  <div class="tags"><span class="tag">Public</span><span class="tag">key/secret headers</span><span class="tag">no /api/v1</span></div>
   <p>Scheduled daily/monthly report for one business. Query: <code>business_id</code> (required),
   <code>report_context</code> = <code>yesterday</code> (default) / <code>today</code> (daily set) or
   <code>monthly</code> (monthly set).</p>
@@ -1561,12 +1564,23 @@ flow is <b>send-only</b> — nothing is persisted. Each metric carries a <code>c
 </div>
 
 <div class="ep" id="subscription-feature-count">
-  <div><span class="m post">POST</span><span class="path">/api/v1/subscription/api/business-feature-count</span></div>
-  <div class="tags"><span class="tag">Public</span><span class="tag">key/secret headers</span></div>
+  <div><span class="m post">POST</span><span class="path">/subscription/api/businessFeatureCount</span></div>
+  <div class="tags"><span class="tag">Public</span><span class="tag">key/secret headers</span><span class="tag">no /api/v1</span></div>
   <p>Ad-hoc count for an explicit period + feature subset. Body: <code>business_id</code> (required),
   optional <code>bill_period_from</code>/<code>bill_period_to</code>
   (<code>YYYY-MM-DD</code> or <code>YYYY-MM-DD HH:mm:ss</code>) and optional <code>bill_features[]</code>
   (defaults to the full catalogue). <code>data</code> is the <code>{ code → metric }</code> map.</p>
+</div>
+
+<div class="ep" id="subscription-change-status">
+  <div><span class="m get">GET</span><span class="path">/subscription/api/changeBusinessStatus</span></div>
+  <div class="tags"><span class="tag">Public</span><span class="tag">key/secret headers</span><span class="tag">no /api/v1</span></div>
+  <p>Suspend / reactivate a business (dunning). Query: <code>business_id</code> (required),
+  <code>grace_period</code> (required, days, <code>&gt; 0</code>), <code>action</code> =
+  <code>suspend</code> | <code>active</code>. Sets <code>Tenant.subscriptionStatus</code>
+  (<code>SUSPENDED</code>/<code>ACTIVE</code>) and fires the suspend/reinstate notification; a suspend is
+  held off while <code>gracePeriodEndsAt</code> is still in the future
+  (<code>{ s:"200", m:"Business is within the grace period; not suspended." }</code>).</p>
 </div>
 
 <!-- ───────────────────────── LAB TESTS ───────────────────────── -->
@@ -3337,7 +3351,7 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   defaults <code>ACTIVE</code>). <code>content</code> is rich-text HTML (Tiptap editor on the
   frontend), sanitized on render, not on write. <span class="pill">409
   OVERALL_RESULT_TEMPLATE_NAME_CONFLICT</span> if <code>name</code> already exists (active rows,
-  this tenant). Requires the Technician/Laboratory module's write permission — a technician-only
+  this tenant). Requires the Reporting (lab_operations) module's write permission — a technician-only
   token is rejected with <span class="pill">403</span>.</p>
 </div>
 
@@ -3413,7 +3427,7 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   the rules they printed with before.</p>
   <p>Picking a Highlight style other than the parameter's own (Bold and Red when the parameter has no style) needs the
   <b>Change abnormal style</b> permission (<code>lab_operations:reporting__change_abnormal_style</code>, granted by default
-  to every role that has the Laboratory module); re-saving a style already saved on that row does not. Without the permission →
+  to every role that has the Reporting (lab_operations) module); re-saving a style already saved on that row does not. Without the permission →
   <span class="pill">403 ABNORMAL_STYLE_CHANGE_NOT_ALLOWED</span> and nothing is written. A Re-run or a return resets the
   choice to <code>DEFAULT</code>. A value is a comparable number when it is an optional <code>+</code>/<code>-</code>, digits and
   at most one decimal point (<code>135</code>, <code>-2.1</code>, <code>.5</code>); <code>&lt;5</code>, <code>1,200</code>,

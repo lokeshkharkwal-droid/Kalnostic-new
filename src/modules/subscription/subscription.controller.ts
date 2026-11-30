@@ -11,6 +11,7 @@ import type { Response } from 'express';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { SubscriptionService } from './subscription.service';
 import { SubscriptionUpstreamExceptionFilter } from './filters/subscription-upstream-exception.filter';
+import { AllowSuspended } from '../../common/decorators/allow-suspended.decorator';
 import { ChangePlanDto } from './dto/change-plan.dto';
 
 /**
@@ -21,6 +22,10 @@ import { ChangePlanDto } from './dto/change-plan.dto';
  */
 @Controller('subscription')
 @UseFilters(SubscriptionUpstreamExceptionFilter)
+// A suspended/cancelled business must still reach its own subscription screen to
+// view status and renew (change plan), so the whole controller bypasses the
+// subscription-active guard.
+@AllowSuspended()
 export class SubscriptionController {
   constructor(private readonly service: SubscriptionService) {}
 

@@ -1,0 +1,49 @@
+meta {
+  name: 83 Subscription Registration E2E
+  seq: 83
+}
+
+docs {
+  End-to-end flow to verify that a tenant is registered correctly on the external
+  **Subscription** service (and to read back whether it is registered). Run the
+  requests top to bottom — each captures a variable the next one needs:
+
+    01 SiteAdmin Login                  -> captures siteAdminToken
+    02 Sync Exchange Ids                -> ensures every tenant has an integer business id
+    03 List Tenants (pick one)          -> captures flowSubTenantId / -Name
+    04 Subscription Plans (connectivity)-> read-only: proves the real service is reachable + key/secret valid (creates nothing)
+    05 Register Tenant With Subscription-> registers the tenant on the Subscription server (POST /clients)
+    06 Subscription Status (verify)     -> the GET API: is this tenant registered? (data non-null = yes)
+    07 (Optional) Change Subscription Plan -> assigns a plan (POST /orders)
+
+  How the mapping works:
+  - The tenant comes from the `:id` path; the backend resolves the integer
+    `business_id` the Subscription service keys the client by as
+    `legacyTenantId ?? exchangeTenantId`, and builds the register payload (name /
+    address / contact) from the tenant record. The client never supplies a
+    business id.
+  - Step 06 (`subscription-status`) is proxied from the service's
+    `GET /clients/show?business_id=<id>`. A non-null `data` IS the proof the tenant
+    is in the Subscription service's client list (the programmatic equivalent of
+    it appearing at `/subscription/client`).
+
+  Prerequisites:
+  - Backend running ({{baseUrl}} = http://localhost:3000/api/v1) and the seeded
+    super_owner (admin@kalnostics.com / SuperSecret1).
+  - `SUBSCRIPTION_API_URL` / `SUBSCRIPTION_API_KEY` / `SUBSCRIPTION_API_SECRET` set.
+    For the real Kalnostic service: url
+    `https://subscription.ezhealthtrack.com/subscription/api/v1`, key
+    `kalnostic_com`, secret `ZXpfbXNnQDEyMyE=`.
+
+  Root-cause guide if a step fails:
+  - 04/05/06 `SUBSCRIPTION_NOT_CONFIGURED` (503) — env not set/loaded; restart the backend.
+  - 05 `SUBSCRIPTION_BUSINESS_ID_MISSING` (409) — the tenant has no
+    `legacyTenantId`/`exchangeTenantId`; run Step 02 first, then retry.
+  - 04/05 `SUBSCRIPTION_UNREACHABLE` (502) — the service URL is wrong or not
+    reachable from this host (network/DNS/firewall).
+  - 05 `SUBSCRIPTION_REGISTRATION_FAILED` (502) — the service rejected the call
+    (usually a bad key/secret, or the service's own validation). The upstream
+    message is logged server-side (`pm2 logs kalnostics-backend`).
+  - 06 returns `data: null` after a 200 register — the service did not persist the
+    client; check that the `business_id` sent matches what the service expects.
+}
