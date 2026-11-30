@@ -2257,6 +2257,14 @@ CREATE POLICY business_inventory_settings_tenant_isolation ON business_inventory
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());
 
+-- ── Business subscription report (monthly usage snapshot store) ──────────────
+ALTER TABLE "business_subscription_report" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "business_subscription_report" FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "business_subscription_report_tenant_isolation" ON "business_subscription_report";
+CREATE POLICY "business_subscription_report_tenant_isolation" ON "business_subscription_report"
+    USING (tenant_id = current_tenant_id())
+    WITH CHECK (tenant_id = current_tenant_id());
+
 -- ── referral_edit_logs + junctions ────────────────────────────────────────────
 -- Edit History Log of the referral registries: append-only entries plus one
 -- junction table per referral kind (panel / doctor / external / internal). Never

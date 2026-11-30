@@ -43,9 +43,10 @@ docs {
 
   - `{ "match": null }` — no cross-tenant identity for that number.
   - `{ "match": { person, ownerTenant, existsInCurrentTenant } }`:
-    - `person` — the shared identity (full details, by design): `id`,
-      `platformMrn`, name parts, `gender`, `bloodGroup`, `dateOfBirth`, `phone`,
-      `email`, `address`, `aadhaarNumber`, `panNumber`, emergency contact.
+    - `person` — the shared identity: `id`, `platformMrn`, name parts, `gender`,
+      `bloodGroup`, `dateOfBirth`, `phone`, `email`, `address`, emergency contact.
+      **Aadhaar and PAN are NOT returned** (this lookup is open to every lab's
+      staff); Import From Person still copies them on the server.
     - `ownerTenant` — the business that first registered the person
       (`id`, `name`, `shortName`, `email`, `phone`, `logoUrl`), or `null`.
     - `existsInCurrentTenant` — `true` when the caller's tenant already has this
@@ -55,5 +56,7 @@ docs {
 
   - Reads only the non-RLS `persons`/`tenants` tables plus a tenant-scoped
     `patients` existence check — no tenant isolation is bypassed.
+  - A staff member's account is never offered as a patient identity: a number held by
+    a staff member gives `{ match: null }`.
   - Available to any authenticated business user (no extra permission).
 }

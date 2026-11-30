@@ -14,6 +14,7 @@ import {
   SubscriptionBill,
   SubscriptionClientRecord,
   SubscriptionPlan,
+  SubscriptionUsageReport,
 } from './entities/subscription.entity';
 import {
   SubscriptionBusinessIdMissingException,
@@ -202,6 +203,30 @@ export class SubscriptionService {
     const resp = await this.client.getBills(peer, businessId);
     if (!this.client.isOk(resp)) return [];
     return this.listFrom<SubscriptionBill>(resp);
+  }
+
+  /**
+   * The tenant's subscription **usage report** — the monthly bills the
+   * Subscription service generated for this business, each carrying its
+   * per-feature usage line items (the data the Subscription service acquired from
+   * the inbound business-feature API). Powers the SiteAdmin business report
+   * screen (a clone of the legacy EzHealthTrack `reporting/admin/business` page).
+   *
+   * Read-only: Kalnostics stores no usage locally, so this reflects exactly what
+   * the Subscription service holds. Returns an empty `bills` list when the
+   * business is registered but has no bills yet.
+   * @param tenantId the tenant's UUID (SiteAdmin passes it explicitly)
+   * @throws SubscriptionNotConfiguredException when the integration is unconfigured
+   * @throws SubscriptionBusinessIdMissingException when the tenant has no business id
+   */
+  async getUsageReport(tenantId: string): Promise<SubscriptionUsageReport> {
+    this.ensureConfigured();
+    const { businessId, peer } = await this.resolveBusiness(tenantId);
+    const resp = await this.client.getBills(peer, businessId);
+    const bills = this.client.isOk(resp)
+      ? this.listFrom<SubscriptionBill>(resp)
+      : [];
+    return { businessId, bills };
   }
 
   /**

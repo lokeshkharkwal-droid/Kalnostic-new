@@ -51,6 +51,38 @@ docs {
   **Delete Patient**.)
 
   `tenantId`/`branchId` are never accepted. A duplicate active `mobile` in the
-  tenant → 409 `PATIENT_MOBILE_CONFLICT`. 404 `PATIENT_NOT_FOUND` if
-  missing/other tenant.
+  tenant → 409 `PATIENT_MOBILE_CONFLICT`, however the number is written
+  (`98765 43210`, `98765-43210`, `+9198765…` count as the same number as `9876543210`;
+  family members, who share a household number, are exempt). An `email` that belongs to
+  ANOTHER person (any lab, any letter case) → 409 `PATIENT_EMAIL_CONFLICT`, like
+  registration (family members are exempt; her own email, or only a change of its letter
+  case, is fine). 404 `PATIENT_NOT_FOUND` if missing/other tenant.
+
+  **Portal login number:** when `mobile` really changes (a re-save of the same
+  number is ignored) and the new number is a valid mobile, the patient's portal login
+  number follows it when: she has a platform account that is not a staff member's and
+  still holds her old number; no other record of THIS lab shares the account; and no
+  other account (deleted ones included) or login holds the new number. Being registered
+  in several labs does not block it, and neither does a different first name on her other
+  records: if two people share one account (for example a father and his daughter on one
+  family number), the first edit moves the shared login and the other person signs in with
+  the new number too. The record, the account and the login are written in ONE transaction
+  while her account is locked, so two edits at the same moment cannot split them. Each
+  lab's own record changes when that lab edits it; the first edit moves the shared login.
+  Otherwise only the patient record changes and she keeps logging in with her old number
+  (nothing is merged, no error).
+
+  The response is the saved patient plus `loginNumber: { status, reason? }`:
+  `moved` (the login number now follows), `not_applicable` (the mobile did not change,
+  is not a valid mobile, or she has no platform account) or `blocked` with a `reason`:
+  `STAFF_ACCOUNT`, `ACCOUNT_NOT_IN_SYNC` (her account does not hold her old number),
+  `ANOTHER_RECORD_IN_THIS_LAB`, `NUMBER_IN_USE` or `SYNC_FAILED`. The edit itself is never blocked by this.
+
+  **Portal login email:** when `email` really changes (not just its letter case) and she
+  had an email before, her login email follows it under the same safety rules as the
+  number: she is the sole holder of her identity, the identity's email was her old
+  email, it is not a staff member's or another lab's identity, and no other identity or
+  login holds the new address (any letter case). Otherwise only the patient record
+  changes and her login email stays as it was (no error). Her phone login is never
+  affected by an email edit.
 }

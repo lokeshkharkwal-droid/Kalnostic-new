@@ -294,6 +294,56 @@ export class ExchangeClient {
   }
 
   /**
+   * Fetch a tenant's Exchange usage counts **for a billing period**
+   * (`GET /clientsbilling/show` with `period_from` / `period_to`). This is the
+   * exact call the legacy `Exchange::getExchangeUsages($business_id, $from, $to)`
+   * makes: the period travels in the signed envelope's inner `data`
+   * (`{ period_from, period_to }`) on a GET with a JSON body, so it goes through
+   * the `node:http` transport (fetch forbids a GET body). The Exchange is the
+   * single source of truth for communication usage (SMS / Email / WhatsApp /
+   * WhatsApp-marketing) — the response keys are read by
+   * {@link ExchangeRegistrationService.getUsageForPeriod}. Returns null (never
+   * throws) when unconfigured/unreachable so callers degrade to zero.
+   * @param peer tenant context (`peer.tenantId` = integer `exchangeTenantId`)
+   * @param businessId the integer id the Exchange knows the client by
+   * @param periodFrom inclusive lower bound, gateway-local `YYYY-MM-DD HH:mm:ss`
+   * @param periodTo inclusive upper bound, gateway-local `YYYY-MM-DD HH:mm:ss`
+   */
+  async getClientBillingForPeriod(
+    peer: ExchangePeer,
+    businessId: number,
+    periodFrom: string,
+    periodTo: string,
+  ): Promise<ExchangeClientResponse | null> {
+    const url = this.config.get<string>('exchange.url');
+    const key = this.config.get<string>('exchange.key');
+    const secret = this.config.get<string>('exchange.secret');
+    if (!url || !key || !secret) return null;
+
+    const envelope = {
+      data: {
+        key,
+        secret,
+        peer_tenant_id: Number(peer.tenantId),
+        peer_branch_id: 0,
+        peer_tenant_info: peer.tenantInfo ?? '',
+        peer_server_url:
+          peer.serverUrl ??
+          this.config.get<string>('exchange.frontendUrl') ??
+          '',
+        peer_branch_info: '',
+        data: { period_from: periodFrom, period_to: periodTo },
+      },
+    };
+    return this.requestWithBody<ExchangeClientResponse>(
+      'GET',
+      `${this.baseUrl(url)}/clientsbilling/show?sbusiness_id=${businessId}`,
+      peer.tenantId,
+      envelope,
+    );
+  }
+
+  /**
    * Was a `/clients` call accepted? The Exchange returns `s === '200'` on success.
    * @param resp a client response (or null)
    */

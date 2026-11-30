@@ -2,6 +2,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PtCategoryService } from '../pt-category/pt-category.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
+import { PatientCredentialService } from '../patient-auth/patient-credential.service';
 import { PatientService } from './patient.service';
 import { PatientOtherBranchException } from './exceptions/patient.exceptions';
 
@@ -48,6 +49,11 @@ describe('PatientService — cross-branch edits keep the PT category', () => {
       { findById: findCategory } as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
       { emitAsync: jest.fn() } as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   });
 

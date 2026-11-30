@@ -58,6 +58,26 @@ export class SubscriptionPlanChangeFailedException extends KaltrosException {
 }
 
 /**
+ * 403 — the caller's tenant has a blocked subscription (`SUSPENDED` or
+ * `CANCELLED`). Ports the EzHealthTrack `Login::checkIsBusinessActive()` gate
+ * (`BUSINESS_FLAG != 0` → blocked) adapted to our `SubscriptionStatus`. The
+ * `status` is logged server-side (context) so support can see *why* without it
+ * leaking to the client. Enforced by {@link SubscriptionActiveGuard}; SiteAdmin,
+ * patients, auth and `@Public()` / `@AllowSuspended()` routes bypass it so the
+ * business can still log in and reach its renewal/subscription screen.
+ */
+export class BusinessSuspendedException extends KaltrosException {
+  constructor(status: string, tenantId: string) {
+    super(
+      'BUSINESS_SUBSCRIPTION_INACTIVE',
+      'Your subscription is inactive. Please renew it to continue using the service.',
+      { status, tenantId },
+      HttpStatus.FORBIDDEN,
+    );
+  }
+}
+
+/**
  * 401 — an inbound usage-report call (from the subscription scheduler) failed the
  * shared `key`/`secret` check, or the credentials are not configured on this
  * instance (fail-closed — unlike the legacy EzHealthTrack endpoint, which was

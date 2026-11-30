@@ -1,0 +1,44 @@
+meta {
+  name: 06 Subscription Status (verify)
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{baseUrl}}/siteadmin/tenants/{{flowSubTenantId}}/subscription-status
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{siteAdminToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("tenant IS registered (data is non-null)", function () {
+    expect(res.getBody().data).to.not.equal(null);
+  });
+  test("record carries a business id", function () {
+    const d = res.getBody().data || {};
+    expect(d.business_id != null || d.id != null).to.equal(true);
+  });
+}
+
+docs {
+  Step 6. **The GET verification API** — is this tenant registered on the
+  Subscription service? Proxies the service's `GET /clients/show?business_id=<id>`.
+  Requires `business:read`.
+
+  - `data` is a non-null client record → **registered**. This record is exactly
+    what the Subscription service holds for the tenant, i.e. the programmatic proof
+    it appears in the service's client list at `/subscription/client`. Match
+    `data.name` / `data.contact_email` / `data.business_id` to the tenant to be sure
+    it is the right client.
+  - `data` is `null` → **not registered** (run Step 5 first).
+
+  Use this on its own at any time (independent of the register step) to check a
+  tenant's current registration state.
+}

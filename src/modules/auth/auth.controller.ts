@@ -15,13 +15,20 @@ import { SwitchProfileDto } from './dto/switch-profile.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { Public } from './decorators/public.decorator';
 import { CurrentUser } from './decorators/current-user.decorator';
+import { AllowSuspended } from '../../common/decorators/allow-suspended.decorator';
 import type { JwtPayload } from './types/jwt-payload.type';
 
 /**
  * Business auth endpoints. `login` and `refresh` are public; the rest require
  * a valid business JWT (enforced by the global `JwtAuthGuard`).
+ *
+ * The whole controller is `@AllowSuspended()` so a business with a blocked
+ * subscription can still authenticate, see itself (`me`), switch profile, and
+ * log out — otherwise it would be locked out of the very screens it needs to
+ * recover (the subscription-active guard runs on every other route).
  */
 @Controller('auth')
+@AllowSuspended()
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
