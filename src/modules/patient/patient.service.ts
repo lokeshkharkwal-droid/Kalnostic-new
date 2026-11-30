@@ -1584,11 +1584,11 @@ export class PatientService {
    *   number is ignored), the new number is a valid mobile, and she has a platform identity;
    * - the identity is not a staff member's and still holds her old number;
    * - no other record of THIS lab shares the identity;
-   * - her first name is the same on every record she has, in every lab where she is registered
-   *   (a different name may mean two people share the account);
    * - no other identity or login, deleted ones included, holds the new number.
-   * Being registered in several labs no longer blocks it (decided 2026-11-30): each lab's own
-   * record changes when that lab edits it, and the first edit moves the shared login.
+   * Being registered in several labs does not block it (decided 2026-11-30), and neither does a
+   * different first name on her other records (decided 2026-11-30): if two people share one
+   * account, the first edit moves the shared login and the other person signs in with the new
+   * number too. Each lab's own record changes only when that lab edits it.
    * The identity step never blocks the edit: if it cannot be done the edit is still saved.
    * @param tenantId tenant scope
    * @param id the patient being edited
@@ -1616,13 +1616,6 @@ export class PatientService {
       return { updated, loginNumber: { status: 'not_applicable' } };
     }
 
-    // Her other labs' records are separate row-level-security scopes, so their names are read
-    // before the transaction (a small window, and it only ever blocks, never moves).
-    const names = await this.firstNamesAcrossLabs(
-      personId,
-      existing.firstName,
-      tenantId,
-    );
     return this.prisma.withTenant(tenantId, async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "persons" WHERE "id" = ${personId} FOR UPDATE`;
       const fresh = await tx.patient.findFirst({
@@ -1641,52 +1634,9 @@ export class PatientService {
         personId,
         oldPhone: freshOld,
         newPhone,
-        names,
       });
       return { updated, loginNumber };
     });
-  }
-
-  /**
-   * The names check of {@link saveWithLoginNumber}: is her first name the same on EVERY active
-   * primary record she has, in every lab where she is registered? Reads each lab inside its own
-   * scope. Letter case and extra spaces do not count as a difference.
-   * @returns `agree`, `differ`, or `unknown` when another lab could not be read
-   */
-  private async firstNamesAcrossLabs(
-    personId: string,
-    editedFirstName: string,
-    currentTenantId: string,
-  ): Promise<'agree' | 'differ' | 'unknown'> {
-    const key = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
-    try {
-      const enrolments = await this.prisma.personTenantEnrollment.findMany({
-        where: { personId, deletedAt: null },
-        select: { tenantId: true },
-      });
-      const labs = new Set<string>([
-        currentTenantId,
-        ...enrolments.map((e) => e.tenantId),
-      ]);
-      const names = new Set<string>([key(editedFirstName)]);
-      for (const lab of labs) {
-        const rows = await this.prisma.withTenant(lab, (tx) =>
-          tx.patient.findMany({
-            where: { personId, deletedAt: null, isFamilyMember: false },
-            select: { firstName: true },
-          }),
-        );
-        for (const r of rows) {
-          names.add(key(r.firstName));
-        }
-      }
-      return names.size === 1 ? 'agree' : 'differ';
-    } catch (e) {
-      this.logger.warn(
-        `Could not compare her names across labs: ${e instanceof Error ? e.message : String(e)}`,
-      );
-      return 'unknown';
-    }
   }
 
   /**
@@ -1703,7 +1653,6 @@ export class PatientService {
       personId: string;
       oldPhone: string;
       newPhone: string;
-      names: 'agree' | 'differ' | 'unknown';
     },
   ): Promise<LoginNumberOutcome> {
     const blocked = (reason: LoginNumberBlockReason): LoginNumberOutcome => ({
@@ -1743,12 +1692,6 @@ export class PatientService {
     ]);
     if (otherRows > 0) {
       return blocked('ANOTHER_RECORD_IN_THIS_LAB');
-    }
-    if (a.names === 'differ') {
-      return blocked('NAME_DIFFERS_ACROSS_LABS');
-    }
-    if (a.names === 'unknown') {
-      return blocked('SYNC_FAILED');
     }
     if (heldByPerson || heldByLogin) {
       return blocked('NUMBER_IN_USE');

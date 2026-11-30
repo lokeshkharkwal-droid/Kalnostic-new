@@ -137,16 +137,15 @@ export interface CrossTenantPatientMatch {
  * - `STAFF_ACCOUNT`: the account belongs to a staff member.
  * - `ACCOUNT_NOT_IN_SYNC`: her account does not hold her old number (it is already different).
  * - `ANOTHER_RECORD_IN_THIS_LAB`: another record of this lab shares her account.
- * - `NAME_DIFFERS_ACROSS_LABS`: her first name differs between her records, so the account may be
- *   shared by two people.
  * - `NUMBER_IN_USE`: another account or login already holds the new number.
- * - `SYNC_FAILED`: it could not be checked or done (see the server log).
+ * - `SYNC_FAILED`: it could not be done (see the server log).
+ * (A different first name on her other records is NOT a reason: decided 2026-11-30, the shared
+ * login moves and everyone on it signs in with the new number.)
  */
 export type LoginNumberBlockReason =
   | 'STAFF_ACCOUNT'
   | 'ACCOUNT_NOT_IN_SYNC'
   | 'ANOTHER_RECORD_IN_THIS_LAB'
-  | 'NAME_DIFFERS_ACROSS_LABS'
   | 'NUMBER_IN_USE'
   | 'SYNC_FAILED';
 

@@ -18,7 +18,7 @@ const NEW = '9123456789';
 /**
  * Editing a patient's mobile also moves her login number when that is safe, and the result
  * says what happened. Decided 2026-11-30: being registered in several labs no longer blocks it
- * (her first name must be the same on every record she has); the record, identity and login are
+ * (neither does a different first name on her other records); the record, identity and login are
  * written in ONE transaction while her account is locked; the edit itself is never blocked.
  */
 describe('PatientService.update — mobile change and the login number', () => {
@@ -99,7 +99,7 @@ describe('PatientService.update — mobile change and the login number', () => {
       patient: {
         // her record, read again INSIDE the lock
         findFirst: jest.fn().mockResolvedValue({ mobile: OLD }),
-        // the first names of her records in a lab (the names check)
+        // (kept for the old name check; the service no longer reads other labs)
         findMany: jest.fn().mockResolvedValue([{ firstName: 'Priya' }]),
         update: jest.fn().mockResolvedValue({ id: PATIENT, mobile: NEW }),
         count: jest.fn().mockResolvedValue(0),
@@ -218,7 +218,7 @@ describe('PatientService.update — mobile change and the login number', () => {
     });
   });
 
-  describe('a patient registered in SEVERAL labs (the case that was blocked before)', () => {
+  describe('a patient registered in SEVERAL labs, or sharing one account with another person', () => {
     beforeEach(() => {
       prisma.personTenantEnrollment.findMany.mockResolvedValue([
         { tenantId: TENANT },
@@ -226,79 +226,34 @@ describe('PatientService.update — mobile change and the login number', () => {
       ]);
     });
 
-    it('moves the login when her first name is the same in every lab', async () => {
-      tx.patient.findMany.mockResolvedValue([{ firstName: 'Priya' }]);
+    it('moves the login when she is registered in several labs', async () => {
+      const result = await edit(NEW);
+
+      expect(result.loginNumber).toEqual({ status: 'moved' });
+      expect(tx.person.updateMany).toHaveBeenCalledTimes(1);
+      expect(tx.personCredentials.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('moves the shared login even when another lab holds a record with a DIFFERENT first name (decided 2026-11-30)', async () => {
+      // two people (for example father and daughter) share one account: the first edit moves the
+      // login and the other person signs in with the new number too
+      tx.patient.findMany.mockResolvedValue([{ firstName: 'Pooja' }]);
 
       const result = await edit(NEW);
 
       expect(result.loginNumber).toEqual({ status: 'moved' });
       expect(tx.person.updateMany).toHaveBeenCalledTimes(1);
+      expect(tx.patient.update).toHaveBeenCalledTimes(1);
     });
 
-    it('reads her records in EVERY lab where she is registered, each inside its own scope', async () => {
+    it('does not read her other labs at all any more (no name comparison, one transaction)', async () => {
       await edit(NEW);
 
+      expect(prisma.personTenantEnrollment.findMany).not.toHaveBeenCalled();
       const labs = (prisma.withTenant.mock.calls as Array<[string]>).map(
         (c) => c[0],
       );
-      expect(labs).toContain(TENANT);
-      expect(labs).toContain(OTHER_LAB);
-      expect(tx.patient.findMany).toHaveBeenCalledWith({
-        where: { personId: PERSON, deletedAt: null, isFamilyMember: false },
-        select: { firstName: true },
-      });
-    });
-
-    it('does not move it when her first name differs in another lab (it may be two people)', async () => {
-      tx.patient.findMany.mockImplementation(() => Promise.resolve([]));
-      prisma.withTenant.mockImplementation(
-        (lab: string, fn: (c: unknown) => unknown) => {
-          const t = {
-            ...tx,
-            patient: {
-              ...tx.patient,
-              findMany: jest
-                .fn()
-                .mockResolvedValue([
-                  { firstName: lab === OTHER_LAB ? 'Pooja' : 'Priya' },
-                ]),
-            },
-          };
-          return fn(t);
-        },
-      );
-
-      const result = await edit(NEW);
-
-      expect(result.loginNumber).toEqual({
-        status: 'blocked',
-        reason: 'NAME_DIFFERS_ACROSS_LABS',
-      });
-      expect(tx.person.updateMany).not.toHaveBeenCalled();
-      expect(tx.patient.update).toHaveBeenCalledTimes(1); // the edit is still saved
-    });
-
-    it('treats letter case and extra spaces as the same name', async () => {
-      tx.patient.findMany.mockResolvedValue([{ firstName: '  PRIYA ' }]);
-
-      const result = await edit(NEW);
-
-      expect(result.loginNumber.status).toBe('moved');
-    });
-
-    it('does not move it when another lab cannot be read (cannot be sure)', async () => {
-      prisma.personTenantEnrollment.findMany.mockRejectedValue(
-        new Error('connection reset'),
-      );
-
-      const result = await edit(NEW);
-
-      expect(result.loginNumber).toEqual({
-        status: 'blocked',
-        reason: 'SYNC_FAILED',
-      });
-      expect(tx.person.updateMany).not.toHaveBeenCalled();
-      expect(tx.patient.update).toHaveBeenCalledTimes(1);
+      expect(labs).toEqual([TENANT]);
     });
   });
 
