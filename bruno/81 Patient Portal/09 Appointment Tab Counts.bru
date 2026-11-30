@@ -1,0 +1,33 @@
+meta {
+  name: 09 Appointment Tab Counts
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{baseUrl}}/patient-portal/appointments/counts
+  body: none
+  auth: bearer
+}
+
+params:query {
+  ~tenantId:
+  ~patientId:
+  ~type:
+  ~visit:
+  ~search:
+}
+
+auth:bearer {
+  token: {{patientAccessToken}}
+}
+
+docs {
+  How many appointments each tab of the Appointments page shows, summed over every
+  business the person is enrolled in. Same scope and same tab rules as
+  `GET /patient-portal/appointments`; accepts the same `tenantId`, `patientId`, `type`,
+  `visit` and `search` filters, but NOT `tab`, `status`, `page` or `limit` (400).
+
+  Response `data`: `{ upcoming, tentative, confirmed, history }`. Tentative and Confirmed
+  are inside Upcoming, so `tentative + confirmed <= upcoming`.
+}

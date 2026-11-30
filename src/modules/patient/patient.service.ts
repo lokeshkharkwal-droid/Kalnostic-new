@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
@@ -19,6 +19,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { PtCategoryService } from '../pt-category/pt-category.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
+import { PatientCredentialService } from '../patient-auth/patient-credential.service';
 import { CreatePatientDto } from './dto/create-patient.dto';
 import { UpdatePatientDto } from './dto/update-patient.dto';
 import { UpdatePatientNotificationPreferencesDto } from './dto/update-patient-notification-preferences.dto';
@@ -33,6 +34,10 @@ import { CreatePatientDocumentDto } from './dto/create-patient-document.dto';
 import { UpdatePatientDocumentDto } from './dto/update-patient-document.dto';
 import {
   CrossTenantLookupResult,
+  LoginNumberBlockReason,
+  LoginNumberOutcome,
+  PatientUpdateResult,
+  FamilyMemberPortalLogin,
   FamilyMemberResult,
   FamilyMemberSummary,
   PatientWithFamily,
@@ -62,11 +67,17 @@ import { calendarDayIn, dobFromAge } from '../../common/utils/age-dob.util';
  */
 type PersonLink =
   | { mode: 'existing'; personId: string }
-  | { mode: 'create'; phone: string }
+  | { mode: 'create'; phone: string | null }
   | { mode: 'none' };
 
 /** Max attempts to allocate a unique UMID before giving up (collision retry). */
 const MAX_UMID_ATTEMPTS = 5;
+
+/**
+ * The same Add Family Member request (same head, name, relationship and mobile)
+ * repeated within this many milliseconds is a double submit, not a second person.
+ */
+const FAMILY_MEMBER_DUPLICATE_WINDOW_MS = 30_000;
 
 /**
  * Server-controlled creation options — never derived from client input. Only
@@ -116,6 +127,8 @@ const FAMILY_MEMBER_SELECT = {
 const FAMILY_LINK_PERSON_SELECT = {
   ...FAMILY_MEMBER_SELECT,
   gender: true,
+  /** Internal: used to look up the member's own portal username, never returned as is. */
+  personId: true,
 } as const;
 
 /**
@@ -224,6 +237,7 @@ function summarizeFamilyPerson(
   linkId: string,
   relationship: Relationship,
   person: FamilyLinkPerson,
+  portalUsername?: string | null,
 ): FamilyMemberSummary {
   return {
     linkId,
@@ -236,6 +250,8 @@ function summarizeFamilyPerson(
       ageType: person.ageType,
       mobile: person.mobile,
       umId: person.umId,
+      // Only the family-card endpoint passes it, so other responses keep their shape.
+      ...(portalUsername !== undefined ? { portalUsername } : {}),
     },
   };
 }
@@ -293,11 +309,14 @@ export type PatientLabDocument = {
  */
 @Injectable()
 export class PatientService {
+  private readonly logger = new Logger(PatientService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly ptCategoryService: PtCategoryService,
     private readonly externalIdService: ExternalIdService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly patientCredentialService: PatientCredentialService,
   ) {}
 
   /**
@@ -426,8 +445,9 @@ export class PatientService {
     if (!isValidPhone(normalized)) {
       return { match: null };
     }
+    // A staff member's account is never offered as a patient identity (F3).
     const person = await this.prisma.person.findFirst({
-      where: { phone: normalized, deletedAt: null },
+      where: { phone: normalized, deletedAt: null, isStaff: false },
     });
     if (!person) {
       return { match: null };
@@ -468,8 +488,8 @@ export class PatientService {
           phone: person.phone,
           email: person.email,
           address: person.address,
-          aadhaarNumber: person.aadhaarNumber,
-          panNumber: person.panNumber,
+          // Aadhaar and PAN are NOT returned: this lookup is open to every lab's staff (decided
+          // 2026-11-30). Reusing the identity (importFromPerson) still copies them on the server.
           emergencyContactName: person.emergencyContactName,
           emergencyContactNumber: person.emergencyContactNumber,
         },
@@ -498,7 +518,7 @@ export class PatientService {
     ctx: PatientWriteContext,
   ): Promise<PatientWithHistory> {
     const person = await this.prisma.person.findFirst({
-      where: { id: personId, deletedAt: null },
+      where: { id: personId, deletedAt: null, isStaff: false },
     });
     if (!person || !person.phone) {
       throw new PersonNotFoundException(personId);
@@ -548,7 +568,8 @@ export class PatientService {
 
   /**
    * Decide how a new patient connects to the shared `Person` identity. Family
-   * members, migrated rows, and non-mobile values are never identity-backed.
+   * members and migrated rows are never identity-backed. A patient with no valid
+   * mobile but a free email gets a new `Person` with just that email (no phone).
    * Otherwise: if a `Person` already owns this mobile and the caller's tenant
    * already has it → a normal same-tenant mobile conflict; if it exists only in
    * OTHER tenants → transparently link to that shared identity (no cross-tenant
@@ -578,7 +599,11 @@ export class PatientService {
     const personByEmail =
       emailGuarded && email
         ? await this.prisma.person.findFirst({
-            where: { email, deletedAt: null },
+            // Letter case never makes an email "different" (G2): `Riya@x.com` is `riya@x.com`.
+            where: {
+              email: { equals: email, mode: 'insensitive' },
+              deletedAt: null,
+            },
             select: { id: true },
           })
         : null;
@@ -589,11 +614,19 @@ export class PatientService {
       if (personByEmail) {
         throw new PatientEmailConflictException(email ?? '');
       }
+      // A normal patient with a usable email but no valid phone gets her own identity
+      // now, with the email as her login: the automatic login step only works on a
+      // patient that already has one and never looks a person up by email. The check
+      // above guarantees the email is free, so nothing is ever attached. Family and
+      // migrated rows (`emailGuarded` false) stay identity-less on purpose.
+      if (email && emailGuarded) {
+        return { mode: 'create', phone: null };
+      }
       return { mode: 'none' };
     }
     const existing = await this.prisma.person.findFirst({
       where: { phone: normalized, deletedAt: null },
-      select: { id: true },
+      select: { id: true, isStaff: true },
     });
     if (!existing) {
       // Brand-new phone → a new identity. Its email must be free, or it would be
@@ -618,6 +651,17 @@ export class PatientService {
     });
     if (localActive) {
       throw new PatientMobileConflictException(dto.mobile ?? '');
+    }
+    // The number belongs to a STAFF member's account. Never attach a patient to it (decided
+    // 2026-11-30, F3): the staff login would open the patient's records in the portal. She gets
+    // her OWN separate account without that phone (a phone can belong to one account only), so
+    // she signs in by her email or a generated PTL- name, as unify and enable already do. An
+    // email that any account holds, the staff member's included, is refused as elsewhere.
+    if (existing.isStaff) {
+      if (personByEmail) {
+        throw new PatientEmailConflictException(email ?? '');
+      }
+      return { mode: 'create', phone: null };
     }
     // The email, when supplied, must not belong to a DIFFERENT person than the one
     // this phone resolves to (an inconsistent "person X's phone + person Y's email").
@@ -815,8 +859,9 @@ export class PatientService {
    * Resolve the shared `Person` id for a patient being inserted, within the
    * caller transaction (`persons` is a platform-level, non-RLS table). Links to
    * an existing person (marking it a patient), creates a fresh person from the
-   * patient's own identity fields, or returns `null` when identity backing is
-   * skipped (family members / migrated / non-mobile rows).
+   * patient's own identity fields (the phone may be `null` for an email-only
+   * patient), or returns `null` when identity backing is skipped (family members,
+   * migrated rows, or a patient with neither a valid phone nor an email).
    */
   private async resolvePersonId(
     tx: Prisma.TransactionClient,
@@ -1247,6 +1292,11 @@ export class PatientService {
    * @throws PatientNotFoundException if missing
    * @throws PatientMobileConflictException on a duplicate active mobile
    * @throws PtCategoryNotFoundException if `ptCategoryId` isn't valid for the branch
+   * @remarks A changed mobile also moves the patient's login number when that is
+   *   safe (see {@link syncIdentityPhone}), and a changed email moves her login email
+   *   the same way (see {@link syncIdentityEmail}); the edit itself never fails because
+   *   of either.
+   * @throws PatientEmailConflictException if the new email belongs to another person
    * @remarks Details are editable from any branch in the tenant, but the
    *   per-branch PT Category is owned by the patient's registration branch — a
    *   cross-branch caller's `ptCategoryId` is ignored so one branch can't
@@ -1257,7 +1307,7 @@ export class PatientService {
     tenantId: string,
     dto: UpdatePatientDto,
     ctx: PatientWriteContext = { branchId: null },
-  ): Promise<Patient> {
+  ): Promise<PatientUpdateResult> {
     const existing = await this.ensurePatient(id, tenantId);
     const patch: UpdatePatientDto = { ...dto };
     // Patient details are editable tenant-wide, but PT Category is a per-branch
@@ -1279,6 +1329,8 @@ export class PatientService {
     } else {
       await this.validatePtCategory(tenantId, ctx.branchId, dto.ptCategoryId);
     }
+    await this.assertMobileNotTakenInLab(tenantId, existing, dto.mobile);
+    await this.assertEmailNotTakenByAnother(tenantId, existing, dto.email);
     const { dateOfBirth, ...rest } = patch;
     const actorId = ctx.actorId;
     // An age that is NEW or CHANGED, with no date of birth sent along, was just told:
@@ -1298,14 +1350,20 @@ export class PatientService {
           ? undefined
           : null;
     try {
-      const updated = await this.prisma.patient.update({
-        where: { id },
-        data: {
+      // A changed mobile also moves her login number, but only when that is safe; the result
+      // says whether it moved and, if not, why. It never blocks the edit itself.
+      const { updated, loginNumber } = await this.saveWithLoginNumber(
+        tenantId,
+        id,
+        {
           ...rest,
           ...(birthDate !== undefined ? { dateOfBirth: birthDate } : {}),
           updatedBy: actorId ?? null,
         },
-      });
+        existing,
+        dto.mobile,
+      );
+      await this.syncIdentityEmail(tenantId, existing, dto.email);
       // Fire-and-forget: confirm the profile change to the patient. Handled by
       // ClinicalEventListener (patient_profile_update).
       void this.eventEmitter.emitAsync('patient.updated', {
@@ -1314,13 +1372,359 @@ export class PatientService {
         patientId: id,
         actorId: actorId ?? null, // `{updated_by}`
       });
-      return updated;
+      return { ...updated, loginNumber };
     } catch (e) {
       this.rethrowPatientWriteConflict(
         e,
         dto.mobile ?? '',
         dto.umId ?? null,
         dto.email ?? null,
+      );
+    }
+  }
+
+  /**
+   * Refuse a mobile edit to a number another active (non-family) patient of this lab already
+   * has, however it is written (`98765 43210`, `98765-43210`, `+9198765…`). The database
+   * unique index compares the raw text, so on its own it lets those through (G4); this is the
+   * same rule registration applies: the number's identity (`Person.phone`, which holds the
+   * normalised number) is compared, plus the raw text as typed.
+   * Does nothing when the mobile is not in the edit, did not really change, is not a valid
+   * mobile, or the patient is a family member (households legitimately share a number).
+   * @param tenantId tenant scope
+   * @param existing the patient row as it is before the edit
+   * @param newMobile the mobile in the edit payload, or `undefined` when not sent
+   * @throws PatientMobileConflictException when another active patient of the lab has it
+   */
+  private async assertMobileNotTakenInLab(
+    tenantId: string,
+    existing: Patient,
+    newMobile: string | undefined,
+  ): Promise<void> {
+    if (newMobile === undefined || existing.isFamilyMember) {
+      return;
+    }
+    const newPhone = normalizePhone(newMobile);
+    if (
+      !isValidPhone(newPhone) ||
+      newPhone === normalizePhone(existing.mobile)
+    ) {
+      return;
+    }
+    const holder = await this.prisma.person.findFirst({
+      where: { phone: newPhone, deletedAt: null },
+      select: { id: true },
+    });
+    const other = await this.prisma.patient.findFirst({
+      where: {
+        tenantId,
+        deletedAt: null,
+        isFamilyMember: false,
+        id: { not: existing.id },
+        OR: [
+          ...(holder ? [{ personId: holder.id }] : []),
+          { mobile: newMobile },
+          { mobile: newPhone },
+        ],
+      },
+      select: { id: true },
+    });
+    if (other) {
+      throw new PatientMobileConflictException(newMobile);
+    }
+  }
+
+  /**
+   * Refuse an email edit to an address that belongs to ANOTHER person, however its letters
+   * are cased (G7). Registration already refuses this; without the same rule on edit two
+   * patients can show one email, and mail meant for one reaches the other. The check is on
+   * the platform identity (`Person.email`), like registration. Does nothing when the email
+   * is not in the edit, is unchanged (or only its letter case changed), or the patient is a
+   * family member (a household may share an email).
+   * @param tenantId tenant scope
+   * @param existing the patient row as it is before the edit
+   * @param newEmail the email in the edit payload, or `undefined` when not sent
+   * @throws PatientEmailConflictException when another person holds the email
+   */
+  private async assertEmailNotTakenByAnother(
+    tenantId: string,
+    existing: Patient,
+    newEmail: string | undefined,
+  ): Promise<void> {
+    void tenantId; // `persons` is platform-level: the check is global on purpose
+    const email = newEmail?.trim();
+    if (!email || existing.isFamilyMember) {
+      return;
+    }
+    if (existing.email?.trim().toLowerCase() === email.toLowerCase()) {
+      return;
+    }
+    const holder = await this.prisma.person.findFirst({
+      where: { email: { equals: email, mode: 'insensitive' }, deletedAt: null },
+      select: { id: true },
+    });
+    if (holder && holder.id !== existing.personId) {
+      throw new PatientEmailConflictException(email);
+    }
+  }
+
+  /**
+   * After a patient's email is edited, carry the new address to her platform identity
+   * (`Person.email`) and login (`PersonCredentials.email`), so she logs in with the email
+   * she now has (G7). Same safety rules as the mobile number ({@link syncIdentityPhone});
+   * otherwise only the patient row keeps the new email and nothing else changes (no error):
+   * - the email really changed (not just its letter case) and she HAD an email before;
+   * - the identity's email is her old email (an identity with no email is left alone);
+   * - the identity is not a staff member's, and not owned by another lab;
+   * - she is the only one on the identity: no other active row in this lab, no enrolment in
+   *   another lab;
+   * - no other identity or login holds the new address (any letter case).
+   * The identity write is conditional on its current email, so two simultaneous edits
+   * cannot split the identity and the login. Never throws.
+   * @param tenantId tenant scope
+   * @param existing the patient row as it was before the edit
+   * @param newEmail the email in the edit payload, or `undefined` when not sent
+   */
+  private async syncIdentityEmail(
+    tenantId: string,
+    existing: Patient,
+    newEmail: string | undefined,
+  ): Promise<void> {
+    const email = newEmail?.trim();
+    const oldEmail = existing.email?.trim();
+    if (!email || !oldEmail || !existing.personId) {
+      return;
+    }
+    if (oldEmail.toLowerCase() === email.toLowerCase()) {
+      return;
+    }
+    const personId = existing.personId;
+    try {
+      const synced = await this.prisma.withTenant(tenantId, async (tx) => {
+        const person = await tx.person.findUnique({
+          where: { id: personId },
+          select: { email: true, ownerTenantId: true, isStaff: true },
+        });
+        if (
+          !person ||
+          person.isStaff ||
+          !person.email ||
+          person.email.toLowerCase() !== oldEmail.toLowerCase()
+        ) {
+          return false;
+        }
+        if (person.ownerTenantId && person.ownerTenantId !== tenantId) {
+          return false;
+        }
+        const sameEmail = { equals: email, mode: 'insensitive' as const };
+        const [otherLabs, otherRows, heldByPerson, heldByLogin] =
+          await Promise.all([
+            tx.personTenantEnrollment.count({
+              where: { personId, tenantId: { not: tenantId }, deletedAt: null },
+            }),
+            tx.patient.count({
+              where: {
+                personId,
+                tenantId,
+                deletedAt: null,
+                id: { not: existing.id },
+              },
+            }),
+            tx.person.findFirst({
+              where: { email: sameEmail, id: { not: personId } },
+              select: { id: true },
+            }),
+            tx.personCredentials.findFirst({
+              where: { email: sameEmail, personId: { not: personId } },
+              select: { id: true },
+            }),
+          ]);
+        if (otherLabs > 0 || otherRows > 0 || heldByPerson || heldByLogin) {
+          return false;
+        }
+        const stored = person.email;
+        const moved = await tx.person.updateMany({
+          where: { id: personId, email: stored },
+          data: { email },
+        });
+        if (moved.count === 0) {
+          return false;
+        }
+        await tx.personCredentials.updateMany({
+          where: { personId, email: stored },
+          data: { email },
+        });
+        return true;
+      });
+      if (synced) {
+        this.logger.log(
+          `Patient ${existing.id}: login email moved to the new email (person ${personId})`,
+        );
+      }
+    } catch (e) {
+      this.logger.warn(
+        `Patient ${existing.id} email saved, but her login email was not updated: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
+
+  /**
+   * Save a patient edit and, when her mobile changed, carry the new number to her platform
+   * identity (`Person.phone`) and her login (`PersonCredentials.phone`), so she signs in with the
+   * number she now has.
+   *
+   * The record, the identity and the login are written in ONE transaction while her account is
+   * locked, and her record is re-read INSIDE the lock. So two edits at the same moment cannot
+   * interleave: the second waits, then moves the number from what the first one saved. (Before,
+   * the record and the identity were separate steps and could end up on different numbers.)
+   *
+   * The login number follows the edit only when ALL of these hold; otherwise only her patient
+   * record keeps the new number, nothing else changes, and the result says why:
+   * - the mobile really changed (Create Order re-saves the patient on every order, so an unchanged
+   *   number is ignored), the new number is a valid mobile, and she has a platform identity;
+   * - the identity is not a staff member's and still holds her old number;
+   * - no other record of THIS lab shares the identity;
+   * - no other identity or login, deleted ones included, holds the new number.
+   * Being registered in several labs does not block it (decided 2026-11-30), and neither does a
+   * different first name on her other records (decided 2026-11-30): if two people share one
+   * account, the first edit moves the shared login and the other person signs in with the new
+   * number too. Each lab's own record changes only when that lab edits it.
+   * The identity step never blocks the edit: if it cannot be done the edit is still saved.
+   * @param tenantId tenant scope
+   * @param id the patient being edited
+   * @param data the validated fields to save
+   * @param existing the patient row as it was before the edit
+   * @param newMobile the mobile in the edit payload, or `undefined` when not sent
+   * @returns the saved patient and what happened to her login number
+   */
+  private async saveWithLoginNumber(
+    tenantId: string,
+    id: string,
+    data: Prisma.PatientUncheckedUpdateInput,
+    existing: Patient,
+    newMobile: string | undefined,
+  ): Promise<{ updated: Patient; loginNumber: LoginNumberOutcome }> {
+    const personId = existing.personId;
+    const newPhone = normalizePhone(newMobile);
+    const applies =
+      newMobile !== undefined &&
+      !!personId &&
+      newPhone !== normalizePhone(existing.mobile) &&
+      isValidPhone(newPhone);
+    if (!applies || !personId) {
+      const updated = await this.prisma.patient.update({ where: { id }, data });
+      return { updated, loginNumber: { status: 'not_applicable' } };
+    }
+
+    return this.prisma.withTenant(tenantId, async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "persons" WHERE "id" = ${personId} FOR UPDATE`;
+      const fresh = await tx.patient.findFirst({
+        where: { id, tenantId, deletedAt: null },
+        select: { mobile: true },
+      });
+      const updated = await tx.patient.update({ where: { id }, data });
+      const freshOld = normalizePhone(fresh?.mobile ?? existing.mobile);
+      if (newPhone === freshOld) {
+        // another edit saved this very number a moment ago: nothing to move
+        return { updated, loginNumber: { status: 'not_applicable' } };
+      }
+      const loginNumber = await this.moveLoginNumber(tx, {
+        tenantId,
+        patientId: id,
+        personId,
+        oldPhone: freshOld,
+        newPhone,
+      });
+      return { updated, loginNumber };
+    });
+  }
+
+  /**
+   * The identity + login half of {@link saveWithLoginNumber}, inside its transaction (her account
+   * is already locked). Checks every condition; on any failure the identity and login are left
+   * exactly as they were and the reason is returned. The two writes sit behind a savepoint, so a
+   * failure there (a number taken at the very same instant) cannot lose the patient edit.
+   */
+  private async moveLoginNumber(
+    tx: Prisma.TransactionClient,
+    a: {
+      tenantId: string;
+      patientId: string;
+      personId: string;
+      oldPhone: string;
+      newPhone: string;
+    },
+  ): Promise<LoginNumberOutcome> {
+    const blocked = (reason: LoginNumberBlockReason): LoginNumberOutcome => ({
+      status: 'blocked',
+      reason,
+    });
+    const person = await tx.person.findUnique({
+      where: { id: a.personId },
+      select: { phone: true, isStaff: true },
+    });
+    if (!person) {
+      return blocked('ACCOUNT_NOT_IN_SYNC');
+    }
+    if (person.isStaff) {
+      return blocked('STAFF_ACCOUNT');
+    }
+    if (person.phone !== a.oldPhone) {
+      return blocked('ACCOUNT_NOT_IN_SYNC');
+    }
+    const [otherRows, heldByPerson, heldByLogin] = await Promise.all([
+      tx.patient.count({
+        where: {
+          personId: a.personId,
+          tenantId: a.tenantId,
+          deletedAt: null,
+          id: { not: a.patientId },
+        },
+      }),
+      tx.person.findFirst({
+        where: { phone: a.newPhone, id: { not: a.personId } },
+        select: { id: true },
+      }),
+      tx.personCredentials.findFirst({
+        where: { phone: a.newPhone, personId: { not: a.personId } },
+        select: { id: true },
+      }),
+    ]);
+    if (otherRows > 0) {
+      return blocked('ANOTHER_RECORD_IN_THIS_LAB');
+    }
+    if (heldByPerson || heldByLogin) {
+      return blocked('NUMBER_IN_USE');
+    }
+    await tx.$executeRawUnsafe('SAVEPOINT login_number_move');
+    try {
+      // Only if the identity STILL holds the old number: a simultaneous change that got here
+      // first already moved it, and overwriting that would leave the identity and the login on
+      // different numbers.
+      const moved = await tx.person.updateMany({
+        where: { id: a.personId, phone: a.oldPhone },
+        data: { phone: a.newPhone },
+      });
+      if (moved.count === 0) {
+        await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT login_number_move');
+        return blocked('ACCOUNT_NOT_IN_SYNC');
+      }
+      await tx.personCredentials.updateMany({
+        where: { personId: a.personId, phone: a.oldPhone },
+        data: { phone: a.newPhone },
+      });
+      await tx.$executeRawUnsafe('RELEASE SAVEPOINT login_number_move');
+      this.logger.log(
+        `Patient ${a.patientId}: her login number moved to the new mobile (person ${a.personId})`,
+      );
+      return { status: 'moved' };
+    } catch (e) {
+      await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT login_number_move');
+      this.logger.warn(
+        `Patient ${a.patientId} mobile saved, but her login number was not updated: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return blocked(
+        this.isUniqueViolation(e) ? 'NUMBER_IN_USE' : 'SYNC_FAILED',
       );
     }
   }
@@ -1957,7 +2361,9 @@ export class PatientService {
    * @param patientId anchor patient the member is linked to
    * @param dto validated family-member payload (FE-supplied UMID)
    * @param ctx registration branch + acting person from the JWT
-   * @returns the created link together with the new member patient
+   * @returns the created link together with the new member patient. The same request
+   *   repeated within 30 seconds (a double submit) returns the member it already
+   *   created instead of adding a second one.
    * @throws PatientNotFoundException if the anchor patient is missing
    * @throws PatientMobileConflictException if the member's mobile is already used
    *   by an active patient in this tenant
@@ -1971,8 +2377,41 @@ export class PatientService {
     const anchor = await this.ensurePatient(patientId, tenantId);
     // The member's age is in years; save the date of birth it implies (today minus the age).
     const birthDate = await this.dobFromTypedAge(tenantId, dto.age, null);
+    let created: {
+      link: PatientFamilyLink;
+      member: Patient;
+      repeated?: boolean;
+    };
     try {
-      return await this.prisma.withTenant(tenantId, async (tx) => {
+      created = await this.prisma.withTenant(tenantId, async (tx) => {
+        // Serialise Add Family Member for this head: updating her row holds its row
+        // lock until this transaction ends, so a second identical request waits here
+        // and then sees the member the first one saved.
+        await tx.patient.updateMany({
+          where: { id: patientId, tenantId },
+          data: { updatedAt: new Date() },
+        });
+        const repeat = await tx.patientFamilyLink.findFirst({
+          where: {
+            tenantId,
+            patientId,
+            deletedAt: null,
+            relationship: dto.relationship,
+            createdAt: {
+              gte: new Date(Date.now() - FAMILY_MEMBER_DUPLICATE_WINDOW_MS),
+            },
+            member: {
+              deletedAt: null,
+              mobile: dto.mobile,
+              firstName: { equals: dto.name, mode: 'insensitive' },
+            },
+          },
+          include: { member: true },
+        });
+        if (repeat) {
+          const { member: existingMember, ...existingLink } = repeat;
+          return { link: existingLink, member: existingMember, repeated: true };
+        }
         const member = await tx.patient.create({
           data: {
             firstName: dto.name,
@@ -2008,6 +2447,54 @@ export class PatientService {
       // Family members are exempt from the email de-dup guard (they may share a
       // household email), so no email is classified here.
       this.rethrowPatientWriteConflict(e, dto.mobile, dto.umId ?? null, null);
+    }
+    if (created.repeated) {
+      this.logger.warn(
+        `Add Family Member repeated for patient ${patientId} within ${FAMILY_MEMBER_DUPLICATE_WINDOW_MS / 1000}s; returned the existing member ${created.member.id} instead of creating a second one`,
+      );
+    }
+    // Idempotent: for a repeated request this returns the member's existing login.
+    const portalLogin = await this.createFamilyMemberLogin(
+      tenantId,
+      created.member.id,
+      ctx.actorId ?? null,
+    );
+    return { link: created.link, member: created.member, portalLogin };
+  }
+
+  /**
+   * Give a freshly added family member her OWN portal login (decided 2026-11-26): a
+   * new platform identity (no email; her phone only when it is clearly her OWN number:
+   * valid, different from the head's, and held by no one else), a generated `PTL-`
+   * username when she has no phone of her own, the shared temporary password, and the
+   * lab enrolment. Runs after the member and link are committed, through the
+   * credential service's explicit path, which never attaches her to the head's
+   * identity (her row usually carries the head's phone). Never throws: if it fails the
+   * member and link stay saved and `null` is returned so the caller can tell staff to
+   * enable the login again.
+   * @param tenantId tenant scope
+   * @param memberId the new family member's patient id
+   * @param actorId the acting staff person, or `null`
+   * @returns the member's username, or `null` when the login could not be created
+   */
+  private async createFamilyMemberLogin(
+    tenantId: string,
+    memberId: string,
+    actorId: string | null,
+  ): Promise<FamilyMemberPortalLogin | null> {
+    try {
+      const result = await this.patientCredentialService.ensureLoginCredentials(
+        tenantId,
+        memberId,
+        actorId ?? 'family-member-add',
+        { reset: false },
+      );
+      return { username: result.loginIdentifier };
+    } catch (e) {
+      this.logger.warn(
+        `Family member ${memberId} saved without a portal login: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return null;
     }
   }
 
@@ -2095,16 +2582,50 @@ export class PatientService {
         member: { select: FAMILY_LINK_PERSON_SELECT },
       },
     });
+    // The related people's own portal usernames, for the family card (generated
+    // `PTL-` usernames only; a person who logs in with a phone or email has none).
+    // `person_credentials` is a platform table, so no tenant context is needed.
+    const relatedPersonIds = [
+      ...new Set(
+        links
+          .map(
+            (l) => (l.patientId === patientId ? l.member : l.patient).personId,
+          )
+          .filter((id): id is string => !!id),
+      ),
+    ];
+    const logins = relatedPersonIds.length
+      ? await this.prisma.personCredentials.findMany({
+          where: {
+            personId: { in: relatedPersonIds },
+            isSystemGeneratedUsername: true,
+            deletedAt: null,
+          },
+          select: { personId: true, systemUsername: true },
+        })
+      : [];
+    const usernameByPerson = new Map(
+      logins.map((c) => [c.personId, c.systemUsername]),
+    );
+    const usernameOf = (personId: string | null): string | null =>
+      (personId ? usernameByPerson.get(personId) : null) ?? null;
+
     return links.map((l) =>
       l.patientId === patientId
         ? // this patient is the anchor → the member is the related person
-          summarizeFamilyPerson(l.id, l.relationship, l.member)
+          summarizeFamilyPerson(
+            l.id,
+            l.relationship,
+            l.member,
+            usernameOf(l.member.personId),
+          )
         : // this patient is the member → the anchor is the related person, shown
           // with the inverse relationship (using the anchor's gender)
           summarizeFamilyPerson(
             l.id,
             inverseRelationship(l.relationship, l.patient.gender),
             l.patient,
+            usernameOf(l.patient.personId),
           ),
     );
   }
@@ -2251,9 +2772,15 @@ export class PatientService {
     return this.violationTargets(e, 'um_id');
   }
 
-  /** True when a P2002 comes from the per-tenant active-mobile unique index. */
+  /**
+   * True when a P2002 is a mobile-number clash: the per-tenant active-mobile unique
+   * index (`mobile`), or the globally-unique `Person.phone` index (`phone`), which is
+   * what a second registration of the same new number hits when two requests race.
+   */
   private isMobileConflict(e: unknown): boolean {
-    return this.violationTargets(e, 'mobile');
+    return (
+      this.violationTargets(e, 'mobile') || this.violationTargets(e, 'phone')
+    );
   }
 
   /** True when a P2002 comes from the globally-unique `Person.email` index. */

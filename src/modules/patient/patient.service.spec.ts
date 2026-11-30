@@ -1,11 +1,17 @@
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { ExternalIdFormat } from '@prisma/client';
+import { ExternalIdFormat, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PtCategoryService } from '../pt-category/pt-category.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
+import { PatientCredentialService } from '../patient-auth/patient-credential.service';
 import { PatientService } from './patient.service';
 import { CreatePatientDto } from './dto/create-patient.dto';
-import { PatientUmIdRequiredException } from './exceptions/patient.exceptions';
+import {
+  PatientEmailConflictException,
+  PatientMobileConflictException,
+  PatientUmIdRequiredException,
+  PatientWriteConflictException,
+} from './exceptions/patient.exceptions';
 
 /**
  * Unit coverage for `findAllForTenant`'s scoping. Search Existing Patient must be
@@ -42,6 +48,11 @@ describe('PatientService.findAllForTenant scoping', () => {
       {} as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
       {} as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   });
 
@@ -269,6 +280,11 @@ describe('PatientService.findAllForTenant — family-aware search', () => {
       {} as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
       {} as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   });
 
@@ -436,6 +452,11 @@ describe('PatientService.remove — family links', () => {
       {} as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
       {} as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
 
     await service.remove('A', 't1');
@@ -497,7 +518,15 @@ describe('PatientService.create — manual UMID branch', () => {
       prismaMock as unknown as PrismaService,
       {} as unknown as PtCategoryService,
       externalIdServiceMock as unknown as ExternalIdService,
-      {} as unknown as EventEmitter2,
+      // `create` fires `patient.created` after the commit, so the emitter needs `emitAsync`.
+      {
+        emitAsync: jest.fn().mockResolvedValue([]),
+      } as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   });
 
@@ -521,6 +550,191 @@ describe('PatientService.create — manual UMID branch', () => {
     });
 
     expect(createdUmId()).toBe('MANUAL-1');
+  });
+
+  describe('a unique violation on the patient write', () => {
+    const p2002 = (target: string[]): Prisma.PrismaClientKnownRequestError =>
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+        code: 'P2002',
+        clientVersion: 'test',
+        meta: { target },
+      });
+    const dto = { ...baseDto, umId: 'MANUAL-1' };
+
+    it('reports the Person.phone index (two registrations of one new number racing) as a mobile conflict', async () => {
+      txMock.patient.create.mockRejectedValue(p2002(['phone']));
+
+      await expect(service.create('t1', dto, ctx)).rejects.toBeInstanceOf(
+        PatientMobileConflictException,
+      );
+    });
+
+    it('still reports the per-tenant mobile index as a mobile conflict', async () => {
+      txMock.patient.create.mockRejectedValue(p2002(['mobile']));
+
+      await expect(service.create('t1', dto, ctx)).rejects.toBeInstanceOf(
+        PatientMobileConflictException,
+      );
+    });
+
+    it('still reports an unrecognised index as the generic write conflict', async () => {
+      txMock.patient.create.mockRejectedValue(p2002(['some_other_column']));
+
+      await expect(service.create('t1', dto, ctx)).rejects.toBeInstanceOf(
+        PatientWriteConflictException,
+      );
+    });
+  });
+});
+
+/**
+ * A patient with a usable email but no valid phone (typically a B2B patient registered
+ * on a Referral Panel order without a mobile) must still get her own identity, so the
+ * automatic login step can create an email login. Nothing is ever attached to an
+ * existing person by email: an email another person already holds is refused.
+ */
+describe('PatientService.create — email-only patient (no valid phone)', () => {
+  let txMock: {
+    patient: { create: jest.Mock };
+    person: { create: jest.Mock };
+    medicalHistory: { createMany: jest.Mock; findMany: jest.Mock };
+  };
+  let prismaMock: {
+    withTenant: jest.Mock;
+    person: { findFirst: jest.Mock };
+  };
+  let emitAsync: jest.Mock;
+  let service: PatientService;
+
+  // A manual UMID keeps these tests on the identity decision alone.
+  const base: CreatePatientDto = { firstName: 'Mehta', umId: 'MANUAL-1' };
+  const ctx = { branchId: 'b1', actorId: 'u1' };
+
+  const personData = (): Record<string, unknown> =>
+    (
+      txMock.person.create.mock.calls[0] as [{ data: Record<string, unknown> }]
+    )[0].data;
+  const patientData = (): Record<string, unknown> =>
+    (
+      txMock.patient.create.mock.calls[0] as [{ data: Record<string, unknown> }]
+    )[0].data;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    txMock = {
+      patient: { create: jest.fn().mockResolvedValue({ id: 'p1' }) },
+      person: { create: jest.fn().mockResolvedValue({ id: 'person-new' }) },
+      medicalHistory: {
+        createMany: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+    };
+    prismaMock = {
+      withTenant: jest.fn((_tenantId: string, fn: (tx: unknown) => unknown) =>
+        fn(txMock),
+      ),
+      person: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    emitAsync = jest.fn().mockResolvedValue([]);
+    service = new PatientService(
+      prismaMock as unknown as PrismaService,
+      {} as unknown as PtCategoryService,
+      {
+        getConfiguredFormat: jest.fn().mockResolvedValue(ExternalIdFormat.NONE),
+      } as unknown as ExternalIdService,
+      { emitAsync } as unknown as EventEmitter2,
+      {} as unknown as PatientCredentialService,
+    );
+  });
+
+  it('creates a Person with just the email (no phone) and links the patient to it', async () => {
+    await service.create('t1', { ...base, email: 'mehta@example.com' }, ctx);
+
+    expect(txMock.person.create).toHaveBeenCalledTimes(1);
+    expect(personData()).toMatchObject({
+      phone: null,
+      email: 'mehta@example.com',
+      isPatient: true,
+      ownerTenantId: 't1',
+    });
+    expect(patientData()).toMatchObject({ personId: 'person-new' });
+    // the automatic login step is still triggered after the commit
+    expect(emitAsync).toHaveBeenCalledWith(
+      'patient.created',
+      expect.objectContaining({ tenantId: 't1', patientId: 'p1' }),
+    );
+  });
+
+  it('does the same when the mobile is present but not a valid number (for example a foreign number)', async () => {
+    await service.create(
+      't1',
+      { ...base, mobile: '441234567890', email: 'mehta@example.com' },
+      ctx,
+    );
+
+    expect(personData()).toMatchObject({
+      phone: null,
+      email: 'mehta@example.com',
+    });
+    expect(patientData()).toMatchObject({ personId: 'person-new' });
+  });
+
+  it('refuses an email another person already holds, and creates nothing (never attaches by email)', async () => {
+    prismaMock.person.findFirst.mockResolvedValue({ id: 'someone-else' });
+
+    await expect(
+      service.create('t1', { ...base, email: 'mehta@example.com' }, ctx),
+    ).rejects.toBeInstanceOf(PatientEmailConflictException);
+    expect(txMock.person.create).not.toHaveBeenCalled();
+    expect(txMock.patient.create).not.toHaveBeenCalled();
+  });
+
+  it('gives a patient with neither a valid phone nor an email no identity', async () => {
+    await service.create('t1', base, ctx);
+
+    expect(txMock.person.create).not.toHaveBeenCalled();
+    expect(patientData()).toMatchObject({ personId: null });
+  });
+
+  it('never gives a family member an identity here, even with an email', async () => {
+    await service.create(
+      't1',
+      { ...base, email: 'mehta@example.com' },
+      {
+        ...ctx,
+        isFamilyMember: true,
+      },
+    );
+
+    expect(txMock.person.create).not.toHaveBeenCalled();
+    expect(patientData()).toMatchObject({ personId: null });
+  });
+
+  it('never gives a migrated row an identity here, even with an email', async () => {
+    await service.create(
+      't1',
+      { ...base, email: 'mehta@example.com' },
+      {
+        ...ctx,
+        legacyPatientId: 42,
+      },
+    );
+
+    expect(txMock.person.create).not.toHaveBeenCalled();
+    expect(patientData()).toMatchObject({ personId: null });
+  });
+
+  it('still uses the phone for a patient with a valid mobile (unchanged)', async () => {
+    await service.create(
+      't1',
+      { ...base, mobile: '9876543210', email: 'mehta@example.com' },
+      ctx,
+    );
+
+    expect(personData()).toMatchObject({
+      phone: '9876543210',
+      email: 'mehta@example.com',
+    });
   });
 });
 
@@ -572,6 +786,11 @@ describe('PatientService medical-history symptoms', () => {
       {} as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
       {} as unknown as EventEmitter2,
+      {
+        ensureLoginCredentials: jest
+          .fn()
+          .mockResolvedValue({ loginIdentifier: 'PTL-TEST01' }),
+      } as unknown as PatientCredentialService,
     );
   });
 
