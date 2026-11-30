@@ -5,15 +5,22 @@ import type { Request } from 'express';
 import { SubscriptionApiUnauthorizedException } from '../exceptions/subscription.exceptions';
 
 /**
- * Authenticates inbound usage-report calls from the external subscription
- * scheduler. The scheduler presents the shared `key` / `secret` headers (the same
- * symmetric credentials the outbound {@link SubscriptionClient} signs with); this
- * guard checks them against `subscription.key` / `subscription.secret`.
+ * Authenticates the inbound `businessFeatureCount` call from the external
+ * Subscription service. The **stock** (unmodified) service's `FeatureClient` posts
+ * the shared `key` / `secret` **in the body envelope** (`{ data: { key, secret, …
+ * } }`), so this guard resolves the credentials from the **body** (preferred) or
+ * from `key` / `secret` **headers**, and checks them against `subscription.key` /
+ * `subscription.secret` (the same symmetric creds the outbound
+ * {@link SubscriptionClient} signs with).
+ *
+ * Applied only to `businessFeatureCount` — the two GET callbacks
+ * (`generateBusinessFeatureReport` / `changeBusinessStatus`) are intentionally
+ * unauthenticated at the app layer, because the stock service sends them with no
+ * credentials (EzHealthTrack parity; protect those at the network level).
  *
  * **Fail-closed:** if the credentials are not configured on this instance the
- * guard rejects — closing the hole the legacy EzHealthTrack endpoint left open
- * (its `accessRules1()` never ran, so the report endpoint was effectively public).
- * The comparison is constant-time to avoid leaking the secret via timing.
+ * guard rejects. The comparison is constant-time to avoid leaking the secret via
+ * timing.
  */
 @Injectable()
 export class SubscriptionApiKeyGuard implements CanActivate {
@@ -32,8 +39,7 @@ export class SubscriptionApiKeyGuard implements CanActivate {
     }
 
     const req = context.switchToHttp().getRequest<Request>();
-    const key = this.header(req, 'key');
-    const secret = this.header(req, 'secret');
+    const { key, secret } = this.credentials(req);
 
     if (
       !this.safeEqual(key, expectedKey) ||
@@ -42,6 +48,25 @@ export class SubscriptionApiKeyGuard implements CanActivate {
       throw new SubscriptionApiUnauthorizedException('invalid_credentials');
     }
     return true;
+  }
+
+  /**
+   * Resolve the shared credentials. Headers win when present (so a caller that
+   * sends them that way still works); otherwise read them from the POST body the
+   * stock `FeatureClient` sends — either nested under `data` or at the top level.
+   */
+  private credentials(req: Request): { key: string; secret: string } {
+    const headerKey = this.header(req, 'key');
+    const headerSecret = this.header(req, 'secret');
+    if (headerKey && headerSecret) {
+      return { key: headerKey, secret: headerSecret };
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const inner = (body.data as Record<string, unknown> | undefined) ?? body;
+    return {
+      key: typeof inner.key === 'string' ? inner.key : '',
+      secret: typeof inner.secret === 'string' ? inner.secret : '',
+    };
   }
 
   /** Read a single request header as a string (ignoring array/undefined forms). */

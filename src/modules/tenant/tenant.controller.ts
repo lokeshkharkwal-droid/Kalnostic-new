@@ -14,7 +14,9 @@ import { TenantService } from './tenant.service';
 import { ExchangeTenantIdService } from './exchange-tenant-id.service';
 import { ExchangeRegistrationService } from '../communication/exchange/exchange-registration.service';
 import { SubscriptionService } from '../subscription/subscription.service';
+import { TenantBusinessReportService } from './tenant-business-report.service';
 import { ChangePlanDto } from '../subscription/dto/change-plan.dto';
+import { BusinessReportQueryDto } from './dto/business-report-query.dto';
 import { CreateTenantDto } from './dto/create-tenant.dto';
 import { SetAdminPasswordDto } from './dto/set-admin-password.dto';
 import { UpdateTenantDto } from './dto/update-tenant.dto';
@@ -45,6 +47,7 @@ export class TenantController {
     private readonly exchangeTenantIdService: ExchangeTenantIdService,
     private readonly exchangeRegistrationService: ExchangeRegistrationService,
     private readonly subscriptionService: SubscriptionService,
+    private readonly businessReportService: TenantBusinessReportService,
   ) {}
 
   /**
@@ -203,6 +206,34 @@ export class TenantController {
   @RequireSiteAdminPermission(SITE_ADMIN_PERM.BUSINESS_CREATE)
   changeSubscriptionPlan(@Param('id') id: string, @Body() dto: ChangePlanDto) {
     return this.subscriptionService.changePlan(id, dto);
+  }
+
+  /**
+   * The tenant's subscription **usage report** — the monthly bills the
+   * Subscription service holds for this business, each with its per-feature usage
+   * line items (the data it acquired from the inbound business-feature API).
+   * Powers the SiteAdmin business "Report" screen.
+   */
+  @Get(':id/subscription-report')
+  @RequireSiteAdminPermission(SITE_ADMIN_PERM.BUSINESS_READ)
+  getSubscriptionReport(@Param('id') id: string) {
+    return this.subscriptionService.getUsageReport(id);
+  }
+
+  /**
+   * Full per-business **usage report** (the EzHealthTrack dashboard clone): live
+   * summary cards + branches + personnel, plus month-wise tables read from the
+   * local `business_subscription_report` store — which the external Subscription
+   * service populates by calling `generateBusinessFeatureReport` (daily/monthly).
+   * Powers the SiteAdmin businesses › Actions › Report page.
+   */
+  @Get(':id/business-report')
+  @RequireSiteAdminPermission(SITE_ADMIN_PERM.BUSINESS_READ)
+  getBusinessReport(
+    @Param('id') id: string,
+    @Query() query: BusinessReportQueryDto,
+  ) {
+    return this.businessReportService.getBusinessReport(id, query.months ?? 12);
   }
 
   /**

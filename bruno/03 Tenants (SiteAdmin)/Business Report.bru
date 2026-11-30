@@ -1,0 +1,70 @@
+meta {
+  name: Business Report
+  type: http
+  seq: 31
+}
+
+get {
+  url: {{baseUrl}}/siteadmin/tenants/{{tenantId}}/business-report?months=12
+  body: none
+  auth: bearer
+}
+
+params:query {
+  months: 12
+}
+
+auth:bearer {
+  token: {{siteAdminToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200)
+  })
+  test("has report shape", function () {
+    const d = res.getBody().data
+    expect(d).to.have.property('summary')
+    expect(d).to.have.property('monthly')
+  })
+}
+
+docs {
+  # Business Usage Report  (SiteAdmin)
+
+  Powers the SiteAdmin businesses › Actions › **Report** page (`/admin/businesses/:id/report`)
+  — the full EzHealthTrack `reporting/admin/business` dashboard clone.
+
+  Composes three sources (each field annotated in the response):
+  - **live** Kalnostics tables → the 4 summary cards, Branches + Personnel tables
+    (current snapshot), and the month-wise **period metrics** (orders, amounts,
+    SMS/email/WhatsApp, results-filled) computed per month via the same
+    `collectFeatures` the inbound usage API uses.
+  - the external **Subscription service's monthly bills** (`getUsageReport`) → the
+    month-wise **point-in-time** tables (Branch Detail, User Detail, adapters) —
+    billed months + the subscribed plan's features only.
+  - **gaps** (online payment, month-wise active/suspended, non-plan point-in-time
+    features) → listed in `data.gaps`; rendered as "—" in the UI.
+
+  - Auth: SiteAdmin JWT (`{{siteAdminToken}}`), permission `business:read`.
+  - Path: tenant UUID. Query: `months` (1–24, default 12).
+
+  Response `data`:
+  ```json
+  {
+    "tenantId": "…", "businessId": 805, "generatedAt": "…",
+    "summary": { "activeBranches": 22, "activeProfileTypes": 6, "registeredPatients": 120, "activePatients": 118, "totalOrders": 306 },
+    "branches": [ { "name": "…", "code": "BR-00001", "branchType": "DIAGNOSTIC", "city": "…", "status": "ACTIVE" } ],
+    "personnel": [ { "roleKey": "doctor", "roleName": "Doctor", "totalPersons": 5, "active": 5, "inactive": 0 } ],
+    "monthly": [ { "period": "2026-10", "label": "Oct 2026", "source": "live+bills",
+      "orderCount": 42, "orderAmount": 120000, "discountAmount": 3000, "billedAmount": 117000,
+      "sms": 406, "email": 9, "whatsapp": 404, "adapters": 10, "resultsFilled": 318,
+      "branchByType": { "total": 44, "diagnostic": 20, "radiology": 1, "collectionCenter": 1, "inventory": 22, "opd": null, "ipd": null },
+      "userByRole": { "total": 5, "web": 3, "webB2b": 2, "sales": null, "phlebo": null, "doctor": null, "assistant": null } } ],
+    "gaps": [ "Personnel active/suspended is the current snapshot only …", "…" ]
+  }
+  ```
+
+  Degrades gracefully: if the Subscription service is unreachable/unconfigured, the
+  live sections still return and the point-in-time months are `null` (→ "—").
+}

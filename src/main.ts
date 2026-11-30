@@ -93,11 +93,20 @@ async function bootstrap(): Promise<void> {
     },
   );
 
-  // All routes are served under /api/v1 (e.g. POST /api/v1/auth/login), EXCEPT
-  // the EMI endpoints, which must keep their exact legacy paths (/emi/orders,
-  // /emi/submitResult) so existing machines integrate with only a host change.
+  // All routes are served under /api/v1 (e.g. POST /api/v1/auth/login), EXCEPT:
+  //  - the EMI endpoints (/emi/orders, /emi/submitResult) so existing machines
+  //    integrate with only a host change; and
+  //  - the inbound subscription usage-reporting endpoints, which keep their exact
+  //    legacy EzHealthTrack paths (/subscription/api/*) so the external
+  //    subscription scheduler calls the same URLs with only a host change.
   app.setGlobalPrefix('api/v1', {
-    exclude: ['emi/orders', 'emi/submitResult'],
+    exclude: [
+      'emi/orders',
+      'emi/submitResult',
+      'subscription/api/generateBusinessFeatureReport',
+      'subscription/api/businessFeatureCount',
+      'subscription/api/changeBusinessStatus',
+    ],
   });
 
   // ── Global validation ──

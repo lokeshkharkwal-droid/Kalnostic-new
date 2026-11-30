@@ -103,6 +103,7 @@ import { PublicModule } from './modules/public/public.module';
 import { InventoryIntegrationModule } from './modules/inventory-integration/inventory-integration.module';
 import { InventorySettingsModule } from './modules/inventory-settings/inventory-settings.module';
 import { SubscriptionModule } from './modules/subscription/subscription.module';
+import { SubscriptionActiveGuard } from './modules/subscription/guards/subscription-active.guard';
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard';
 import { B2bModuleGuard } from './common/guards/b2b-module.guard';
 
@@ -242,6 +243,10 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     // data scope itself is stashed by TenantContextInterceptor (guards run before
     // interceptors, so the AsyncLocalStorage store only exists at that stage).
     { provide: APP_GUARD, useClass: B2bModuleGuard },
+    // Blocks a business whose subscription is SUSPENDED/CANCELLED (ports EZHT's
+    // Login::checkIsBusinessActive). Declared after JwtAuthGuard so `req.user`
+    // is populated; SiteAdmin/patient/@Public()/@AllowSuspended() routes bypass.
+    { provide: APP_GUARD, useClass: SubscriptionActiveGuard },
     // Establishes the per-request tenant context (AsyncLocalStorage) from the
     // JWT so the Prisma RLS extension can scope queries. Runs after the guard.
     { provide: APP_INTERCEPTOR, useClass: TenantContextInterceptor },

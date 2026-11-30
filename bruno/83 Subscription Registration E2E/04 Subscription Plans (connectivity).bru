@@ -1,0 +1,42 @@
+meta {
+  name: 04 Subscription Plans (connectivity)
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/siteadmin/tenants/{{flowSubTenantId}}/subscription-plans
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{siteAdminToken}}
+}
+
+script:post-response {
+  const plans = res.getBody() && res.getBody().data;
+  if (Array.isArray(plans) && plans.length > 0) bru.setVar("flowSubPlanId", String(plans[0].id));
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("reached the service and returned plans (array)", function () {
+    expect(res.getBody().data).to.be.an("array");
+  });
+}
+
+docs {
+  Step 4. Connectivity + auth check — a **read-only** call that proxies the
+  service's `GET /plans`. It creates nothing, so run it first to prove the pipe is
+  healthy before registering:
+  - Returns the service's real plans (array) → URL + key + secret + network are all
+    good; proceed to Step 5.
+  - 503 `SUBSCRIPTION_NOT_CONFIGURED` → env not set/loaded.
+  - 502 `SUBSCRIPTION_UNREACHABLE` → bad URL / no outbound access to the service.
+  - A 4xx/`SUBSCRIPTION_REGISTRATION_FAILED` here points at a bad key/secret.
+
+  Captures `flowSubPlanId` (first plan) for the optional Step 7. Requires `business:read`.
+}

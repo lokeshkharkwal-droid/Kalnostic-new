@@ -1,0 +1,44 @@
+meta {
+  name: 03 List Tenants (pick one)
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{baseUrl}}/siteadmin/tenants?page=1&limit=2
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 2
+}
+
+auth:bearer {
+  token: {{siteAdminToken}}
+}
+
+script:post-response {
+  const rows = res.getBody() && res.getBody().data;
+  if (Array.isArray(rows) && rows.length > 0) {
+    bru.setVar("flowSubTenantId", rows[0].id);
+    bru.setVar("flowSubTenantName", rows[0].name);
+  }
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("captured a tenant id", function () {
+    expect(res.getBody().data.length).to.be.greaterThan(0);
+  });
+}
+
+docs {
+  Step 3. Pick the tenant to register — grabs the first tenant and captures
+  `flowSubTenantId` (+ `flowSubTenantName`) for the next steps. Requires
+  `business:read`. To target a specific business, add `&search=<name>` to the
+  query, or set `flowSubTenantId` manually in the environment.
+}
