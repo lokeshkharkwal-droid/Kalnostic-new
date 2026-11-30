@@ -1,0 +1,56 @@
+meta {
+  name: 05 Register Tenant With Subscription
+  type: http
+  seq: 5
+}
+
+post {
+  url: {{baseUrl}}/siteadmin/tenants/9ad85f16-8109-4afd-91d3-1f0c38ddefcf/register-subscription
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{siteAdminToken}}
+}
+
+script:post-response {
+  const d = res.getBody() && res.getBody().data;
+  if (d) {
+    if (d.business_id != null) bru.setVar("flowSubBusinessId", String(d.business_id));
+    if (d.id != null) bru.setVar("flowSubClientId", String(d.id));
+  }
+}
+
+tests {
+  test("2xx OK", function () {
+    expect(res.getStatus()).to.be.oneOf([200, 201]);
+  });
+  test("the service returned the client record", function () {
+    const d = res.getBody().data;
+    expect(d).to.be.an("object");
+    expect(d.business_id != null || d.id != null).to.equal(true);
+  });
+}
+
+docs {
+  Step 5. Register the picked tenant (`{{flowSubTenantName}}`) on the Subscription
+  service (`POST /clients`). No request body — the backend builds the payload from
+  the tenant record (name / shortName→code / address / email / phone), keyed by the
+  resolved `business_id` (`legacyTenantId ?? exchangeTenantId`). Requires
+  `business:create`.
+  
+  Idempotent: once a tenant is registered (`subscriptionRegisteredAt` persisted) a
+  repeat call returns the current record without re-POSTing. On a fresh success the
+  tenant's `subscriptionRegisteredAt` / `subscriptionClientId` /
+  `subscriptionRegistrationMeta` are persisted.
+  
+  Response `data` = the service's client record: `{ id, name, code, contact_email,
+  contact_phone, business_id, status, plan, created_at, updated_at, … }`. Captures
+  `flowSubBusinessId` + `flowSubClientId`.
+  
+  Verify success by matching `data.name` / `data.contact_email` / `data.business_id`
+  to the tenant you registered — they must be the tenant's own details, and the
+  record's `updated_at` should be ~now. Errors: see the folder docs (409
+  BUSINESS_ID_MISSING, 502 UNREACHABLE/REGISTRATION_FAILED, 503 NOT_CONFIGURED).
+}

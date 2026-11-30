@@ -1,0 +1,31 @@
+meta {
+  name: 02 Sync Exchange Ids
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/siteadmin/tenants/sync-exchange-ids
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{siteAdminToken}}
+}
+
+tests {
+  test("2xx OK", function () {
+    expect(res.getStatus()).to.be.oneOf([200, 201]);
+  });
+}
+
+docs {
+  Step 2. Ensure every tenant has an integer id the Subscription service can key
+  the client by. The subscription `business_id` is resolved as
+  `legacyTenantId ?? exchangeTenantId`; a native tenant with neither would fail
+  registration with 409 `SUBSCRIPTION_BUSINESS_ID_MISSING`. This idempotent
+  backfill assigns a stable `exchangeTenantId` to any tenant missing one (migrated
+  tenants keep their legacy id; existing ids never change). Requires `system:config`
+  (super_owner). Safe to run repeatedly; skip it if your tenants already have ids.
+}

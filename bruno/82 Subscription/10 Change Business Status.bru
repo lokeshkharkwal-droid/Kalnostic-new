@@ -1,0 +1,64 @@
+meta {
+  name: 10 Change Business Status
+  type: http
+  seq: 10
+}
+
+get {
+  url: {{subscriptionBaseUrl}}/subscription/api/changeBusinessStatus?business_id={{subscriptionBusinessId}}&grace_period=30&action=suspend
+  body: none
+  auth: none
+}
+
+params:query {
+  business_id: {{subscriptionBusinessId}}
+  grace_period: 30
+  action: suspend
+}
+
+headers {
+  key: {{subscriptionApiKey}}
+  secret: {{subscriptionApiSecret}}
+}
+
+tests {
+  test("HTTP 200", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+}
+
+docs {
+  # Change Business Status  (INBOUND — suspend / reactivate)
+
+  Dunning action ported from EzHealthTrack `subscription/api/changeBusinessStatus`:
+  the scheduler suspends an overdue tenant (once its grace period has elapsed) or
+  reactivates a suspended one.
+
+  ⚠️ This **mutates** `Tenant.subscriptionStatus`. Flip `action` between `suspend`
+  and `active` to toggle. (During testing, note the tenant's original status so you
+  can set it back.)
+
+  ## Request
+  - Method/URL: `GET /subscription/api/changeBusinessStatus`
+  - Auth: `key` + `secret` headers.
+  - Query:
+    - `business_id` (required, integer)
+    - `grace_period` (required, days, **> 0**)
+    - `action` (required) — `suspend` | `active`
+
+  ## Response format & outcomes (raw EZHT envelope)
+  ```json
+  { "s": "200", "m": "Business suspended!" }
+  ```
+  - `action=active`: already ACTIVE → `{ s:"500", m:"Business is already active!" }`;
+    otherwise → ACTIVE + `{ s:"200", m:"Business activated!" }`.
+  - `action=suspend`: already SUSPENDED → `{ s:"500", m:"Business is not active!" }`;
+    still inside a known grace window (`gracePeriodEndsAt` in the future) →
+    `{ s:"200", m:"Business is within the grace period; not suspended." }` (no-op);
+    otherwise → SUSPENDED + `{ s:"200", m:"Business suspended!" }`.
+  - `grace_period <= 0` → `{ s:"500", m:"suspension grace period is not set" }`.
+  - Unknown `business_id` → `{ s:"500", m:"Business details not found!" }`.
+
+  Side effect: a status change fires the business suspend/reinstate notification
+  (Email/SMS), exactly like the SiteAdmin suspend/reactivate flow.
+}

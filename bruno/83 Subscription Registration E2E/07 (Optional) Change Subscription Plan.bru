@@ -1,0 +1,39 @@
+meta {
+  name: 07 (Optional) Change Subscription Plan
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{baseUrl}}/siteadmin/tenants/{{flowSubTenantId}}/change-subscription-plan
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{siteAdminToken}}
+}
+
+body:json {
+  {
+    "planId": "{{flowSubPlanId}}"
+  }
+}
+
+tests {
+  test("2xx OK", function () {
+    expect(res.getStatus()).to.be.oneOf([200, 201]);
+  });
+}
+
+docs {
+  Step 7 (optional). Assign / change the tenant's plan (`POST /orders`) using the
+  plan captured in Step 4 (`flowSubPlanId`). Requires `business:create`. On success
+  the tenant's `subscriptionPlanId` is persisted and `subscriptionStatus` becomes
+  `ACTIVE`. Re-run Step 6 afterwards — the record's `plan` should reflect the new
+  plan. Throws 502 `SUBSCRIPTION_PLAN_CHANGE_FAILED` if the service rejects it.
+}

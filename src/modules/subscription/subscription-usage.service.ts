@@ -1,26 +1,32 @@
 import { Injectable } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   AdapterStatus,
   BranchStatus,
   BranchType,
-  CommunicationStatus,
-  MessagingChannel,
   OrderStatus,
   PaymentEntryType,
   Prisma,
+  ResultValueSource,
   StaffStatus,
+  SubscriptionStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { ExchangeRegistrationService } from '../communication/exchange/exchange-registration.service';
+import type { ExchangeUsageCounts } from '../communication/exchange/exchange-registration.service';
+import { SubscriptionReportSnapshotService } from './subscription-report-snapshot.service';
 import {
   BUSINESS_FEATURE,
   DAILY_BUSINESS_FEATURES,
+  INBOUND_FEATURE_ALIASES,
   MONTHLY_BUSINESS_FEATURES,
   SUBSCRIPTION_REPORT_TYPE,
   USER_ROLE_GROUPS,
   type ReportContext,
   type SubscriptionReportType,
 } from './business-feature.constants';
-import { BusinessFeatureCountDto } from './dto/business-feature-count.dto';
+import type { BusinessFeatureCountInput } from './dto/business-feature-count.dto';
+import { ChangeBusinessStatusQueryDto } from './dto/change-business-status-query.dto';
 
 /** One metric's value — a `count` (integer) or a monetary/aggregate `value`. */
 export interface FeatureMetric {
@@ -51,31 +57,61 @@ interface ReportWindow {
   features: string[];
 }
 
+/** The tenant fields needed to change a business's subscription status. */
+interface TenantStatusRow {
+  id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  subscriptionStatus: SubscriptionStatus;
+  gracePeriodEndsAt: Date | null;
+}
+
 /**
  * Computes a tenant's per-period subscription "business feature" usage — the
  * Kalnostics port of EzHealthTrack's `BusinessFeature::getFeaturesCount` +
  * `BusinessSubscriptionReport::generateReport`.
  *
- * The flow is **inbound pull, send-only**: the external subscription scheduler
- * calls our endpoint per business (daily + monthly); we resolve the integer
- * `business_id` to a tenant, aggregate the requested metrics live from the
- * transactional tables (inside `prisma.withTenant` so RLS is satisfied without a
- * JWT), and **return** them in the response. Nothing is persisted locally.
+ * The flow is **inbound pull**: the external subscription scheduler calls our
+ * endpoint per business (daily + monthly); we resolve the integer `business_id`
+ * to a tenant and aggregate the requested metrics for the period. Order / branch
+ * / user / adapter metrics are read live from the transactional tables (inside
+ * `prisma.withTenant` so RLS is satisfied without a JWT); **communication usage
+ * (SMS / Email / WhatsApp / WhatsApp-marketing) is sourced from the external
+ * Exchange server** — the single source of truth, exactly as in EzHealthTrack
+ * (`Exchange::getExchangeUsages`) — via {@link ExchangeRegistrationService}.
  *
- * Metrics with no Kalnostics source yet (transaction failures, PG commission,
- * marketing-channel split, in-app login counts, CMS) are emitted as `0` with a
- * TODO, mirroring the legacy endpoint which shipped those fields stubbed.
+ * `generateBusinessFeatureReport` then **persists** the computed set to the
+ * `business_subscription_report` store via {@link SubscriptionReportSnapshotService}
+ * (ports `generateReport`), so the SiteAdmin month-wise dashboard reads it back.
+ * `businessFeatureCount` stays read-only (ports `actionBusinessFeatureCount`).
+ *
+ * Metrics with no Kalnostics source (CMS enablement, in-app sales/phlebo login
+ * counts, payment-gateway failures/commission) are emitted as `0`, mirroring the
+ * legacy endpoint — several of which are hardcoded to 0 in EzHealthTrack too. See
+ * the gap block in {@link collectFeatures} for the per-metric rationale.
  */
 @Injectable()
 export class SubscriptionUsageService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly events: EventEmitter2,
+    private readonly exchangeUsage: ExchangeRegistrationService,
+    private readonly reportStore: SubscriptionReportSnapshotService,
+  ) {}
 
   /**
-   * Generate the scheduled daily/monthly feature report for one business
-   * (`GET /subscription/api/generate-business-feature-report`). Picks the feature
-   * set + window from `reportContext`, computes the metrics, and returns them in
-   * the EzHealthTrack envelope. Returns `{ s: '500' }` when the business id does
-   * not resolve to a tenant (mirrors the legacy "Business not found!" response).
+   * Generate **and persist** the scheduled daily/monthly feature report for one
+   * business (`GET /subscription/api/generateBusinessFeatureReport`, ports
+   * `actionGenerateBusinessFeatureReport` + `BusinessSubscriptionReport::generateReport`).
+   * Picks the feature set + window from `reportContext`, computes the metrics,
+   * **stores them in `business_subscription_report`** (idempotent replace of the
+   * window, so a duplicate request never duplicates/corrupts rows), and returns
+   * them in the EzHealthTrack envelope. Returns `{ s: '500' }` when the business
+   * id does not resolve to a tenant (mirrors the legacy "Business not found!").
+   *
+   * This persistence is the store's **only** writer — there is no independent
+   * Kalnostics cron; the external Subscription service drives it.
    * @param businessIdRaw the integer business id as a string (validated upstream)
    * @param reportContext `yesterday` | `today` (daily) or `monthly`
    */
@@ -96,9 +132,17 @@ export class SubscriptionUsageService {
       window.features,
     );
 
+    await this.reportStore.persistReport(
+      tenant.id,
+      window.reportType,
+      window.from,
+      window.to,
+      features,
+    );
+
     return {
       s: '200',
-      m: 'Business feature report',
+      m: 'Business feature report successfully done!',
       data: {
         business_id: Number(businessIdRaw),
         report_type: window.reportType,
@@ -118,9 +162,9 @@ export class SubscriptionUsageService {
    * @param dto the business id, optional period bounds, and optional feature list
    */
   async businessFeatureCount(
-    dto: BusinessFeatureCountDto,
+    dto: BusinessFeatureCountInput,
   ): Promise<SubscriptionUsageEnvelope> {
-    const tenant = await this.resolveTenantByBusinessId(dto.business_id);
+    const tenant = await this.resolveTenantByBusinessId(dto.business_id ?? '');
     if (!tenant) {
       return { s: '500', m: 'Business not found!' };
     }
@@ -144,6 +188,116 @@ export class SubscriptionUsageService {
 
     const data = await this.collectFeatures(tenant.id, from, to, features);
     return { s: '200', m: 'Business feature details', data };
+  }
+
+  /**
+   * Suspend or reactivate a business (`GET /subscription/api/changeBusinessStatus`,
+   * ports `actionChangeBusinessStatus`). The subscription scheduler calls this to
+   * suspend an overdue tenant once its grace period has elapsed, or to reinstate a
+   * suspended one.
+   *
+   * Grace handling is adapted to Kalnostics: the legacy endpoint inspected a
+   * business-activity log; here a suspend is held off while the tenant is still
+   * inside a known grace window (`gracePeriodEndsAt` in the future). The state
+   * change mirrors `TenantService.setSubscriptionStatus` (same `subscriptionStatus`
+   * transition + `business.status.suspended` / `.unsuspended` notification events);
+   * it is re-implemented here rather than injected to avoid a circular module
+   * dependency (`TenantModule` already imports `SubscriptionModule`).
+   * @param dto business id, grace period (days), and action (`suspend` | `active`)
+   */
+  async changeBusinessStatus(
+    dto: ChangeBusinessStatusQueryDto,
+  ): Promise<SubscriptionUsageEnvelope> {
+    const grace = Number(dto.grace_period ?? '0');
+    if (!Number.isFinite(grace) || grace <= 0) {
+      return { s: '500', m: 'suspension grace period is not set' };
+    }
+
+    const tenant = await this.resolveTenantForStatus(dto.business_id);
+    if (!tenant) {
+      return { s: '500', m: 'Business details not found!' };
+    }
+
+    if (dto.action === 'active') {
+      if (tenant.subscriptionStatus === SubscriptionStatus.ACTIVE) {
+        return { s: '500', m: 'Business is already active!' };
+      }
+      await this.applyStatus(tenant, SubscriptionStatus.ACTIVE);
+      return { s: '200', m: 'Business activated!' };
+    }
+
+    // action === 'suspend'
+    if (tenant.subscriptionStatus === SubscriptionStatus.SUSPENDED) {
+      return { s: '500', m: 'Business is not active!' };
+    }
+    if (
+      tenant.gracePeriodEndsAt &&
+      tenant.gracePeriodEndsAt.getTime() > Date.now()
+    ) {
+      return {
+        s: '200',
+        m: 'Business is within the grace period; not suspended.',
+      };
+    }
+    await this.applyStatus(tenant, SubscriptionStatus.SUSPENDED);
+    return { s: '200', m: 'Business suspended!' };
+  }
+
+  /**
+   * Apply a `subscriptionStatus` transition and fire the business suspend/reinstate
+   * notification event (mirrors `TenantService.setSubscriptionStatus`). The actor
+   * is stamped as `subscription-scheduler` since the call is machine-to-machine.
+   */
+  private async applyStatus(
+    tenant: TenantStatusRow,
+    status: SubscriptionStatus,
+  ): Promise<void> {
+    const before = tenant.subscriptionStatus;
+    await this.prisma.tenant.update({
+      where: { id: tenant.id },
+      data: { subscriptionStatus: status, updatedBy: 'subscription-scheduler' },
+    });
+    const payload = {
+      tenantId: tenant.id,
+      businessName: tenant.name,
+      email: tenant.email,
+      phone: tenant.phone,
+    };
+    if (
+      status === SubscriptionStatus.SUSPENDED &&
+      before !== SubscriptionStatus.SUSPENDED
+    ) {
+      void this.events.emitAsync('business.status.suspended', payload);
+    } else if (
+      status === SubscriptionStatus.ACTIVE &&
+      before === SubscriptionStatus.SUSPENDED
+    ) {
+      void this.events.emitAsync('business.status.unsuspended', payload);
+    }
+  }
+
+  /** Resolve a business id to the tenant fields needed for a status change. */
+  private async resolveTenantForStatus(
+    businessIdRaw: string,
+  ): Promise<TenantStatusRow | null> {
+    const businessId = Number(businessIdRaw);
+    if (!Number.isInteger(businessId) || businessId <= 0) {
+      return null;
+    }
+    return this.prisma.tenant.findFirst({
+      where: {
+        deletedAt: null,
+        OR: [{ legacyTenantId: businessId }, { exchangeTenantId: businessId }],
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        phone: true,
+        subscriptionStatus: true,
+        gracePeriodEndsAt: true,
+      },
+    });
   }
 
   /**
@@ -186,9 +340,25 @@ export class SubscriptionUsageService {
     to: Date,
     features: string[],
   ): Promise<FeatureCountMap> {
-    const want = new Set(features);
+    // Expand canonical Subscription-service slugs to internal metric codes so the
+    // right bundles are computed; re-keyed back to the requested slugs at the end.
+    const want = new Set(features.map((f) => INBOUND_FEATURE_ALIASES[f] ?? f));
     const result: FeatureCountMap = {};
     const period = { gte: from, lte: to };
+
+    // ── Communication usage (daily) ── the Exchange server is the single source
+    //    of truth for SMS / Email / WhatsApp / WhatsApp-marketing (ports
+    //    Exchange::getExchangeUsages). Fetched OUTSIDE the DB transaction (it is a
+    //    network call, not a DB read) and merged into `result` after it; degrades
+    //    to all-zero when the Exchange is unconfigured/unreachable.
+    const wantsMessaging =
+      want.has(BUSINESS_FEATURE.SMS) ||
+      want.has(BUSINESS_FEATURE.EMAIL) ||
+      want.has(BUSINESS_FEATURE.WHATSAPP) ||
+      want.has(BUSINESS_FEATURE.WHATSAPP_MARKETING);
+    const messaging: ExchangeUsageCounts | null = wantsMessaging
+      ? await this.exchangeUsage.getUsageForPeriod(tenantId, from, to)
+      : null;
 
     await this.prisma.withTenant(
       tenantId,
@@ -286,37 +456,8 @@ export class SubscriptionUsageService {
           }
         }
 
-        // ── Messaging (daily) ── count messages created in-period that were sent.
-        if (want.has(BUSINESS_FEATURE.SMS)) {
-          result[BUSINESS_FEATURE.SMS] = {
-            count: await this.channelCount(
-              tx,
-              tenantId,
-              MessagingChannel.SMS,
-              period,
-            ),
-          };
-        }
-        if (want.has(BUSINESS_FEATURE.EMAIL)) {
-          result[BUSINESS_FEATURE.EMAIL] = {
-            count: await this.channelCount(
-              tx,
-              tenantId,
-              MessagingChannel.EMAIL,
-              period,
-            ),
-          };
-        }
-        if (want.has(BUSINESS_FEATURE.WHATSAPP)) {
-          result[BUSINESS_FEATURE.WHATSAPP] = {
-            count: await this.channelCount(
-              tx,
-              tenantId,
-              MessagingChannel.WHATSAPP,
-              period,
-            ),
-          };
-        }
+        // Communication usage is sourced from the Exchange (merged in after this
+        // transaction — see `messaging` above), not from the local message log.
 
         // ── Branches (monthly) ── one read, counted by type in memory.
         const branchFeatures = [
@@ -492,18 +633,70 @@ export class SubscriptionUsageService {
             result[BUSINESS_FEATURE.ADAPTER] = { count: adapters };
           }
         }
+
+        // ── Adapter-filled results (daily) ── result values filled by a machine
+        //    interface in the period (LabReportResultValue.source = ADAPTER). This
+        //    is a REAL Kalnostics metric; EzHealthTrack's own `adapter_filled` is
+        //    a broken stub (always 0), so this is the intended value it never had.
+        if (want.has(BUSINESS_FEATURE.ADAPTER_FILLED)) {
+          result[BUSINESS_FEATURE.ADAPTER_FILLED] = {
+            count: await tx.labReportResultValue.count({
+              where: {
+                tenantId,
+                source: ResultValueSource.ADAPTER,
+                deletedAt: null,
+                createdAt: period,
+              },
+            }),
+          };
+        }
       },
       { maxWait: 10000, timeout: 30000 },
     );
 
-    // ── Gap metrics (no Kalnostics source yet) ── emit 0 for requested codes,
-    //    mirroring the legacy endpoint which shipped these stubbed. TODO: wire a
-    //    real source when one exists (payment-gateway failures/commission, the
-    //    marketing-channel split, in-app login sessions, CMS enablement).
+    // ── Communication usage (daily) ── merge the Exchange counts (fetched above,
+    //    outside the transaction) into the result.
+    if (messaging) {
+      if (want.has(BUSINESS_FEATURE.SMS)) {
+        result[BUSINESS_FEATURE.SMS] = { count: messaging.sms };
+      }
+      if (want.has(BUSINESS_FEATURE.EMAIL)) {
+        result[BUSINESS_FEATURE.EMAIL] = { count: messaging.email };
+      }
+      if (want.has(BUSINESS_FEATURE.WHATSAPP)) {
+        result[BUSINESS_FEATURE.WHATSAPP] = { count: messaging.whatsapp };
+      }
+      if (want.has(BUSINESS_FEATURE.WHATSAPP_MARKETING)) {
+        result[BUSINESS_FEATURE.WHATSAPP_MARKETING] = {
+          count: messaging.whatsappMarketing,
+        };
+      }
+    }
+
+    // ── Gap metrics (no Kalnostics data source) ── emit 0 for requested codes.
+    //    Each is a genuine gap, not a shortcut — and 4 of the 6 are ALSO hardcoded
+    //    to 0 in EzHealthTrack itself (its transaction/commission block is a known
+    //    copy-paste stub), so returning 0 here is faithful, not fabricated:
+    //      • cms              — Kalnostics has no CMS module/enablement flag. EZHT
+    //                           reads `business_features_visibility` (feature='cms');
+    //                           there is no equivalent table here. `BranchModule`
+    //                           has no `cms` key and `isEnableCms` columns are
+    //                           per-lab-test print filters, unrelated to billing.
+    //      • user-app-sales   — Kalnostics has no in-app (mobile) login/session
+    //      • user-app-phlebo    tracking. EZHT counts distinct `session` rows with
+    //                           TYPE='app' by role; `RefreshToken` here carries no
+    //                           app-vs-web distinction nor a role, so it cannot
+    //                           reproduce the count.
+    //      • transaction_failed        — `PaymentDetails.entryType` is only
+    //                                     PAYMENT | REFUND; failed/declined attempts
+    //                                     are never persisted (no PG attempt log).
+    //      • transaction_commission_ez — no payment-gateway integration and no
+    //      • transaction_commission_pg   realized-commission amount on any payment
+    //                                     (only platform-level `PaymentRule`
+    //                                     definitions exist, not per-txn charges).
+    //    (`adapter_filled` and `whatsapp_marketing` are now real — computed above.)
     const countGaps = [
-      BUSINESS_FEATURE.ADAPTER_FILLED,
       BUSINESS_FEATURE.TRANSACTION_FAILED,
-      BUSINESS_FEATURE.WHATSAPP_MARKETING,
       BUSINESS_FEATURE.CMS,
       BUSINESS_FEATURE.USER_APP_SALES,
       BUSINESS_FEATURE.USER_APP_PHLEBO,
@@ -519,25 +712,16 @@ export class SubscriptionUsageService {
       if (want.has(code) && !(code in result)) result[code] = { value: 0 };
     }
 
-    return result;
-  }
+    // Echo aliased metrics back under the requested canonical slug so the bill
+    // line maps 1:1 (e.g. internal `diagnostic` is also exposed as `lab-diagnostic`).
+    for (const requested of features) {
+      const internal = INBOUND_FEATURE_ALIASES[requested];
+      if (!internal || requested in result) continue;
+      const metric = result[internal];
+      if (metric !== undefined) result[requested] = metric;
+    }
 
-  /** Count in-period, delivered (SENT) messages for one channel. */
-  private channelCount(
-    tx: Prisma.TransactionClient,
-    tenantId: string,
-    channel: MessagingChannel,
-    period: { gte: Date; lte: Date },
-  ): Promise<number> {
-    return tx.communicationLog.count({
-      where: {
-        tenantId,
-        channel,
-        status: CommunicationStatus.SENT,
-        deletedAt: null,
-        createdAt: period,
-      },
-    });
+    return result;
   }
 
   /**

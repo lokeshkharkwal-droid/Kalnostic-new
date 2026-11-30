@@ -41,7 +41,22 @@ export interface SubscriptionClientRecord {
   [key: string]: unknown;
 }
 
-/** One subscription bill row (`GET /bills`). */
+/**
+ * One per-feature usage line item on a subscription bill — the usage the
+ * Subscription service acquired from the business-feature API for that period
+ * (`quantity` billed beyond `free_quantity`).
+ */
+export interface SubscriptionBillProduct {
+  feature_code?: string;
+  quantity?: number;
+  free_quantity?: number;
+  unit_price?: number;
+  total_price?: number;
+  description?: string;
+  [key: string]: unknown;
+}
+
+/** One subscription bill row (`GET /bills`), with its per-feature usage line items. */
 export interface SubscriptionBill {
   id?: string | number;
   bill_status?: string;
@@ -56,7 +71,20 @@ export interface SubscriptionBill {
   net_payable?: string | number;
   balance_amount?: string | number;
   total_price?: string | number;
+  /** Per-feature usage breakdown for the billing period. */
+  products?: SubscriptionBillProduct[];
   created_at?: string;
   updated_at?: string;
   [key: string]: unknown;
+}
+
+/**
+ * The SiteAdmin per-business usage report: the integer business id the
+ * Subscription service keys the client by, plus the monthly bills (each with its
+ * per-feature usage line items) that the Subscription service acquired from the
+ * business-feature API.
+ */
+export interface SubscriptionUsageReport {
+  businessId: number;
+  bills: SubscriptionBill[];
 }
