@@ -15,6 +15,10 @@ import { PDF_TEMPLATE_META_DEFAULTS } from '../src/modules/pdf-report-template/c
  * generated PDF visibly proves each token is replaced.
  */
 
+/** Shared stylesheet of the sample templates. */
+const BASE_CSS =
+  'table{width:100%;border-collapse:collapse;font-size:9pt}td,th{border:1px solid #999;padding:3px;text-align:left}h2{margin:0}.muted{color:#555}.label{display:inline-block;border:1px dashed #333;padding:6px;margin:4px;width:220px}.barcode{font-family:monospace;font-size:14pt;letter-spacing:2px}';
+
 /** Build a complete `meta` blob (defaults + the three HTML fragments). */
 function meta(
   header: string,
@@ -24,8 +28,7 @@ function meta(
   return {
     ...PDF_TEMPLATE_META_DEFAULTS,
     default_font: 'helvetica',
-    custom_css:
-      'table{width:100%;border-collapse:collapse;font-size:9pt}td,th{border:1px solid #999;padding:3px;text-align:left}h2{margin:0}.muted{color:#555}.label{display:inline-block;border:1px dashed #333;padding:6px;margin:4px;width:220px}.barcode{font-family:monospace;font-size:14pt;letter-spacing:2px}',
+    custom_css: BASE_CSS,
     header_html: header,
     body_html: body,
     footer_html: footer,
@@ -35,11 +38,18 @@ function meta(
 const PATIENT_LINE =
   '<div class="muted">Patient: {patient_name} &nbsp; Age/Gender: {patient_age}/{patient_gender} &nbsp; UHID: {patient_um_id}</div>';
 
-/** The 9 sample templates — one per supported print type. */
+/** The sample templates — one per supported print type. */
 export const TEMPLATES: Array<{
   type: string;
   name: string;
   meta: Prisma.InputJsonObject;
+  /**
+   * When to point the tenant's Configuration slot at the clone: `'always'`
+   * (default — the original sample behaviour) or `'if-unmapped'` (only when the
+   * tenant has no template mapped to that slot yet, so a tenant's own choice is
+   * never overwritten).
+   */
+  setDefault?: 'always' | 'if-unmapped';
 }> = [
   {
     type: 'order_print',
@@ -196,6 +206,56 @@ ${PATIENT_LINE}
       '',
     ),
   },
+  {
+    // Inventory "Template Invoice" — the legacy ezHealthTrack pharmacy invoice
+    // layout ("Pharmacy Invoice*": header, patient block, SN/PRODUCT/PACK/HSN/
+    // BATCH/EXP/QTY/MRP/SGST/CGST/AMOUNT, GST rows, statement, words, totals)
+    // on the new tags. Uses EVERY tag the inventory backend's
+    // `SaleService.renderInvoicePdf` emits (the pre-existing ones + the legacy
+    // tags ported under their old names) and the image tags `{header_image}` /
+    // `{shop_logo}`, so one render proves each of them. Mapped only where a
+    // tenant has no inventory invoice template yet.
+    type: 'inventory_invoice',
+    name: 'Sample Inventory Sales Invoice',
+    setDefault: 'if-unmapped',
+    meta: {
+      ...meta(
+        `{header_image}
+<table class="inv-head"><tr>
+<td>{{#if shop_logo}}<img src="{shop_logo}" style="max-height:48px" />{{/if}}</td>
+<td><h2>{warehouse_name}</h2><div class="muted">{business_name}</div>
+<div class="muted">{business_address}</div>
+<div class="muted">Ph: {business_phone} &nbsp; Email: {business_email} &nbsp; GST No.: {business_gst}</div></td>
+</tr></table>`,
+        `<table class="inv-meta"><tr>
+<td>Date: {invoice_date}<br/><b>{customer_name}</b>, {client_age}/{client_gender}<br/>{customer_address}<br/>Ph: {customer_phone} &nbsp; Email: {customer_email} &nbsp; GSTIN: {customer_gst}</td>
+<td>Dr. Name: {referral_name}<br/><b>SALE INVOICE</b><br/>Invoice No: {invoice_number}<br/>Status: {payment_status}</td>
+</tr></table>
+<table><thead><tr><th>SN</th><th>PRODUCT NAME</th><th>CODE</th><th>PACK</th><th>HSN</th><th>BATCH</th><th>EXP</th><th>QTY</th><th>MRP</th><th>DISC</th><th>GST %</th><th>TAX</th><th>SGST</th><th>CGST</th><th>AMOUNT</th></tr></thead>
+<tbody>{{#each items}}<tr><td>{no}</td><td>{product_name}</td><td>{product_code}</td><td>{pack_size}</td><td>{hsn_code}</td><td>{serial_no}</td><td>{expiry}</td><td>{quantity} {unit}</td><td>{unit_price}</td><td>{discount}</td><td>{tax_rate}</td><td>{tax_amount}</td><td>{item_sgst}</td><td>{item_cgst}</td><td>{subtotal}</td></tr>{{/each}}</tbody></table>
+<div class="muted">{tax_statement}</div>
+<table class="inv-totals"><tr>
+<td>Total quantity: {quantity_total}<br/>Payable Amount (in words): {text_total_amount}<br/>Note: {note}</td>
+<td>
+<div>Taxable Amount: {subtotal}</div>
+{{#each tax_items}}<div>{tax_gst_name}: {tax_gst_tax}</div>{{/each}}
+<div>Total Tax: {total_tax}</div>
+<div>Total Amount: {grand_total_amount}</div>
+<div>Product Discount: {product_discount}</div>
+<div>Discount Amount: {order_discount}</div>
+<div>Shipping: {shipping}</div>
+<div>Round Off: {roundoff}</div>
+<div><b>Grand Total / Payable Amount: {grand_total}</b></div>
+<div>Paid Amount: {paid}</div>
+<div>Balance Amount: {balance}</div>
+</td></tr></table>`,
+        '<div class="muted">Invoice {invoice_number} — computer-generated invoice.</div>',
+      ),
+      page_size: 'A5',
+      default_font_size: '8',
+      custom_css: `${BASE_CSS}table{font-size:7pt}.inv-head td,.inv-meta td,.inv-totals td{border:none;vertical-align:top}.inv-totals td:last-child{text-align:right}`,
+    },
+  },
 ];
 
 /** Seed the global sample templates + provision existing tenants (best-effort). */
@@ -279,13 +339,17 @@ export async function seedPrintTemplates(prisma: PrismaClient): Promise<void> {
               slotKey: g.type,
               deletedAt: null,
             },
-            select: { id: true },
+            select: { id: true, templateId: true },
           });
+          const policy =
+            TEMPLATES.find((t) => t.type === g.type)?.setDefault ?? 'always';
           if (cfg) {
-            await tx.pdfTemplateConfig.update({
-              where: { id: cfg.id },
-              data: { templateId: clone.id },
-            });
+            if (policy === 'always' || !cfg.templateId) {
+              await tx.pdfTemplateConfig.update({
+                where: { id: cfg.id },
+                data: { templateId: clone.id },
+              });
+            }
           } else {
             await tx.pdfTemplateConfig.create({
               data: {
