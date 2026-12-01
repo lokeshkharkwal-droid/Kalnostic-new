@@ -26,6 +26,7 @@ import { UpdateReferralPanelDto } from './dto/update-referral-panel.dto';
 import { ListReferralPanelsDto } from './dto/list-referral-panels.dto';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
@@ -124,6 +125,21 @@ export class ReferralPanelController {
     @Query() query: ListReferralPanelsDto,
   ) {
     return this.referralPanelService.findAll(tenantId, profile.branchId, query);
+  }
+
+  /**
+   * The referral panel's Edit History Log, newest version first (paginated: `page`,
+   * `limit` default 10 / max 50). Visible to whoever may edit referral panels
+   * (same permission as `PATCH /:id`).
+   */
+  @Get(':id/edit-history')
+  @RequirePermission(PERMISSION_KEYS.BR_REF_UPDATE_PANEL)
+  findEditHistory(
+    @CurrentTenant() tenantId: string,
+    @Param('id') id: string,
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.referralPanelService.findEditHistory(id, tenantId, query);
   }
 
   /**

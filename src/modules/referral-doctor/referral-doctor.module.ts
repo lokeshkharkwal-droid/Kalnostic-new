@@ -4,6 +4,7 @@ import { BranchModule } from '../branch/branch.module';
 import { CategoryModule } from '../category/category.module';
 import { DepartmentModule } from '../department/department.module';
 import { SubCategoryModule } from '../sub-category/sub-category.module';
+import { ReferralEditLogModule } from '../referral-edit-log/referral-edit-log.module';
 import { ReferralListModule } from '../referral-list/referral-list.module';
 import { ReferralPanelSettingsModule } from '../referral-panel-settings/referral-panel-settings.module';
 import { ReferralUsageModule } from '../referral-usage/referral-usage.module';
@@ -27,6 +28,7 @@ import { ReferralDoctorService } from './referral-doctor.service';
     DepartmentModule,
     CategoryModule,
     SubCategoryModule,
+    ReferralEditLogModule,
     ReferralListModule,
     ReferralPanelSettingsModule,
     ReferralUsageModule,

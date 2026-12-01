@@ -1,0 +1,44 @@
+meta {
+  name: Get External Referral Edit History
+  type: http
+  seq: 31
+}
+
+get {
+  url: {{baseUrl}}/external-referrals/{{externalReferralId}}/edit-history?page=1&limit=10
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 10
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The external referral's Edit History Log (shown at the bottom of its Edit form),
+  newest version first. One entry is appended by every successful
+  `PATCH /external-referrals/:id` that changes at least one stored field (a save with no
+  changes records nothing). Entries are never edited or deleted.
+
+  Requires `branch_admin:referrals__update_external_referral_user` (the same permission as the update). 404 `EXTERNAL_REFERRAL_NOT_FOUND` if the
+  record is missing, soft-deleted, or another tenant's.
+
+  Query: `page` (1-based, default 1), `limit` (default 10, max 50).
+
+  Response `data[]`:
+  - `id` — log entry id
+  - `versionNo` — per-record version (1 = first saved edit)
+  - `changedAt` — ISO timestamp (UTC) when the edit was saved
+  - `changedBy` — `{ id, name }` of the saving user (`name` null if the person no
+    longer resolves), or null
+  - `changedFields` — stable keys of the edited fields (e.g. `mobileNumber`,
+    `attachment` = file name/URL, `labTestList` / `labPanelList` = the active
+    branch's list assignment)
+
+  `meta`: `total`, `page`, `limit`. Run *Update External Referral* first to produce an entry.
+}

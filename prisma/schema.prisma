@@ -4299,6 +4299,8 @@ model ReferralPanel {
   orders       Order[]
   /// The dedicated B2B login profile(s) scoped to this panel (1:1 in practice).
   userProfiles UserBranchProfile[]
+  /// Edit history (Edit History Log) — junction rows to `referral_edit_logs`.
+  editLogs     ReferralPanelEditLog[]
 
   /// Source referring_panels.id from the legacy EzHealthTrack MySQL database,
   /// kept for idempotent data migration + traceability. Unique per tenant among
@@ -4958,7 +4960,9 @@ model ReferralDoctor {
   experiences    ReferralDoctorExperience[]
 
   /// Orders that name this doctor as the referring doctor.
-  orders Order[]
+  orders   Order[]
+  /// Edit history (Edit History Log) — junction rows to `referral_edit_logs`.
+  editLogs ReferralDoctorEditLog[]
 
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
@@ -5092,7 +5096,9 @@ model ExternalReferral {
   remarks  String?
 
   // Orders that name this external referral (back-relation).
-  orders Order[]
+  orders   Order[]
+  /// Edit history (Edit History Log) — junction rows to `referral_edit_logs`.
+  editLogs ExternalReferralEditLog[]
 
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
@@ -5174,7 +5180,9 @@ model InternalReferral {
   status InternalReferralStatus @default(ACTIVE)
 
   // Orders that name this internal referral (back-relation).
-  orders Order[]
+  orders   Order[]
+  /// Edit history (Edit History Log) — junction rows to `referral_edit_logs`.
+  editLogs InternalReferralEditLog[]
 
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
@@ -5188,6 +5196,104 @@ model InternalReferral {
   @@index([status])
   @@index([deletedAt])
   @@map("internal_referrals")
+}
+
+// ── Referral edit history (Edit History Log) ─────────────────────────────────────
+
+/// One saved edit of a referral record (panel / doctor / internal / external): the
+/// per-record version number, who saved it, when, and the keys of the fields whose
+/// stored value actually changed. Append-only — rows are never updated or deleted
+/// (no `updatedAt` / `deletedAt`). Each entry is linked to exactly one referral
+/// record through the matching junction table below (`referral_panel_edit_logs`,
+/// `referral_doctor_edit_logs`, `external_referral_edit_logs`,
+/// `internal_referral_edit_logs`); `referralType` says which one. Written by
+/// ReferralEditLogService inside the referral update transaction.
+model ReferralEditLog {
+  id       String  @id @default(uuid())
+  tenantId String  @map("tenant_id")
+  /// The actor's active branch when the edit was saved (NULL for tenant-level
+  /// actors such as the Business Admin).
+  branchId String? @map("branch_id")
+
+  referralType ReferralType @map("referral_type")
+
+  /// 1-based, per-record sequential version (V1 = first saved edit).
+  versionNo Int @map("version_no")
+
+  /// Stable keys of the edited fields (e.g. `mobileNumber`, `labTestList`); the
+  /// frontend maps them to the form labels.
+  changedFields String[] @map("changed_fields")
+
+  /// Person id of the user who saved the edit (from the JWT).
+  changedBy String? @map("changed_by")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  panelLink    ReferralPanelEditLog?
+  doctorLink   ReferralDoctorEditLog?
+  externalLink ExternalReferralEditLog?
+  internalLink InternalReferralEditLog?
+
+  @@index([tenantId])
+  @@index([referralType])
+  @@index([createdAt])
+  @@map("referral_edit_logs")
+}
+
+/// Junction: referral panel ↔ its edit-log entries (1 panel : N entries).
+model ReferralPanelEditLog {
+  tenantId        String          @map("tenant_id")
+  referralPanelId String          @map("referral_panel_id")
+  referralPanel   ReferralPanel   @relation(fields: [referralPanelId], references: [id], onDelete: Restrict)
+  editLogId       String          @unique @map("edit_log_id")
+  editLog         ReferralEditLog @relation(fields: [editLogId], references: [id], onDelete: Cascade)
+  createdAt       DateTime        @default(now()) @map("created_at")
+
+  @@id([referralPanelId, editLogId])
+  @@index([tenantId])
+  @@map("referral_panel_edit_logs")
+}
+
+/// Junction: referral doctor ↔ its edit-log entries (1 doctor : N entries).
+model ReferralDoctorEditLog {
+  tenantId         String          @map("tenant_id")
+  referralDoctorId String          @map("referral_doctor_id")
+  referralDoctor   ReferralDoctor  @relation(fields: [referralDoctorId], references: [id], onDelete: Restrict)
+  editLogId        String          @unique @map("edit_log_id")
+  editLog          ReferralEditLog @relation(fields: [editLogId], references: [id], onDelete: Cascade)
+  createdAt        DateTime        @default(now()) @map("created_at")
+
+  @@id([referralDoctorId, editLogId])
+  @@index([tenantId])
+  @@map("referral_doctor_edit_logs")
+}
+
+/// Junction: external referral ↔ its edit-log entries (1 referral : N entries).
+model ExternalReferralEditLog {
+  tenantId           String           @map("tenant_id")
+  externalReferralId String           @map("external_referral_id")
+  externalReferral   ExternalReferral @relation(fields: [externalReferralId], references: [id], onDelete: Restrict)
+  editLogId          String           @unique @map("edit_log_id")
+  editLog            ReferralEditLog  @relation(fields: [editLogId], references: [id], onDelete: Cascade)
+  createdAt          DateTime         @default(now()) @map("created_at")
+
+  @@id([externalReferralId, editLogId])
+  @@index([tenantId])
+  @@map("external_referral_edit_logs")
+}
+
+/// Junction: internal referral ↔ its edit-log entries (1 referral : N entries).
+model InternalReferralEditLog {
+  tenantId           String           @map("tenant_id")
+  internalReferralId String           @map("internal_referral_id")
+  internalReferral   InternalReferral @relation(fields: [internalReferralId], references: [id], onDelete: Restrict)
+  editLogId          String           @unique @map("edit_log_id")
+  editLog            ReferralEditLog  @relation(fields: [editLogId], references: [id], onDelete: Cascade)
+  createdAt          DateTime         @default(now()) @map("created_at")
+
+  @@id([internalReferralId, editLogId])
+  @@index([tenantId])
+  @@map("internal_referral_edit_logs")
 }
 
 // ── Machine Management enums ─────────────────────────────────────────────────────

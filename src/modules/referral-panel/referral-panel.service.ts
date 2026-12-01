@@ -17,6 +17,9 @@ import { PaginatedResult } from '../../common/dto/response.dto';
 import { KaltrosException } from '../../common/exceptions/kaltros.exception';
 import { BranchService } from '../branch/branch.service';
 import { ReferralListAssignmentService } from '../referral-list/referral-list-assignment.service';
+import { ReferralEditLogService } from '../referral-edit-log/referral-edit-log.service';
+import { ReferralEditLogEntry } from '../referral-edit-log/entities/referral-edit-log.entity';
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 import { ReferralPanelSettingsService } from '../referral-panel-settings/referral-panel-settings.service';
 import { ReferralUsageService } from '../referral-usage/referral-usage.service';
 import { ReferralPanelUserService } from './referral-panel-user.service';
@@ -289,6 +292,7 @@ export class ReferralPanelService {
     private readonly listAssignmentService: ReferralListAssignmentService,
     private readonly referralUsage: ReferralUsageService,
     private readonly referralPanelUserService: ReferralPanelUserService,
+    private readonly referralEditLog: ReferralEditLogService,
   ) {}
 
   /**
@@ -1017,6 +1021,9 @@ export class ReferralPanelService {
    * any related field is present. When an active branch is supplied and either
    * `branchLabTestListId`/`branchLabPanelListId` is present on the patch, the
    * per-branch Lab Test / Lab Panel List assignment is re-applied.
+   * Every save that changes at least one stored field (or the branch's lists)
+   * appends one Edit History Log entry (next version, actor, edited field keys)
+   * inside the same transaction; a no-op save records nothing.
    * @param id panel id
    * @param tenantId tenant scope
    * @param branchId active branch from the JWT (null → no list assignment written)
@@ -1096,31 +1103,67 @@ export class ReferralPanelService {
 
     try {
       await this.prisma.withTenant(tenantId, async (tx) => {
-        await tx.referralPanel.update({ where: { id }, data });
+        const before = await tx.referralPanel.findFirstOrThrow({
+          where: { id, tenantId },
+        });
+        const after = await tx.referralPanel.update({ where: { id }, data });
+        const lists =
+          branchId &&
+          (dto.branchLabTestListId !== undefined ||
+            dto.branchLabPanelListId !== undefined)
+            ? await this.listAssignmentService.upsert(
+                tenantId,
+                branchId,
+                actorId,
+                ReferralType.PANEL,
+                id,
+                {
+                  branchLabTestListId: dto.branchLabTestListId,
+                  branchLabPanelListId: dto.branchLabPanelListId,
+                },
+                tx,
+              )
+            : null;
+        await this.referralEditLog.recordChangesInTx(tx, {
+          tenantId,
+          branchId,
+          actorId,
+          referralType: ReferralType.PANEL,
+          referralId: id,
+          before,
+          after,
+          lists,
+        });
       });
     } catch (e) {
       this.rethrowConflict(e, dto.name ?? existing.name, dto.panelCode);
       throw e;
     }
 
-    if (
-      branchId &&
-      (dto.branchLabTestListId !== undefined ||
-        dto.branchLabPanelListId !== undefined)
-    ) {
-      await this.listAssignmentService.upsert(
-        tenantId,
-        branchId,
-        actorId,
-        ReferralType.PANEL,
-        id,
-        {
-          branchLabTestListId: dto.branchLabTestListId,
-          branchLabPanelListId: dto.branchLabPanelListId,
-        },
-      );
-    }
     return this.findById(id, tenantId, branchId);
+  }
+
+  /**
+   * A page of the referral panel's Edit History Log (one entry per saved edit that
+   * changed at least one field), newest version first.
+   * @param id referral panel id
+   * @param tenantId tenant scope
+   * @param query page / limit (default 10, max 50)
+   * @throws ReferralPanelNotFoundException if missing/soft-deleted (or another tenant's)
+   */
+  async findEditHistory(
+    id: string,
+    tenantId: string,
+    query: PaginationQueryDto,
+  ): Promise<PaginatedResult<ReferralEditLogEntry>> {
+    const exists = await this.prisma.referralPanel.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!exists) {
+      throw new ReferralPanelNotFoundException(id);
+    }
+    return this.referralEditLog.list(tenantId, ReferralType.PANEL, id, query);
   }
 
   /**
