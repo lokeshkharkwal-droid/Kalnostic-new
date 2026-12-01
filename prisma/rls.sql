@@ -2264,3 +2264,38 @@ DROP POLICY IF EXISTS "business_subscription_report_tenant_isolation" ON "busine
 CREATE POLICY "business_subscription_report_tenant_isolation" ON "business_subscription_report"
     USING (tenant_id = current_tenant_id())
     WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── referral_edit_logs + junctions ────────────────────────────────────────────
+-- Edit History Log of the referral registries: append-only entries plus one
+-- junction table per referral kind (panel / doctor / external / internal). Never
+-- global, so plain tenant isolation on all five.
+ALTER TABLE referral_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE referral_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS referral_edit_logs_tenant_isolation ON referral_edit_logs;
+CREATE POLICY referral_edit_logs_tenant_isolation ON referral_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+ALTER TABLE referral_panel_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE referral_panel_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS referral_panel_edit_logs_tenant_isolation ON referral_panel_edit_logs;
+CREATE POLICY referral_panel_edit_logs_tenant_isolation ON referral_panel_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+ALTER TABLE referral_doctor_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE referral_doctor_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS referral_doctor_edit_logs_tenant_isolation ON referral_doctor_edit_logs;
+CREATE POLICY referral_doctor_edit_logs_tenant_isolation ON referral_doctor_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+ALTER TABLE external_referral_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE external_referral_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS external_referral_edit_logs_tenant_isolation ON external_referral_edit_logs;
+CREATE POLICY external_referral_edit_logs_tenant_isolation ON external_referral_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+ALTER TABLE internal_referral_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE internal_referral_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS internal_referral_edit_logs_tenant_isolation ON internal_referral_edit_logs;
+CREATE POLICY internal_referral_edit_logs_tenant_isolation ON internal_referral_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());

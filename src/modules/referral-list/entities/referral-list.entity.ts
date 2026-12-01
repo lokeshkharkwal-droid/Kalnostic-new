@@ -19,6 +19,16 @@ export interface ReferralListSelection {
 }
 
 /** A `{ id, name }` reference to a named Lab Test List / Lab Panel List. */
+/**
+ * Outcome of `ReferralListAssignmentService.upsert`: which of the referral's two
+ * per-branch lists actually changed vs the active assignment (feeds the referral
+ * Edit History Log).
+ */
+export interface ListAssignmentChange {
+  testListChanged: boolean;
+  panelListChanged: boolean;
+}
+
 export interface LabListRef {
   id: string;
   name: string;

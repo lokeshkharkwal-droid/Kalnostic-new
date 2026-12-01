@@ -15,6 +15,9 @@ import { BranchService } from '../branch/branch.service';
 import { DepartmentService } from '../department/department.service';
 import { UsersService } from '../users/users.service';
 import { ReferralListAssignmentService } from '../referral-list/referral-list-assignment.service';
+import { ReferralEditLogService } from '../referral-edit-log/referral-edit-log.service';
+import { ReferralEditLogEntry } from '../referral-edit-log/entities/referral-edit-log.entity';
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 import { ReferralPanelSettingsService } from '../referral-panel-settings/referral-panel-settings.service';
 import { ReferralUsageService } from '../referral-usage/referral-usage.service';
 import { CreateInternalReferralDto } from './dto/create-internal-referral.dto';
@@ -80,6 +83,7 @@ export class InternalReferralService {
     private readonly departmentService: DepartmentService,
     private readonly listAssignmentService: ReferralListAssignmentService,
     private readonly referralUsage: ReferralUsageService,
+    private readonly referralEditLog: ReferralEditLogService,
   ) {}
 
   /**
@@ -442,6 +446,9 @@ export class InternalReferralService {
    * related field is present. When an active branch is supplied and either
    * `branchLabTestListId`/`branchLabPanelListId` is present, the per-branch Lab Test
    * / Lab Panel List assignment is re-applied. All in one transaction.
+   * Every save that changes at least one stored field (or the branch's lists)
+   * appends one Edit History Log entry (next version, actor, edited field keys)
+   * inside the same transaction; a no-op save records nothing.
    * @param id internal referral id
    * @param tenantId tenant scope
    * @param branchId active branch from the JWT (null → no list assignment written)
@@ -531,27 +538,68 @@ export class InternalReferralService {
     }
 
     await this.prisma.withTenant(tenantId, async (tx) => {
-      await tx.internalReferral.update({ where: { id }, data });
-    });
-
-    if (
-      branchId &&
-      (dto.branchLabTestListId !== undefined ||
-        dto.branchLabPanelListId !== undefined)
-    ) {
-      await this.listAssignmentService.upsert(
+      const before = await tx.internalReferral.findFirstOrThrow({
+        where: { id, tenantId },
+      });
+      const after = await tx.internalReferral.update({ where: { id }, data });
+      const lists =
+        branchId &&
+        (dto.branchLabTestListId !== undefined ||
+          dto.branchLabPanelListId !== undefined)
+          ? await this.listAssignmentService.upsert(
+              tenantId,
+              branchId,
+              actorId,
+              ReferralType.INTERNAL,
+              id,
+              {
+                branchLabTestListId: dto.branchLabTestListId,
+                branchLabPanelListId: dto.branchLabPanelListId,
+              },
+              tx,
+            )
+          : null;
+      await this.referralEditLog.recordChangesInTx(tx, {
         tenantId,
         branchId,
         actorId,
-        ReferralType.INTERNAL,
-        id,
-        {
-          branchLabTestListId: dto.branchLabTestListId,
-          branchLabPanelListId: dto.branchLabPanelListId,
-        },
-      );
-    }
+        referralType: ReferralType.INTERNAL,
+        referralId: id,
+        before,
+        after,
+        lists,
+      });
+    });
+
     return this.findById(id, tenantId, branchId);
+  }
+
+  /**
+   * A page of the internal referral's Edit History Log (one entry per saved edit that
+   * changed at least one field), newest version first.
+   * @param id internal referral id
+   * @param tenantId tenant scope
+   * @param query page / limit (default 10, max 50)
+   * @throws InternalReferralNotFoundException if missing/soft-deleted (or another tenant's)
+   */
+  async findEditHistory(
+    id: string,
+    tenantId: string,
+    query: PaginationQueryDto,
+  ): Promise<PaginatedResult<ReferralEditLogEntry>> {
+    const exists = await this.prisma.internalReferral.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!exists) {
+      throw new InternalReferralNotFoundException(id);
+    }
+    return this.referralEditLog.list(
+      tenantId,
+      ReferralType.INTERNAL,
+      id,
+      query,
+    );
   }
 
   /**
