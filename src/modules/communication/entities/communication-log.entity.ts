@@ -33,3 +33,22 @@ export type OrderNotificationView = Pick<
   /** True for system-raised event notifications (vs. a user's manual share). */
   isAutomatic: boolean;
 };
+
+/**
+ * `notifications.verb` of a lab report shared in-app ("Send In-App" / "Send All"
+ * in Share & Inform). The Communication page counts and lists these as In-App.
+ */
+export const LAB_REPORT_SHARED_IAM_VERB = 'lab_report_shared';
+
+/** One in-app share on the Communication page's In-App list. */
+export interface InAppShareView {
+  id: string;
+  subject: string | null;
+  body: string;
+  createdAt: Date;
+  /** Who pressed Send In-App (person name; null when unknown). */
+  senderName: string | null;
+  /** Names of the people it was delivered to (unknown ids are left out). */
+  recipientNames: string[];
+  recipientCount: number;
+}

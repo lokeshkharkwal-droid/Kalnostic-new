@@ -12,7 +12,11 @@ import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 import { BranchService } from '../branch/branch.service';
 import { TemplateService } from '../template/template.service';
 import { MESSAGING_FEATURE_LABELS } from '../template/constants/feature-types';
-import { OrderNotificationView } from './entities/communication-log.entity';
+import {
+  InAppShareView,
+  LAB_REPORT_SHARED_IAM_VERB,
+  OrderNotificationView,
+} from './entities/communication-log.entity';
 import {
   ExchangeAttachment,
   ExchangeClient,
@@ -299,6 +303,86 @@ export class CommunicationService {
       orderBy: { createdAt: 'desc' },
     });
     const total = await this.prisma.communicationLog.count({ where });
+    return { data, total, page, limit };
+  }
+
+  /**
+   * The tenant's in-app shares for the Communication page's In-App card + list:
+   * the notifications raised by "Send In-App" (or "Send All") in Share & Inform,
+   * newest first. In-app messages live in `notifications`, not the communication
+   * log, so they are listed here. Sender / recipient names come from `persons`
+   * (the share stores only their ids).
+   * @param tenantId tenant scope (from JWT)
+   * @param query offset pagination (default 20, max 100); `total` feeds the card
+   */
+  async listInAppShares(
+    tenantId: string,
+    query: PaginationQueryDto,
+  ): Promise<PaginatedResult<InAppShareView>> {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const where: Prisma.NotificationWhereInput = {
+      tenantId,
+      verb: LAB_REPORT_SHARED_IAM_VERB,
+      deletedAt: null,
+    };
+
+    const [rows, total] = await Promise.all([
+      this.prisma.notification.findMany({
+        where,
+        skip: (page - 1) * limit,
+        take: limit,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: {
+          id: true,
+          subject: true,
+          body: true,
+          createdAt: true,
+          actors: { select: { entityId: true, name: true } },
+          targets: { select: { entityId: true, name: true } },
+        },
+      }),
+      this.prisma.notification.count({ where }),
+    ]);
+
+    const personIds = [
+      ...new Set(
+        rows.flatMap((r) =>
+          [...r.actors, ...r.targets]
+            .filter((p) => !p.name)
+            .map((p) => p.entityId),
+        ),
+      ),
+    ];
+    const persons = personIds.length
+      ? await this.prisma.person.findMany({
+          where: { id: { in: personIds } },
+          select: {
+            id: true,
+            firstName: true,
+            middleName: true,
+            lastName: true,
+          },
+        })
+      : [];
+    const nameById = new Map(
+      persons.map((p) => [
+        p.id,
+        [p.firstName, p.middleName, p.lastName].filter(Boolean).join(' '),
+      ]),
+    );
+    const nameOf = (p: { entityId: string; name: string | null }) =>
+      p.name || nameById.get(p.entityId) || null;
+
+    const data = rows.map((r) => ({
+      id: r.id,
+      subject: r.subject,
+      body: r.body,
+      createdAt: r.createdAt,
+      senderName: r.actors[0] ? nameOf(r.actors[0]) : null,
+      recipientNames: r.targets.map(nameOf).filter((n): n is string => !!n),
+      recipientCount: r.targets.length,
+    }));
     return { data, total, page, limit };
   }
 

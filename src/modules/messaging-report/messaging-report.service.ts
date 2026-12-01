@@ -1,17 +1,21 @@
-import { Injectable } from '@nestjs/common';
-import { MessagingChannel } from '@prisma/client';
+import { Injectable, Logger } from '@nestjs/common';
+import { CommunicationStatus, MessagingChannel } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   ExchangeClient,
   ExchangeNotificationItem,
   ExchangeNotificationItemsResponse,
+  ExchangePeer,
 } from '../communication/exchange/exchange.client';
 import { ExchangeRegistrationService } from '../communication/exchange/exchange-registration.service';
 import { MESSAGING_FEATURE_LABELS } from '../template/constants/feature-types';
 import { fromBranchLocalInstant } from '../../common/utils/tat-working-time.util';
 import {
+  CommunicationDelivery,
   EXCHANGE_DEFAULT_PER_PAGE,
   EXCHANGE_GATEWAY_TIME_ZONE,
+  GatewayChannel,
+  LOCAL_NOTIFICATION_STATUS_LABELS,
   MessageDetail,
   MessagingReportChannel,
   MessagingReportPage,
@@ -42,10 +46,36 @@ interface LocalLogFields {
   body: string;
 }
 
+/** The report columns a gateway row fills (everything but its id and recipient). */
+type GatewayFields = Omit<CommunicationDelivery, 'id' | 'source'>;
+
 const PRISMA_CHANNEL: Record<MessagingReportChannel, MessagingChannel> = {
   whatsapp: MessagingChannel.WHATSAPP,
   sms: MessagingChannel.SMS,
 };
+
+/** Log channels the gateway delivers, as its `context_type`. In-app channels have no gateway row. */
+const GATEWAY_CHANNEL: Partial<Record<MessagingChannel, GatewayChannel>> = {
+  [MessagingChannel.WHATSAPP]: 'whatsapp',
+  [MessagingChannel.SMS]: 'sms',
+  [MessagingChannel.EMAIL]: 'email',
+};
+
+/** Gateway `context_type` values that name a channel (others, e.g. `communication_log`, do not). */
+const GATEWAY_CHANNELS: ReadonlySet<string> = new Set([
+  'whatsapp',
+  'sms',
+  'email',
+]);
+
+/** The caller's gateway context, as `ExchangeRegistrationService.resolvePeer` returns it. */
+interface ResolvedPeer {
+  exchangeTenantId: number;
+  peer: ExchangePeer;
+}
+
+/** Gateway detail calls made at once by {@link MessagingReportService.deliveryForLogs}. */
+const DELIVERY_LOOKUP_CONCURRENCY = 10;
 
 const MONTHS = [
   'Jan',
@@ -82,6 +112,8 @@ const ZONED_TIMESTAMP = /(Z|[+-]\d{2}:?\d{2})$/;
  */
 @Injectable()
 export class MessagingReportService {
+  private readonly logger = new Logger(MessagingReportService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly exchange: ExchangeClient,
@@ -189,19 +221,9 @@ export class MessagingReportService {
       });
     }
 
-    const owner = item.peer_tenant_id;
-    if (owner != null && String(owner) !== String(exchangeTenantId)) {
-      throw new MessageNotFoundException(id, { reason: 'other tenant' });
-    }
-    const itemChannel = text(item.context_type)?.toLowerCase();
-    if (
-      itemChannel &&
-      (itemChannel === 'whatsapp' ||
-        itemChannel === 'sms' ||
-        itemChannel === 'email') &&
-      itemChannel !== channel
-    ) {
-      throw new MessageNotFoundException(id, { reason: 'other channel' });
+    const rejection = rejectGatewayItem(item, exchangeTenantId, channel);
+    if (rejection) {
+      throw new MessageNotFoundException(id, { reason: rejection });
     }
 
     const local = await this.loadLocalLogs(tenantId, channel, [item]);
@@ -213,6 +235,144 @@ export class MessagingReportService {
       createdAt: normaliseGatewayTimestamp(item.created_at),
       message: text(parsed.msg) ?? text(item.message) ?? log?.body ?? null,
     };
+  }
+
+  /**
+   * The report columns for given `communication_logs` rows (Business Admin ›
+   * Communication log): each WhatsApp / SMS / Email row the gateway accepted is
+   * looked up by its `exchange_id` and mapped exactly like a report row. A row
+   * the gateway has no record of — or any lookup that fails — falls back to the
+   * local queue's values, so the list never breaks on a gateway hiccup.
+   * @param tenantId tenant scope (from JWT); other tenants' ids are ignored
+   * @param ids communication log ids (one page of the log)
+   * @returns one entry per id found, in the order asked
+   */
+  async deliveryForLogs(
+    tenantId: string,
+    ids: string[],
+  ): Promise<CommunicationDelivery[]> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
+    const logs = await this.prisma.communicationLog.findMany({
+      where: { tenantId, id: { in: unique }, deletedAt: null },
+      select: {
+        id: true,
+        channel: true,
+        status: true,
+        retry: true,
+        feature: true,
+        exchangeId: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+    const byId = new Map(logs.map((log) => [log.id, log]));
+
+    const lookups = logs
+      .map((log) => ({
+        log,
+        channel: GATEWAY_CHANNEL[log.channel],
+        exchangeId: toPositiveInt(log.exchangeId),
+      }))
+      .filter(
+        (l): l is typeof l & { channel: GatewayChannel; exchangeId: number } =>
+          l.channel != null && l.exchangeId != null,
+      );
+    const gateway = new Map<string, GatewayFields>();
+    const resolved =
+      lookups.length > 0 ? await this.tryResolvePeer(tenantId) : null;
+    if (resolved) {
+      for (let i = 0; i < lookups.length; i += DELIVERY_LOOKUP_CONCURRENCY) {
+        const chunk = lookups.slice(i, i + DELIVERY_LOOKUP_CONCURRENCY);
+        const items = await Promise.all(
+          chunk.map(({ exchangeId, channel }) =>
+            this.fetchGatewayItem(resolved, exchangeId, channel),
+          ),
+        );
+        chunk.forEach(({ log, channel }, j) => {
+          const item = items[j];
+          if (item) gateway.set(log.id, gatewayFields(item, channel, log));
+        });
+      }
+    }
+
+    return unique.flatMap((id): CommunicationDelivery[] => {
+      const log = byId.get(id);
+      if (!log) return [];
+      const fromGateway = gateway.get(id);
+      if (fromGateway) {
+        return [
+          {
+            id,
+            source: 'gateway',
+            ...fromGateway,
+            createdAt: fromGateway.createdAt ?? log.createdAt.toISOString(),
+            updatedAt: fromGateway.updatedAt ?? log.updatedAt.toISOString(),
+          },
+        ];
+      }
+      return [
+        {
+          id,
+          source: 'local',
+          template: pickTemplate({}, {}, log),
+          notificationStatus: localNotificationStatus(log.status, log.retry),
+          deliveryStatus: null,
+          smsParts: null,
+          createdAt: log.createdAt.toISOString(),
+          updatedAt: log.updatedAt.toISOString(),
+        },
+      ];
+    });
+  }
+
+  /**
+   * The caller's gateway peer, or null when the gateway is not configured or the
+   * tenant cannot be resolved (no Exchange id) — the caller then shows local values.
+   */
+  private async tryResolvePeer(tenantId: string): Promise<ResolvedPeer | null> {
+    if (!this.exchange.isConfigured()) return null;
+    try {
+      return await this.exchangeRegistration.resolvePeer(tenantId);
+    } catch (err) {
+      this.logger.warn(
+        `Delivery lookup skipped for tenant ${tenantId}: ${(err as Error).message}`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * One gateway item the caller may see, or null when the gateway does not have
+   * it, does not answer, or reports it as another tenant's or channel's. Never throws.
+   */
+  private async fetchGatewayItem(
+    { peer, exchangeTenantId }: ResolvedPeer,
+    exchangeId: number,
+    channel: GatewayChannel,
+  ): Promise<ExchangeNotificationItem | null> {
+    try {
+      const response = await this.exchange.getNotificationItemDetail(
+        peer,
+        exchangeId,
+      );
+      const item = response?.data;
+      if (
+        !response ||
+        !this.exchange.isReportOk(response) ||
+        !item ||
+        typeof item !== 'object' ||
+        rejectGatewayItem(item, exchangeTenantId, channel)
+      ) {
+        return null;
+      }
+      return item;
+    } catch (err) {
+      this.logger.warn(
+        `Delivery lookup of Exchange item ${exchangeId} failed: ${(err as Error).message}`,
+      );
+      return null;
+    }
   }
 
   /** Throw a clear 503 instead of the gateway client's silent `null`. */
@@ -262,21 +422,70 @@ export class MessagingReportService {
     local: Map<string, LocalLogFields>,
   ): MessagingReportRow {
     const log = item.id == null ? undefined : local.get(String(item.id));
-    const parsed = parseGatewayResponse(item.response);
-    const nStatus = item.n_status == null ? null : String(item.n_status);
     return {
       id: toPositiveInt(item.id),
       to: pickRecipient(item, log),
-      template: pickTemplate(parsed, item, log),
-      notificationStatus: nStatus
-        ? (NOTIFICATION_STATUS_LABELS[nStatus] ?? nStatus)
-        : null,
-      deliveryStatus: text(item.status),
-      smsParts: channel === 'sms' ? readParts(parsed) : null,
-      createdAt: normaliseGatewayTimestamp(item.created_at),
-      updatedAt: normaliseGatewayTimestamp(item.updated_at),
+      ...gatewayFields(item, channel, log),
     };
   }
+}
+
+/**
+ * The report columns of one gateway row — shared by the WhatsApp / SMS reports
+ * and the Communication log, so a message reads the same on every screen.
+ * Parts are SMS-only, as on the legacy SMS report.
+ */
+function gatewayFields(
+  item: ExchangeNotificationItem,
+  channel: GatewayChannel,
+  log: Pick<LocalLogFields, 'feature'> | undefined,
+): GatewayFields {
+  const parsed = parseGatewayResponse(item.response);
+  const nStatus = item.n_status == null ? null : String(item.n_status);
+  return {
+    template: pickTemplate(parsed, item, log),
+    notificationStatus: nStatus
+      ? (NOTIFICATION_STATUS_LABELS[nStatus] ?? nStatus)
+      : null,
+    deliveryStatus: text(item.status),
+    smsParts: channel === 'sms' ? readParts(parsed) : null,
+    createdAt: normaliseGatewayTimestamp(item.created_at),
+    updatedAt: normaliseGatewayTimestamp(item.updated_at),
+  };
+}
+
+/**
+ * Why the caller may not see a gateway item: it belongs to another tenant, or
+ * its `context_type` names another channel. A non-channel `context_type` (newer
+ * sends carry `communication_log`) is not a mismatch. Null when it may be shown.
+ */
+function rejectGatewayItem(
+  item: ExchangeNotificationItem,
+  exchangeTenantId: number | string,
+  channel: GatewayChannel,
+): 'other tenant' | 'other channel' | null {
+  const owner = item.peer_tenant_id;
+  if (owner != null && String(owner) !== String(exchangeTenantId)) {
+    return 'other tenant';
+  }
+  const itemChannel = text(item.context_type)?.toLowerCase();
+  if (
+    itemChannel &&
+    GATEWAY_CHANNELS.has(itemChannel) &&
+    itemChannel !== channel
+  ) {
+    return 'other channel';
+  }
+  return null;
+}
+
+/** Notification Status of a message the gateway has no record of, from the local queue. */
+function localNotificationStatus(
+  status: CommunicationStatus,
+  retry: number,
+): string {
+  if (status === CommunicationStatus.PENDING && retry > 0) return 'Retry';
+  return LOCAL_NOTIFICATION_STATUS_LABELS[status] ?? status;
 }
 
 /**
@@ -360,7 +569,7 @@ function pickRecipient(
 function pickTemplate(
   parsed: Record<string, unknown>,
   item: ExchangeNotificationItem,
-  log: LocalLogFields | undefined,
+  log: Pick<LocalLogFields, 'feature'> | undefined,
 ): string | null {
   const gateway = text(parsed.template_id) ?? text(item.template_name);
   if (gateway && !/^\d+$/.test(gateway)) return gateway;
