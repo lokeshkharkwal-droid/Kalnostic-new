@@ -22,6 +22,7 @@
    - [Order documents](#51-order-documents) — `order_print`, `bill_print`, `accounts_biling`, `trf_print`, `lab_quotation_print`, `order_barcode_print`
    - [Lab reports](#52-lab-reports) — `lab_report`, `lab_panel`, `lab_all_report`
    - [Accession barcode labels](#53-accession-barcode-labels) — `order_label_print`, `multiple_order_label_print`
+   - [Inventory documents](#54-inventory-documents) — `inventory_invoice`, `inventory_delivery`, `inventory_transfer`, `inventory_requisition`
 6. [Full supported type list](#6-full-supported-type-list)
 
 ---
@@ -225,6 +226,7 @@ from `PDF_TEMPLATE_META_DEFAULTS`, so you only set what you want to change.
 | `margin_header` / `margin_footer` | `'5'` / `'5'` | mm from the page edge to header/footer content (the gap above the header / below the footer). |
 | `watermark_text` | `''` | Text watermark (72pt, −30°, ~8% opacity). |
 | `watermark_image` | `''` | Image watermark URL. **Takes precedence** over `watermark_text`. |
+| `header_image` | `''` | Uploaded header/letterhead image URL (editor: General → **Header Image**). Printed by the `{header_image}` tag in any flat template: in text it becomes a full-width `<img>`, inside an attribute (`<img src="{header_image}">`) it is the URL, and with no image the tag prints nothing. Port of the legacy ezHealthTrack template field of the same name. |
 | `images` | `{}` | `{ id: url }` registry backing `{{image:id}}`. |
 | `template_version`, `header_name`, `body_name`, `footer_name`, `associate_body_image` | `''` | Labels/metadata (UI only, no render effect). |
 
@@ -825,6 +827,93 @@ tags.
 {{/each}}
 ```
 
+### 5.4 Inventory documents
+
+The separate inventory app (`inventory-mono-repo`) renders its documents BY TYPE:
+`POST /pdf-report-templates/render-by-type/<type>` resolves the template mapped
+on **Old Templates › Configuration** for the caller's tenant/branch (else the
+first active template of the type). Each document's context is built by the
+inventory backend; values are plain (`toFixed(2)` money, ISO dates, **no
+currency symbol** — write `₹ {grand_total}` in the template).
+
+**Image tags (every inventory document)**
+
+| Tag | Value |
+| --- | --- |
+| `{header_image}` | The template's uploaded Header Image (see §3) — works in every flat template. |
+| `{shop_logo}` | Business (tenant) logo `Tenant.logoUrl`, added by render-by-type: an `<img>` in text, the URL inside an attribute (`<img src="{shop_logo}">`), nothing when unset. Guard sized markup with `{{#if shop_logo}}…{{/if}}`. |
+
+#### `inventory_invoice` — Sales "Template Invoice"
+
+**Endpoint (inventory):** `GET /sales/:id/invoice-pdf`. **Context builder:**
+inventory-mono-repo `apps/backend/src/modules/sale/sale.service.ts`
+`renderInvoicePdf`. **Seeded example:** global "Sample Inventory Sales Invoice"
+(`prisma/seed-print-templates.ts`) uses every tag below; it is mapped to a
+tenant's slot only when the tenant has none yet.
+
+| Tags | Value |
+| --- | --- |
+| `{invoice_number}` / `{invoice_date}` | Sale reference / date (`YYYY-MM-DD`). |
+| `{customer_name}` / `{customer_phone}` / `{customer_email}` / `{customer_address}` / `{customer_gst}` | Sale customer; blank when missing. |
+| `{business_name}` / `{business_address}` / `{business_phone}` / `{business_email}` | Inventory Settings (name falls back to the branch name). |
+| `{business_gst}` | Sale GSTIN. |
+| `{subtotal}` / `{order_discount}` / `{total_tax}` / `{shipping}` / `{roundoff}` / `{grand_total}` / `{paid}` / `{balance}` / `{payment_status}` / `{note}` | Sale totals / note. |
+| `{client_age}` | Legacy age: `16 Year`, `3 Year 2 Month` (months up to 5 years), `10 Day`; from the customer DOB, else the stored age; blank when unknown. |
+| `{client_gender}` | `M` / `F`, `-` for Other, `--` when blank. |
+| `{referral_name}` | Sale referral (doctor) name. |
+| `{warehouse_name}` | The sale's branch (warehouse) name. |
+| `{product_discount}` | Σ line discounts. |
+| `{quantity_total}` | Σ line quantities (plain number, `40`, `1.5`). |
+| `{grand_total_amount}` | Taxable amount + line (product) tax — legacy "TOTAL AMOUNT". |
+| `{text_total_amount}` | Grand total in words, Indian system: `One Thousand One Hundred and Five and Fifty Paise Only`. |
+| `{tax_statement}` | `GST: 762.71*9%+9% =68.64SGST+68.64CGST …` — one clause per CGST/SGST rate; blank without tax. |
+
+**Section tags**
+
+- `{{#each items}}` — `{no}`, `{product_name}`, `{product_code}`, `{hsn_code}`,
+  `{pack_size}`, `{quantity}`, `{unit}`, `{unit_price}` (MRP), `{discount}`
+  (line discount amount), `{tax_rate}`, `{tax_amount}`, `{item_cgst}`,
+  `{item_sgst}` (blank when zero), `{subtotal}`, `{serial_no}` (batch),
+  `{expiry}` (`YYYY-MM-DD`).
+- `{{#each tax_items}}` — one row per GST bucket in first-seen order
+  (`9% CGST`, `9% SGST`, `18% IGST` …): `{tax_gst_name}`, `{tax_gst_tax}`.
+
+#### Other inventory documents — legacy tags
+
+The legacy tags are also added wherever the document has the data:
+
+| Document (type) | Legacy tags |
+| --- | --- |
+| Delivery note (`inventory_delivery`) | `{client_age}`, `{client_gender}`, `{referral_name}` (from the sale), `{warehouse_name}`, `{quantity_total}` |
+| Transfer (`inventory_transfer`) | `{quantity_total}`, `{text_total_amount}`; row `{pack_size}` |
+| Requisition (`inventory_requisition`) | `{client_age}`, `{client_gender}` (requisition customer), `{quantity_total}`, `{grand_total_amount}`, `{text_total_amount}` |
+
+#### Legacy ezHealthTrack tag map
+
+Old pharmacy-invoice tags whose value already existed keep the NEW name (no
+duplicate tags). Rewrite old templates with:
+
+| Old | New | Old | New |
+| --- | --- | --- | --- |
+| `{client_name}` | `{customer_name}` | `{item_name}` | `{product_name}` |
+| `{client_address}` | `{customer_address}` | `{item_number}` | `{no}` |
+| `{client_phone}` | `{customer_phone}` | `{item_quantity}` | `{quantity}` |
+| `{client_email}` | `{customer_email}` | `{item_unit_price}` | `{unit_price}` |
+| `{shop_address}` | `{business_address}` | `{item_sub_total}` | row `{subtotal}` |
+| `{shop_phone}` | `{business_phone}` | `{item_discount}` | row `{discount}` |
+| `{shop_email}` | `{business_email}` | `{total_order_amount}` | `{subtotal}` |
+| `{title}` | `{business_name}` | `{roundoff_amount}` | `{roundoff}` |
+| `{order_date}` | `{invoice_date}` | `{total_amount}` | `{grand_total}` |
+| `{order_id}` | `{invoice_number}` | `{paid_amount}` | `{paid}` |
+| | | `{balance_amount}` | `{balance}` |
+
+Legacy `{discount}` (the discount as typed, e.g. `2%`) has no new tag —
+`{discount}` already prints the line discount amount.
+
+**Rules:** the legacy `<tr id="item_section">` / `<tr id="tax_section">` row
+markers are **not** supported — use the two `{{#each}}` loops. Row tags only
+resolve inside their loop.
+
 ---
 
 ## 6. Full supported type list
@@ -852,4 +941,5 @@ flat tags → section tags → rules**.
 | `lab_report`, `lab_panel` | `src/modules/lab-report/lab-report.service.ts` `buildPrintContext` (L2441) |
 | `lab_all_report` | `src/modules/lab-report/lab-report.service.ts` `buildAllReportsContext` (L2762) |
 | `order_label_print`, `multiple_order_label_print` | `src/modules/accession/accession-sample.service.ts` `buildLabelVariables` (L1311) |
+| `inventory_invoice`, `inventory_delivery`, `inventory_transfer`, `inventory_requisition` | inventory-mono-repo `SaleService.renderInvoicePdf`, `DeliveryService.renderDeliveryPdf`, `TransferService`/`RequisitionService` render methods (legacy tags: `apps/backend/src/common/utils/legacy-doc-tags.util.ts`); `{shop_logo}` from `PdfReportTemplateService.withTenantBranding` |
 | Rendering engine & `meta` | `src/modules/pdf-report-template/` (`template-render.service.ts`, `pdf-document.util.ts`, `constants/pdf-template-meta.constant.ts`) |

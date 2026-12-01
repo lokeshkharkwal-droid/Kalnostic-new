@@ -56,6 +56,7 @@ import {
   type ShareRecipient,
   type ShareTagContext,
 } from '../communication/services/share.service';
+import { LAB_REPORT_SHARED_IAM_VERB } from '../communication/entities/communication-log.entity';
 import {
   ShareOrderReportDto,
   ShareAllOrderReportDto,
@@ -6834,7 +6835,7 @@ export class LabReportService {
       actorId,
       {},
       {
-        verb: 'lab_report_shared',
+        verb: LAB_REPORT_SHARED_IAM_VERB,
         subject: 'Lab report shared',
         actorEntityType: 'STAFF',
       },
