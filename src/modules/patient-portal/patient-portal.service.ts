@@ -1,5 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { LabReportStatus, OrderStatus, Prisma } from '@prisma/client';
+import {
+  LabReportStatus,
+  OrderStatus,
+  Prisma,
+  PatientStatus,
+} from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotFoundException } from '../../common/exceptions/kaltros.exception';
 import { AppointmentSettingsService } from '../appointment-settings/appointment-settings.service';
@@ -277,7 +282,12 @@ export class PatientPortalService {
     const { tenantId } = tenant;
     return this.prisma.runWithTenant(tenantId, async () => {
       const ownRows = await this.prisma.patient.findMany({
-        where: { tenantId, personId, deletedAt: null },
+        where: {
+          tenantId,
+          personId,
+          deletedAt: null,
+          status: { not: PatientStatus.DRAFT },
+        },
         select: { id: true },
       });
       const ownIds = ownRows.map((p) => p.id);

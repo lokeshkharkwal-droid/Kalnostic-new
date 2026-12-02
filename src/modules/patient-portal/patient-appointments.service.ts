@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { OpdVisitType, Prisma } from '@prisma/client';
+import { OpdVisitType, Prisma, PatientStatus } from '@prisma/client';
 import type { PaginatedResult } from '../../common/dto/response.dto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AppointmentSettingsService } from '../appointment-settings/appointment-settings.service';
@@ -245,7 +245,12 @@ export class PatientAppointmentsService {
     personId: string,
   ): Promise<Set<string>> {
     const rows = await this.prisma.patient.findMany({
-      where: { tenantId, personId, deletedAt: null },
+      where: {
+        tenantId,
+        personId,
+        deletedAt: null,
+        status: { not: PatientStatus.DRAFT },
+      },
       select: { id: true },
     });
     return new Set(rows.map((r) => r.id));

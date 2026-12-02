@@ -6,7 +6,10 @@ import { PtCategoryService } from '../pt-category/pt-category.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
 import { PatientCredentialService } from '../patient-auth/patient-credential.service';
 import { PatientService } from './patient.service';
-import { PatientMobileConflictException } from './exceptions/patient.exceptions';
+import {
+  PatientMobileConflictException,
+  PatientMobileHeldByAnotherAccountException,
+} from './exceptions/patient.exceptions';
 
 const TENANT = 't1';
 const OTHER_LAB = 't2';
@@ -47,6 +50,7 @@ describe('PatientService.update — mobile change and the login number', () => {
     personTenantEnrollment: { findMany: jest.Mock };
   };
   let service: PatientService;
+  let emit: jest.Mock;
 
   /** The patient row as it is before the edit. */
   const stored = (over: Record<string, unknown> = {}) => ({
@@ -114,11 +118,12 @@ describe('PatientService.update — mobile change and the login number', () => {
       person: { findFirst: jest.fn().mockResolvedValue(null) },
       personTenantEnrollment: { findMany: jest.fn().mockResolvedValue([]) },
     };
+    emit = jest.fn();
     service = new PatientService(
       prisma as unknown as PrismaService,
       {} as unknown as PtCategoryService,
       {} as unknown as ExternalIdService,
-      { emitAsync: jest.fn() } as unknown as EventEmitter2,
+      { emitAsync: emit } as unknown as EventEmitter2,
       {} as unknown as PatientCredentialService,
     );
   });
@@ -200,11 +205,11 @@ describe('PatientService.update — mobile change and the login number', () => {
       await edit(NEW);
 
       expect(tx.person.findFirst).toHaveBeenCalledWith({
-        where: { phone: NEW, id: { not: PERSON } },
+        where: { phone: { endsWith: NEW }, id: { not: PERSON } },
         select: { id: true },
       });
       expect(tx.personCredentials.findFirst).toHaveBeenCalledWith({
-        where: { phone: NEW, personId: { not: PERSON } },
+        where: { phone: { endsWith: NEW }, personId: { not: PERSON } },
         select: { id: true },
       });
       expect(tx.patient.count).toHaveBeenCalledWith({
@@ -316,15 +321,192 @@ describe('PatientService.update — mobile change and the login number', () => {
       tx.patient.count.mockResolvedValue(1);
       await expectBlocked('ANOTHER_RECORD_IN_THIS_LAB');
     });
+  });
 
-    it('another identity (live, staff or deleted) already holds the new number', async () => {
+  /**
+   * Decided 2026-12-01: a number that ANOTHER person's account holds is refused, and nothing is
+   * saved (no record change, no identity change, no login change). A number her OWN account holds
+   * is not a conflict.
+   */
+  describe("a number that another person's account holds is refused, and nothing is saved", () => {
+    const expectRefusedAndUntouched = async () => {
+      await expect(edit(NEW)).rejects.toBeInstanceOf(
+        PatientMobileHeldByAnotherAccountException,
+      );
+      expect(tx.patient.update).not.toHaveBeenCalled();
+      expect(prisma.patient.update).not.toHaveBeenCalled();
+      expect(tx.person.updateMany).not.toHaveBeenCalled();
+      expect(tx.personCredentials.updateMany).not.toHaveBeenCalled();
+      expect(sql()).toEqual([]); // not even the savepoint was reached
+    };
+
+    it('another identity holds it (a patient of another lab, a staff member, or a deleted account)', async () => {
       tx.person.findFirst.mockResolvedValue({ id: 'someone-else' });
-      await expectBlocked('NUMBER_IN_USE');
+      await expectRefusedAndUntouched();
     });
 
-    it('another login already holds the new number', async () => {
+    it('another login holds it', async () => {
       tx.personCredentials.findFirst.mockResolvedValue({ id: 'login-else' });
-      await expectBlocked('NUMBER_IN_USE');
+      await expectRefusedAndUntouched();
+    });
+
+    it('is refused even when her own account is out of step or is a staff identity (the number check comes first)', async () => {
+      tx.person.findUnique.mockResolvedValue(person({ phone: null }));
+      tx.person.findFirst.mockResolvedValue({ id: 'someone-else' });
+      await expectRefusedAndUntouched();
+
+      tx.person.findUnique.mockResolvedValue(person({ isStaff: true }));
+      await expect(edit(NEW)).rejects.toBeInstanceOf(
+        PatientMobileHeldByAnotherAccountException,
+      );
+    });
+
+    it('answers 409 with a clear code and message that name no one', async () => {
+      tx.person.findFirst.mockResolvedValue({ id: 'someone-else' });
+
+      const error = await edit(NEW).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(PatientMobileHeldByAnotherAccountException);
+      const e = error as PatientMobileHeldByAnotherAccountException;
+      expect(e.getStatus()).toBe(409);
+      expect(e.errorCode).toBe('PATIENT_MOBILE_HELD_BY_ANOTHER_ACCOUNT');
+      // the client-facing text is in the response body (the envelope), not in `message`
+      const body = e.getResponse() as { error: { message: string } };
+      expect(body.error.message).toContain('Nothing was changed');
+      expect(JSON.stringify(body)).not.toContain(NEW); // the typed number stays server-side
+    });
+
+    it('checks BEFORE the record is written', async () => {
+      await edit(NEW);
+
+      const holderLookup = tx.person.findFirst.mock.invocationCallOrder[0]!;
+      const save = tx.patient.update.mock.invocationCallOrder[0]!;
+      expect(holderLookup).toBeLessThan(save);
+    });
+
+    it('a number her OWN account already holds is not a conflict', async () => {
+      // the lookups exclude her own account (`id: { not: PERSON }`), so her own row is never a holder
+      tx.person.findFirst.mockImplementation(
+        ({ where }: { where: { id?: { not?: string } } }) =>
+          Promise.resolve(where.id?.not === PERSON ? null : { id: PERSON }),
+      );
+      tx.personCredentials.findFirst.mockImplementation(
+        ({ where }: { where: { personId?: { not?: string } } }) =>
+          Promise.resolve(
+            where.personId?.not === PERSON ? null : { id: 'own' },
+          ),
+      );
+
+      const result = await edit(NEW);
+
+      expect(tx.patient.update).toHaveBeenCalledTimes(1);
+      expect(result.loginNumber).toEqual({ status: 'moved' });
+    });
+
+    it('does not refuse a FAMILY member (households share a number): her record saves and her login stays, as before', async () => {
+      tx.person.findFirst.mockResolvedValue({ id: 'head-account' });
+      prisma.patient.findFirst.mockImplementation(
+        ownRowOnly(stored({ isFamilyMember: true })),
+      );
+
+      const result = await edit(NEW);
+
+      expect(tx.patient.update).toHaveBeenCalledTimes(1);
+      expect(result.loginNumber).toEqual({
+        status: 'blocked',
+        reason: 'NUMBER_IN_USE',
+      });
+      expect(tx.person.updateMany).not.toHaveBeenCalled();
+      expect(tx.personCredentials.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('a refused edit raises NO patient.updated event (no message goes out); an accepted one does', async () => {
+      tx.person.findFirst.mockResolvedValue({ id: 'someone-else' });
+      await expect(edit(NEW)).rejects.toBeInstanceOf(
+        PatientMobileHeldByAnotherAccountException,
+      );
+      expect(emit).not.toHaveBeenCalled();
+
+      tx.person.findFirst.mockResolvedValue(null);
+      await edit(NEW);
+      expect(emit).toHaveBeenCalledWith(
+        'patient.updated',
+        expect.objectContaining({ patientId: PATIENT }),
+      );
+    });
+
+    it('a refused mobile edit that also carries an email never reaches the email sync (nothing at all is saved)', async () => {
+      tx.person.findFirst.mockResolvedValue({ id: 'someone-else' });
+
+      await expect(
+        service.update(
+          PATIENT,
+          TENANT,
+          { mobile: NEW, email: 'new@example.com' },
+          { branchId: 'b1', actorId: 'staff-1' },
+        ),
+      ).rejects.toBeInstanceOf(PatientMobileHeldByAnotherAccountException);
+
+      // only the mobile transaction was opened; the email sync would have opened a second one
+      expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+      expect(tx.patient.update).not.toHaveBeenCalled();
+    });
+
+    it('F2: a holder stored with a country code or a leading zero (+91…, 91…, 0…) is found: the lookup matches any spelling that ENDS with the 10 digits', async () => {
+      await edit(NEW);
+
+      const identity = (
+        tx.person.findFirst.mock.calls[0] as [{ where: { phone: unknown } }]
+      )[0];
+      const login = (
+        tx.personCredentials.findFirst.mock.calls[0] as [
+          { where: { phone: unknown } },
+        ]
+      )[0];
+      expect(identity.where.phone).toEqual({ endsWith: NEW });
+      expect(login.where.phone).toEqual({ endsWith: NEW });
+    });
+
+    it('looks the holder up by the 10-digit number however it was typed', async () => {
+      await edit('+91 91234 56789');
+
+      expect(tx.person.findFirst).toHaveBeenCalledWith({
+        where: { phone: { endsWith: NEW }, id: { not: PERSON } },
+        select: { id: true },
+      });
+      expect(tx.personCredentials.findFirst).toHaveBeenCalledWith({
+        where: { phone: { endsWith: NEW }, personId: { not: PERSON } },
+        select: { id: true },
+      });
+    });
+
+    it('does not look for a holder at all when the new number is not a valid mobile', async () => {
+      tx.person.findFirst.mockResolvedValue({ id: 'someone-else' });
+
+      await edit('12345');
+
+      expect(tx.person.findFirst).not.toHaveBeenCalled();
+      expect(tx.personCredentials.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('does not look for a holder when the mobile is unchanged (Create Order re-saves the patient on every order)', async () => {
+      tx.person.findFirst.mockResolvedValue({ id: 'someone-else' });
+
+      await edit('+91 98765 43210'); // the stored number, formatted differently
+
+      expect(tx.person.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('does not apply to a patient with no account at all', async () => {
+      tx.person.findFirst.mockResolvedValue({ id: 'someone-else' });
+      prisma.patient.findFirst.mockImplementation(
+        ownRowOnly(stored({ personId: null })),
+      );
+
+      const result = await edit(NEW);
+
+      expect(prisma.patient.update).toHaveBeenCalledTimes(1);
+      expect(result.loginNumber).toEqual({ status: 'not_applicable' });
     });
   });
 
@@ -346,7 +528,28 @@ describe('PatientService.update — mobile change and the login number', () => {
       ]);
     });
 
-    it('the number taken at the very same instant (unique violation) rolls back to the savepoint; the edit is saved', async () => {
+    it('F1: the number taken by another account at the very same instant REFUSES the whole edit (savepoint rolled back, the record is not kept)', async () => {
+      tx.personCredentials.updateMany.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('dup', {
+          code: 'P2002',
+          clientVersion: 'x',
+          meta: { target: ['person_credentials_phone_key'] },
+        }),
+      );
+
+      await expect(edit(NEW)).rejects.toBeInstanceOf(
+        PatientMobileHeldByAnotherAccountException,
+      );
+
+      // the exception leaves the transaction, so Prisma rolls the patient write back too
+      expect(sql()).toContain('ROLLBACK TO SAVEPOINT login_number_move');
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it('F1: a FAMILY member keeps the old behaviour at that instant (record saved, login stays, NUMBER_IN_USE)', async () => {
+      prisma.patient.findFirst.mockImplementation(
+        ownRowOnly(stored({ isFamilyMember: true })),
+      );
       tx.personCredentials.updateMany.mockRejectedValue(
         new Prisma.PrismaClientKnownRequestError('dup', {
           code: 'P2002',
@@ -362,7 +565,32 @@ describe('PatientService.update — mobile change and the login number', () => {
         reason: 'NUMBER_IN_USE',
       });
       expect(tx.patient.update).toHaveBeenCalledTimes(1);
-      expect(sql()).toContain('ROLLBACK TO SAVEPOINT login_number_move');
+    });
+
+    it('F3: her own account already holds the new number: nothing to move, and NOT a misleading "blocked"', async () => {
+      // the record had drifted to another number; the account still holds NEW; staff put NEW back
+      tx.patient.findFirst.mockResolvedValue({ mobile: OLD });
+      tx.person.findUnique.mockResolvedValue(person({ phone: NEW }));
+
+      const result = await edit(NEW);
+
+      expect(result.loginNumber).toEqual({ status: 'not_applicable' });
+      expect(tx.patient.update).toHaveBeenCalledTimes(1); // the record is saved
+      expect(tx.person.updateMany).not.toHaveBeenCalled();
+      expect(tx.personCredentials.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('F3: a STAFF identity that holds the number is still reported as a staff account (not as "in step")', async () => {
+      tx.person.findUnique.mockResolvedValue(
+        person({ phone: NEW, isStaff: true }),
+      );
+
+      const result = await edit(NEW);
+
+      expect(result.loginNumber).toEqual({
+        status: 'blocked',
+        reason: 'STAFF_ACCOUNT',
+      });
     });
 
     it('any other failure inside the move is reported as a failed sync, and the edit is saved', async () => {

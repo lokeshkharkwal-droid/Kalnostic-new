@@ -602,6 +602,7 @@ describe('PatientService.create — email-only patient (no valid phone)', () => 
   let prismaMock: {
     withTenant: jest.Mock;
     person: { findFirst: jest.Mock };
+    personCredentials: { findFirst: jest.Mock };
   };
   let emitAsync: jest.Mock;
   let service: PatientService;
@@ -634,6 +635,7 @@ describe('PatientService.create — email-only patient (no valid phone)', () => 
         fn(txMock),
       ),
       person: { findFirst: jest.fn().mockResolvedValue(null) },
+      personCredentials: { findFirst: jest.fn().mockResolvedValue(null) },
     };
     emitAsync = jest.fn().mockResolvedValue([]);
     service = new PatientService(

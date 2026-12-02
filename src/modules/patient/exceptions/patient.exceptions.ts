@@ -26,6 +26,40 @@ export class PatientMobileConflictException extends KaltrosException {
 }
 
 /**
+ * 409 — an edit tried to turn a REGISTERED patient (`CREATED`) back into a `DRAFT`. A draft is
+ * hidden in the portal, so she would be locked out of her own portal login. A patient only goes
+ * from draft to registered, never back.
+ */
+export class PatientCannotBecomeDraftException extends KaltrosException {
+  constructor(patientId: string) {
+    super(
+      'PATIENT_CANNOT_BECOME_DRAFT',
+      'A registered patient cannot be turned back into a draft. Nothing was changed.',
+      { patientId },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — an edit of a patient's mobile asked for a number that already belongs to ANOTHER
+ * person's account (an identity or a login: a patient of another lab, a staff member, or a deleted
+ * account). The whole edit is refused and nothing is saved, so a patient record never carries a
+ * number that opens, or messages, someone else. A number held by the patient's OWN account is
+ * not a conflict.
+ */
+export class PatientMobileHeldByAnotherAccountException extends KaltrosException {
+  constructor(mobile: string) {
+    super(
+      'PATIENT_MOBILE_HELD_BY_ANOTHER_ACCOUNT',
+      "This mobile number already belongs to another person's account, so it was not saved. Nothing was changed.",
+      { mobile },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
  * 409 — the email address already belongs to a DIFFERENT person/patient. Email is
  * a Person-level global de-dup key (like phone): the same person may reuse their
  * email across tenants, but two different patients may never share one.

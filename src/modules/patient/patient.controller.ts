@@ -166,10 +166,13 @@ export class PatientController {
     );
   }
 
-  /** Fetch one patient (with active medical-history records). */
+  /**
+   * Fetch one patient (with active medical-history records) plus `portalLogin`: how she signs in to
+   * the portal (her login mobile, email or generated `PTL-` username), or `null`. Never the password.
+   */
   @Get(':id')
   findOne(@CurrentTenant() tenantId: string, @Param('id') id: string) {
-    return this.patientService.findById(id, tenantId);
+    return this.patientService.findDetail(id, tenantId);
   }
 
   /**
