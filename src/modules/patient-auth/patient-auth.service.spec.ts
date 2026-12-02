@@ -508,7 +508,12 @@ describe('PatientAuthService', () => {
           expect.any(Function),
         );
         expect(tx.patient.count).toHaveBeenCalledWith({
-          where: { tenantId: 'lab-a', personId: PERSON, deletedAt: null },
+          where: {
+            tenantId: 'lab-a',
+            personId: PERSON,
+            deletedAt: null,
+            status: { not: 'DRAFT' }, // a DRAFT patient never counts as a lab she can enter
+          },
         });
       });
     });
@@ -644,7 +649,12 @@ describe('PatientAuthService', () => {
       );
       expect(tx.patient.findFirst).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { tenantId: TENANT, personId: PERSON, deletedAt: null },
+          where: {
+            tenantId: TENANT,
+            personId: PERSON,
+            deletedAt: null,
+            status: { not: 'DRAFT' }, // a draft is never her patient record in the portal
+          },
         }),
       );
     });

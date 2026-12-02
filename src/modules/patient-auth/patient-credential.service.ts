@@ -8,6 +8,7 @@ import { NotFoundException } from '../../common/exceptions/kaltros.exception';
 import { isValidPhone, normalizePhone } from '../../common/utils/phone.util';
 import {
   PatientIdentityRaceException,
+  PatientLinkedToStaffAccountException,
   PatientLoginIdentityConflictException,
 } from './exceptions/patient-auth.exceptions';
 import {
@@ -133,6 +134,8 @@ export class PatientCredentialService {
    *   `dryRun: true` to run exactly the same steps, report what they would do, and then
    *   roll everything back so NOTHING is saved (the preview of the backfill script)
    * @throws NotFoundException when the patient doesn't exist in the tenant
+   * @throws PatientLinkedToStaffAccountException when the patient's record is linked to a staff
+   *   member's account (nothing is written: no enable, no reset, no "patient" flag, no enrolment)
    * @throws PatientLoginIdentityConflictException when a phone, email or username
    *   was taken by another identity at the same moment (nothing is written)
    */
@@ -224,6 +227,19 @@ export class PatientCredentialService {
     });
     if (!patient) {
       throw new NotFoundException('Patient', patientId);
+    }
+
+    // A patient linked to a STAFF member's account is left alone (decided 2026-12-02): marking that
+    // account "patient" would let the staff password open the patient's records, and a reset would
+    // overwrite the staff password. Checked FIRST, before anything is written.
+    if (patient.personId) {
+      const linked = await tx.person.findUnique({
+        where: { id: patient.personId },
+        select: { isStaff: true },
+      });
+      if (linked?.isStaff) {
+        throw new PatientLinkedToStaffAccountException(patientId);
+      }
     }
 
     const identity = await this.resolveIdentity(tx, tenantId, patient);

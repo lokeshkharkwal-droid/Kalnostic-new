@@ -7,6 +7,7 @@ import { NotFoundException } from '../../common/exceptions/kaltros.exception';
 import { PATIENT_TOKEN_TYPE } from './constants/patient-auth.constant';
 import {
   PatientIdentityRaceException,
+  PatientLinkedToStaffAccountException,
   PatientLoginIdentityConflictException,
 } from './exceptions/patient-auth.exceptions';
 
@@ -59,6 +60,8 @@ function buildTx(opts: {
     systemUsername: string | null;
   } | null;
   linkedPerson?: { id: string; phone: string | null; email: string | null };
+  /** The linked account is a STAFF member's (the step 1 guard of 2026-12-02). */
+  linkedPersonIsStaff?: boolean;
   /** Mobiles of the head(s) this family member is linked to (none = not linked). */
   heads?: string[];
   /** The lab enrolment already exists. */
@@ -119,6 +122,9 @@ function buildTx(opts: {
           },
         ),
       update: jest.fn().mockResolvedValue({}),
+      findUnique: jest
+        .fn()
+        .mockResolvedValue({ isStaff: opts.linkedPersonIsStaff ?? false }),
       findUniqueOrThrow: jest.fn().mockImplementation(() =>
         Promise.resolve(
           opts.linkedPerson ?? {
@@ -223,6 +229,124 @@ const run = (service: PatientCredentialService) =>
   service.ensureLoginCredentials(TENANT, PATIENT, ACTOR, { reset: false });
 
 describe('PatientCredentialService.ensureLoginCredentials', () => {
+  /**
+   * Step 1 (decided 2026-12-02): a patient whose record is linked to a STAFF member's account is
+   * left alone. Marking that account "patient" would let the staff password open the patient's
+   * records (H25), and a reset would overwrite the staff password (A2).
+   */
+  describe("a patient linked to a STAFF member's account", () => {
+    const staffLinked = () =>
+      buildTx({
+        patient: row({ personId: 'staff-person' }),
+        linkedPerson: { id: 'staff-person', phone: '9876543210', email: null },
+        linkedPersonIsStaff: true,
+        existingCredentials: {
+          id: 'staff-cred',
+          phone: '9876543210',
+          email: null,
+          systemUsername: null,
+        },
+      });
+
+    const expectNothingWritten = (tx: ReturnType<typeof buildTx>) => {
+      expect(tx.person.update).not.toHaveBeenCalled(); // never marked "patient"
+      expect(tx.person.create).not.toHaveBeenCalled();
+      expect(tx.personCredentials.create).not.toHaveBeenCalled();
+      expect(tx.personCredentials.update).not.toHaveBeenCalled(); // password never touched
+      expect(tx.personTenantEnrollment.upsert).not.toHaveBeenCalled(); // never enrolled
+      expect(tx.refreshToken.updateMany).not.toHaveBeenCalled(); // sessions never revoked
+    };
+
+    it('enable is refused (409) and nothing is written', async () => {
+      const tx = staffLinked();
+      const { service } = build(tx);
+
+      await expect(run(service)).rejects.toBeInstanceOf(
+        PatientLinkedToStaffAccountException,
+      );
+      expectNothingWritten(tx);
+    });
+
+    it('a RESET is refused too: the staff password is never overwritten (A2)', async () => {
+      const tx = staffLinked();
+      const { service } = build(tx);
+
+      await expect(
+        service.ensureLoginCredentials(TENANT, PATIENT, ACTOR, {
+          reset: true,
+        }),
+      ).rejects.toBeInstanceOf(PatientLinkedToStaffAccountException);
+      expectNothingWritten(tx);
+    });
+
+    it('the backfill preview refuses it the same way (it is reported, not rolled back as a result)', async () => {
+      const tx = staffLinked();
+      const { service } = build(tx);
+
+      await expect(
+        service.ensureLoginCredentials(TENANT, PATIENT, ACTOR, {
+          reset: false,
+          dryRun: true,
+        }),
+      ).rejects.toBeInstanceOf(PatientLinkedToStaffAccountException);
+      expectNothingWritten(tx);
+    });
+
+    it('answers 409 with a clear code and message', async () => {
+      const tx = staffLinked();
+      const { service } = build(tx);
+
+      const error = await run(service).catch((e: unknown) => e);
+
+      const e = error as PatientLinkedToStaffAccountException;
+      expect(e.getStatus()).toBe(409);
+      expect(e.errorCode).toBe('PATIENT_LINKED_TO_STAFF_ACCOUNT');
+      const body = e.getResponse() as { error: { message: string } };
+      expect(body.error.message).toContain('Nothing was changed');
+    });
+
+    it('looks at the linked account BEFORE anything else (no identity lookup, no write happens first)', async () => {
+      const tx = staffLinked();
+      const { service } = build(tx);
+
+      await run(service).catch(() => undefined);
+
+      expect(tx.person.findUnique).toHaveBeenCalledWith({
+        where: { id: 'staff-person' },
+        select: { isStaff: true },
+      });
+      expect(tx.person.findUniqueOrThrow).not.toHaveBeenCalled();
+    });
+
+    it('a patient linked to a NORMAL (non-staff) account is enabled exactly as before', async () => {
+      const tx = buildTx({
+        patient: row({ personId: 'person-1' }),
+        linkedPerson: { id: 'person-1', phone: '9876543210', email: null },
+        linkedPersonIsStaff: false,
+      });
+      const { service } = build(tx);
+
+      const result = await run(service);
+
+      expect(result.personId).toBe('person-1');
+      expect(tx.person.update).toHaveBeenCalledWith({
+        where: { id: 'person-1' },
+        data: { isPatient: true },
+      });
+      expect(tx.personCredentials.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('a patient with NO linked account is not checked at all (she gets her own new identity)', async () => {
+      const tx = buildTx({ patient: row({ personId: null }) });
+      const { service } = build(tx);
+
+      await run(service);
+
+      expect(tx.person.findUnique).not.toHaveBeenCalled();
+      expect(tx.person.create).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('a patient that already has an identity', () => {
     it('keeps it, creates the login on the identity phone, and enrols the lab', async () => {
       const tx = buildTx({

@@ -1,5 +1,10 @@
 import { Injectable } from '@nestjs/common';
-import { PaymentEntryType, Prisma, TransactionType } from '@prisma/client';
+import {
+  PaymentEntryType,
+  Prisma,
+  TransactionType,
+  PatientStatus,
+} from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotFoundException } from '../../common/exceptions/kaltros.exception';
 import { PatientPortalService } from './patient-portal.service';
@@ -44,7 +49,12 @@ export class PatientTransactionService {
     personId: string,
   ): Promise<string[]> {
     const rows = await this.prisma.patient.findMany({
-      where: { tenantId, personId, deletedAt: null },
+      where: {
+        tenantId,
+        personId,
+        deletedAt: null,
+        status: { not: PatientStatus.DRAFT },
+      },
       select: { id: true },
     });
     return rows.map((r) => r.id);

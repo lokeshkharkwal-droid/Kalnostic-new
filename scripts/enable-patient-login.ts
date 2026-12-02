@@ -25,6 +25,11 @@
  * two patients compete for the same still-free phone, the preview cannot see the first one's
  * claim (it was rolled back), so which patient ends up with the phone may differ.
  *
+ * A patient whose record is linked to a STAFF member's account is SKIPPED and reported (decided
+ * 2026-12-02): she is not given a login, the staff account is not marked "patient" and not enrolled,
+ * and its password is never touched. Nothing is changed for her; what to do about the existing
+ * staff-linked patients is a separate decision.
+ *
  * IDEMPOTENT: a patient that already has credentials keeps their current password.
  *
  * Scope: only active patients that are not saved as DRAFT (decided 2026-11-30; run again once a
@@ -45,6 +50,7 @@ import { PatientStatus } from '@prisma/client';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { PatientCredentialService } from '../src/modules/patient-auth/patient-credential.service';
+import { PatientLinkedToStaffAccountException } from '../src/modules/patient-auth/exceptions/patient-auth.exceptions';
 
 const logger = new Logger('EnablePatientLogin');
 
@@ -79,6 +85,7 @@ async function main(): Promise<void> {
 
     let scanned = 0;
     let leftOut = 0; // draft or inactive patients, skipped on purpose
+    let staffLinked = 0; // linked to a STAFF member's account: left untouched on purpose (2026-12-02)
     let newIdentities = 0; // a new separate identity was (or would be) created
     let newLogins = 0; // a login was (or would be) created
     let sharedLogins = 0; // her account's login was created for another patient of hers in this run
@@ -141,6 +148,15 @@ async function main(): Promise<void> {
             alreadyHad++;
           }
         } catch (err) {
+          if (err instanceof PatientLinkedToStaffAccountException) {
+            // Not an error: nothing was written for her (no login, no "patient" flag on the staff
+            // account, no enrolment). Listed by id so the lab can decide what to do (step 2).
+            staffLinked++;
+            logger.warn(
+              `Skipped patient ${patient.id} (tenant ${tenant.id}): her record is linked to a staff member's account.`,
+            );
+            continue;
+          }
           errors++;
           logger.error(
             `Failed for patient ${patient.id} (tenant ${tenant.id}): ` +
@@ -151,7 +167,8 @@ async function main(): Promise<void> {
     }
 
     const summary =
-      `Scanned ${scanned} patients (${leftOut} draft or inactive patients left out on purpose): ` +
+      `Scanned ${scanned} patients (${leftOut} draft or inactive patients left out on purpose, ` +
+      `${staffLinked} SKIPPED because their record is linked to a staff member's account: nothing was written for them): ` +
       `${newIdentities} get a NEW separate identity, ${newLogins} accounts get a new login ` +
       `(${fallbackLogins} of them by email or a PTL- name because the phone or email is held by another login), ` +
       `${sharedLogins} more patients share a login created in this run, ` +

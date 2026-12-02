@@ -13,6 +13,22 @@ export class PatientInvalidCredentialsException extends KaltrosException {
   }
 }
 
+/**
+ * 409 — enabling or resetting a patient's portal login was refused because her record is linked
+ * to a STAFF member's account. Giving that account a patient login would let the staff password
+ * open the patient's records, and a reset would overwrite the staff password. Nothing is changed.
+ */
+export class PatientLinkedToStaffAccountException extends KaltrosException {
+  constructor(patientId: string) {
+    super(
+      'PATIENT_LINKED_TO_STAFF_ACCOUNT',
+      "This patient is linked to a staff member's account, so a portal login was not enabled or reset. Nothing was changed.",
+      { patientId },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
 /** 423 — patient account locked after too many failed attempts. */
 export class PatientAccountLockedException extends KaltrosException {
   constructor(lockedUntil: Date) {
