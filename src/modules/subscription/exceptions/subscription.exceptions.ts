@@ -45,6 +45,22 @@ export class SubscriptionRegistrationFailedException extends KaltrosException {
   }
 }
 
+/**
+ * 502 — the tenant is marked registered locally (`subscriptionRegisteredAt`) but the
+ * subscription server cannot find its client by business id (e.g. the remote record
+ * was re-keyed or deleted). Surfaced instead of a misleading empty success.
+ */
+export class SubscriptionRegistrationOutOfSyncException extends KaltrosException {
+  constructor(tenantId: string, context: Record<string, unknown> = {}) {
+    super(
+      'SUBSCRIPTION_REGISTRATION_OUT_OF_SYNC',
+      'The business is marked registered, but the subscription server has no client for its business id.',
+      { tenantId, ...context },
+      HttpStatus.BAD_GATEWAY,
+    );
+  }
+}
+
 /** 502 — the subscription server rejected a plan change (`POST /orders`). */
 export class SubscriptionPlanChangeFailedException extends KaltrosException {
   constructor(tenantId: string, context: Record<string, unknown> = {}) {

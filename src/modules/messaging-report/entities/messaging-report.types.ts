@@ -1,3 +1,5 @@
+import { CommunicationStatus } from '@prisma/client';
+
 /**
  * Types and constants for the Business Admin messaging reports
  * (REPORT → WhatsApp Report / SMS Report). The rows come from the external
@@ -85,4 +87,49 @@ export interface MessageDetail {
   to: string | null;
   createdAt: string | null;
   message: string | null;
+}
+
+/** Channels whose messages the Exchange gateway keeps (its `context_type`). */
+export type GatewayChannel = MessagingReportChannel | 'email';
+
+/**
+ * Local queue status → Notification Status label, for a message the gateway has
+ * no record of (still queued, rejected before the gateway accepted it, or the
+ * gateway could not be asked). Uses the gateway's own words where they mean the
+ * same thing; a PENDING row that already failed once reads "Retry".
+ */
+export const LOCAL_NOTIFICATION_STATUS_LABELS: Readonly<
+  Record<CommunicationStatus, string>
+> = {
+  [CommunicationStatus.PENDING]: 'Pending',
+  [CommunicationStatus.SENT]: 'Success',
+  [CommunicationStatus.FAILED]: 'Error',
+  [CommunicationStatus.CANCELLED]: 'Cancelled',
+};
+
+/** Where a {@link CommunicationDelivery}'s values came from. */
+export type CommunicationDeliverySource = 'gateway' | 'local';
+
+/**
+ * Report-style delivery values of one `communication_logs` row (Business Admin ›
+ * Communication log): the same Template / Notification Status / Delivery Status /
+ * parts / timestamps the WhatsApp and SMS reports show for that message, or the
+ * local queue's values when the gateway has no record of it.
+ */
+export interface CommunicationDelivery {
+  /** The communication log id. */
+  id: string;
+  source: CommunicationDeliverySource;
+  /** Template / event name; null when unknown. */
+  template: string | null;
+  /** Gateway acceptance (Pending / Success / Retry / Error), or the local queue status. */
+  notificationStatus: string | null;
+  /** Provider delivery status as reported; null when the gateway has none. */
+  deliveryStatus: string | null;
+  /** SMS parts billed for this message (SMS on the gateway only). */
+  smsParts: number | null;
+  /** ISO-8601 UTC — the gateway's created time, else the log's. */
+  createdAt: string | null;
+  /** ISO-8601 UTC — the gateway's last provider update, else the log's. */
+  updatedAt: string | null;
 }

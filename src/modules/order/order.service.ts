@@ -9296,6 +9296,16 @@ export class OrderService {
     if (!hasScheduledSection) {
       throw new AppointmentSectionRequiredException();
     }
+    // The time is mandatory too: a date-only value (e.g. "2026-12-05") carries no
+    // time component, so reject it rather than silently booking midnight.
+    const hasTime = (v?: string): boolean => !v || /[T ]\d{2}:\d{2}/.test(v);
+    if (
+      !hasTime(dto.diagnostics?.appointmentAt) ||
+      !hasTime(dto.opd?.appointmentAt) ||
+      !hasTime(dto.radiology?.appointmentAt)
+    ) {
+      throw new AppointmentSectionRequiredException();
+    }
   }
 
   /**

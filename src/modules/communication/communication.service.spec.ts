@@ -216,3 +216,90 @@ describe('CommunicationService.findForOrder — Past Notifications', () => {
     expect(res).toEqual({ data: [], total: 130, page: 2, limit: 100 });
   });
 });
+
+describe('CommunicationService.listInAppShares — In-App card + list', () => {
+  const findMany = jest.fn();
+  const count = jest.fn();
+  const personFindMany = jest.fn();
+  let service: CommunicationService;
+
+  const share = (over: Record<string, unknown> = {}) => ({
+    id: 'n-1',
+    subject: 'Lab report shared',
+    body: 'Report for ORD-1 shared',
+    createdAt: new Date('2026-12-01T10:00:00.000Z'),
+    actors: [{ entityId: 'p-sender', name: null }],
+    targets: [
+      { entityId: 'p-sender', name: null },
+      { entityId: 'p-creator', name: 'Creator Named' },
+    ],
+    ...over,
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    service = new CommunicationService(
+      {
+        notification: { findMany, count },
+        person: { findMany: personFindMany },
+      } as unknown as PrismaService,
+      {} as unknown as ExchangeClient,
+      {} as unknown as TemplateService,
+      {} as unknown as BranchService,
+      {} as unknown as NotificationTagsService,
+    );
+  });
+
+  it('lists only this tenant’s live lab-report in-app shares, newest first, with the total', async () => {
+    findMany.mockResolvedValue([share()]);
+    count.mockResolvedValue(7);
+    personFindMany.mockResolvedValue([
+      { id: 'p-sender', firstName: 'Asha', middleName: null, lastName: 'Rao' },
+    ]);
+
+    const res = await service.listInAppShares('t-1', { page: 2, limit: 5 });
+
+    const where = {
+      tenantId: 't-1',
+      verb: 'lab_report_shared',
+      deletedAt: null,
+    };
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where,
+        skip: 5,
+        take: 5,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      }),
+    );
+    expect(count).toHaveBeenCalledWith({ where });
+    // Only ids without a stored name are looked up.
+    expect(personFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: { in: ['p-sender'] } } }),
+    );
+    expect(res).toEqual({
+      data: [
+        {
+          id: 'n-1',
+          subject: 'Lab report shared',
+          body: 'Report for ORD-1 shared',
+          createdAt: new Date('2026-12-01T10:00:00.000Z'),
+          senderName: 'Asha Rao',
+          recipientNames: ['Asha Rao', 'Creator Named'],
+          recipientCount: 2,
+        },
+      ],
+      total: 7,
+      page: 2,
+      limit: 5,
+    });
+  });
+
+  it('no shares: empty page, total 0, no person lookup', async () => {
+    findMany.mockResolvedValue([]);
+    count.mockResolvedValue(0);
+    const res = await service.listInAppShares('t-1', {});
+    expect(res).toEqual({ data: [], total: 0, page: 1, limit: 20 });
+    expect(personFindMany).not.toHaveBeenCalled();
+  });
+});

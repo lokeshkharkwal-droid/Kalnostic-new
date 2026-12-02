@@ -187,7 +187,11 @@ export class PdfReportTemplateController {
       profile.branchId,
       type,
     );
-    const pdf = await this.service.generatePdf(templateId, tenantId, dto);
+    const pdf = await this.service.generatePdf(
+      templateId,
+      tenantId,
+      await this.service.withTenantBranding(tenantId, dto),
+    );
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
       'Content-Disposition',
