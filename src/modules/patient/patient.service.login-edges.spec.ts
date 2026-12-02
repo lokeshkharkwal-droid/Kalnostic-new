@@ -11,6 +11,7 @@ import { CreatePatientDto } from './dto/create-patient.dto';
 import {
   PatientEmailConflictException,
   PatientMobileConflictException,
+  PatientMobileHeldByAnotherAccountException,
 } from './exceptions/patient.exceptions';
 
 /**
@@ -25,9 +26,11 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
     person: { create: jest.Mock; findUnique: jest.Mock; update: jest.Mock };
     medicalHistory: { createMany: jest.Mock; findMany: jest.Mock };
   };
+  let emitMock: jest.Mock;
   let prismaMock: {
     withTenant: jest.Mock;
     person: { findFirst: jest.Mock };
+    personCredentials: { findFirst: jest.Mock };
     patient: { findFirst: jest.Mock };
   };
   let service: PatientService;
@@ -47,11 +50,13 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
         findMany: jest.fn().mockResolvedValue([]),
       },
     };
+    emitMock = jest.fn().mockResolvedValue([]);
     prismaMock = {
       withTenant: jest.fn((_t: string, fn: (tx: unknown) => unknown) =>
         fn(txMock),
       ),
       person: { findFirst: jest.fn().mockResolvedValue(null) },
+      personCredentials: { findFirst: jest.fn().mockResolvedValue(null) },
       patient: { findFirst: jest.fn().mockResolvedValue(null) },
     };
     service = new PatientService(
@@ -61,7 +66,7 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
         getConfiguredFormat: jest.fn().mockResolvedValue(ExternalIdFormat.NONE),
       } as unknown as ExternalIdService,
       {
-        emitAsync: jest.fn().mockResolvedValue([]),
+        emitAsync: emitMock,
       } as unknown as EventEmitter2,
       {} as unknown as PatientCredentialService,
     );
@@ -121,6 +126,85 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
     );
   });
 
+  describe('a DRAFT patient gets her account but NO login and no lab enrolment yet (decided 2026-12-02)', () => {
+    const names = () => emitMock.mock.calls.map((c: unknown[]) => c[0]);
+
+    it('a DRAFT raises no patient.created, so the automatic onboarding never runs', async () => {
+      await service.create(
+        't1',
+        { ...base, mobile: '9876543210', status: 'DRAFT' } as never,
+        ctx,
+      );
+
+      expect(names()).not.toContain('patient.created');
+    });
+
+    it('a DRAFT still gets her account (identity), exactly as before', async () => {
+      await service.create(
+        't1',
+        { ...base, mobile: '9876543210', status: 'DRAFT' } as never,
+        ctx,
+      );
+
+      expect(txMock.person.create).toHaveBeenCalledTimes(1);
+      expect(txMock.patient.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            personId: 'person-new',
+            status: 'DRAFT',
+          }),
+        }),
+      );
+    });
+
+    it('a DRAFT on a number an existing person holds links to that account and creates no second one', async () => {
+      prismaMock.person.findFirst.mockResolvedValueOnce({ id: 'person-9' });
+
+      await service.create(
+        't1',
+        { ...base, mobile: '9876543210', status: 'DRAFT' } as never,
+        ctx,
+      );
+
+      expect(txMock.person.create).not.toHaveBeenCalled();
+      expect(txMock.patient.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ personId: 'person-9' }),
+        }),
+      );
+      expect(names()).not.toContain('patient.created'); // and she is not enrolled in this lab yet
+    });
+
+    it('a DRAFT on a staff number still returns the staff flag (the screen shows it at draft save)', async () => {
+      prismaMock.person.findFirst.mockResolvedValueOnce({
+        id: 'staff-person',
+        isStaff: true,
+      });
+
+      const result = await service.create(
+        't1',
+        { ...base, mobile: '9876543210', status: 'DRAFT' } as never,
+        ctx,
+      );
+
+      expect(result.loginNumber).toEqual({
+        status: 'blocked',
+        reason: 'STAFF_ACCOUNT',
+      });
+    });
+
+    it('a normal registration (CREATED, or no status sent) still raises patient.created', async () => {
+      await service.create(
+        't1',
+        { ...base, mobile: '9876543210', status: 'CREATED' } as never,
+        ctx,
+      );
+      await service.create('t1', { ...base, mobile: '9876543211' }, ctx);
+
+      expect(names().filter((n) => n === 'patient.created')).toHaveLength(2);
+    });
+  });
+
   describe("a number that belongs to a STAFF member's account (F3, decided 2026-11-30)", () => {
     it('never attaches the patient to the staff account: she gets her OWN account without that phone', async () => {
       prismaMock.person.findFirst.mockResolvedValueOnce({
@@ -158,6 +242,107 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
           data: expect.objectContaining({ mobile: '9876543210' }),
         }),
       );
+    });
+
+    it('tells staff why: the result says her typed number is not her login number because a staff member holds it (decided 2026-12-01)', async () => {
+      prismaMock.person.findFirst.mockResolvedValueOnce({
+        id: 'staff-person',
+        isStaff: true,
+      });
+
+      const result = await service.create(
+        't1',
+        { ...base, mobile: '9876543210' },
+        ctx,
+      );
+
+      expect(result.loginNumber).toEqual({
+        status: 'blocked',
+        reason: 'STAFF_ACCOUNT',
+      });
+    });
+
+    it('says nothing extra when no staff member holds the number (a free number, or another lab only)', async () => {
+      const free = await service.create(
+        't1',
+        { ...base, mobile: '9876543210' },
+        ctx,
+      );
+      expect(free.loginNumber).toBeUndefined();
+
+      prismaMock.person.findFirst.mockResolvedValueOnce({ id: 'person-9' });
+      const linked = await service.create(
+        't1',
+        { ...base, mobile: '9876543210' },
+        ctx,
+      );
+      expect(linked.loginNumber).toBeUndefined();
+    });
+
+    it('F9: a DELETED staff identity holding the number is treated like a staff number (own account without it), not a crash', async () => {
+      prismaMock.person.findFirst
+        .mockResolvedValueOnce(null) // no LIVE identity holds the number
+        .mockResolvedValueOnce({ id: 'gone-staff' }); // a deleted staff identity does
+
+      const result = await service.create(
+        't1',
+        { ...base, mobile: '9876543210' },
+        ctx,
+      );
+
+      expect(
+        (prismaMock.person.findFirst.mock.calls[1] as [{ where: object }])[0]
+          .where,
+      ).toEqual({ phone: '9876543210', isStaff: true }); // deleted ones are included
+      expect(txMock.person.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ phone: null }),
+        }),
+      );
+      expect(result.loginNumber).toEqual({
+        status: 'blocked',
+        reason: 'STAFF_ACCOUNT',
+      });
+    });
+
+    it('F10: a number held only by a staff LOGIN (the identity has no phone) is treated like a staff number', async () => {
+      prismaMock.person.findFirst
+        .mockResolvedValueOnce(null) // no live identity holds the number
+        .mockResolvedValueOnce(null) // no staff identity holds it
+        .mockResolvedValueOnce({ id: 'staff-person' }); // but the login's owner is staff
+      prismaMock.personCredentials.findFirst.mockResolvedValueOnce({
+        personId: 'staff-person',
+      });
+
+      const result = await service.create(
+        't1',
+        { ...base, mobile: '9876543210' },
+        ctx,
+      );
+
+      expect(txMock.person.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ phone: null }),
+        }),
+      );
+      expect(result.loginNumber).toEqual({
+        status: 'blocked',
+        reason: 'STAFF_ACCOUNT',
+      });
+    });
+
+    it('F10: a number held by a login of a NON-staff person is not mistaken for a staff number', async () => {
+      prismaMock.personCredentials.findFirst.mockResolvedValueOnce({
+        personId: 'a-patient',
+      }); // the owner lookup finds no staff (default null)
+
+      const result = await service.create(
+        't1',
+        { ...base, mobile: '9876543210' },
+        ctx,
+      );
+
+      expect(result.loginNumber).toBeUndefined();
     });
 
     it('her own account carries her email when no account holds it, so she can sign in with it', async () => {
@@ -418,7 +603,7 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
     expect(tx.person.updateMany).not.toHaveBeenCalled();
   });
 
-  it('a unique violation inside the sync is swallowed: the edit is saved, nothing throws', async () => {
+  it('a unique violation inside the sync (another account took the number at that instant) refuses the edit: nothing is saved', async () => {
     tx.person.updateMany.mockRejectedValue(
       new Prisma.PrismaClientKnownRequestError('dup', {
         code: 'P2002',
@@ -427,8 +612,9 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
       }),
     );
 
-    await expect(edit('9123456789')).resolves.toBeDefined();
-    expect(tx.patient.update).toHaveBeenCalledTimes(1);
+    await expect(edit('9123456789')).rejects.toBeInstanceOf(
+      PatientMobileHeldByAnotherAccountException,
+    );
   });
 
   it('if the transaction itself cannot run, the whole edit fails: nothing is half-saved', async () => {

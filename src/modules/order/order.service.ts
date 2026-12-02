@@ -172,7 +172,11 @@ import {
  * both; only Collection displays it.
  */
 type BillingReport =
-  'billing' | 'collection' | 'outstanding' | 'refund' | 'cancel';
+  | 'billing'
+  | 'collection'
+  | 'outstanding'
+  | 'refund'
+  | 'cancel';
 
 /**
  * Order-level (or line-level) money figures, whole rupees. The payment-mode
@@ -1258,6 +1262,14 @@ export class OrderService {
       patientId: created.patientId,
       orderCode: created.orderCode,
     });
+    // A real order (status ORDER) completes a patient who is still a DRAFT (decided 2026-12-02):
+    // she now gets her portal login. Never throws and never blocks the order.
+    if (dto.status === OrderStatus.ORDER) {
+      await this.patientService.completeDraft(tenantId, created.patientId, {
+        branchId,
+        actorId: personId,
+      });
+    }
     return created;
   }
 
@@ -7887,6 +7899,18 @@ export class OrderService {
           newAppointmentAt: newAt,
         });
       }
+    }
+
+    // A draft order finalized as a real order (draft to ORDER) completes a patient who is still a
+    // DRAFT (decided 2026-12-02), exactly like creating an order directly. Never throws.
+    if (
+      dto.status === OrderStatus.ORDER &&
+      current.status !== OrderStatus.ORDER
+    ) {
+      await this.patientService.completeDraft(tenantId, current.patientId, {
+        branchId: current.branchId ?? null,
+        actorId: personId,
+      });
     }
 
     return this.findById(id, tenantId);

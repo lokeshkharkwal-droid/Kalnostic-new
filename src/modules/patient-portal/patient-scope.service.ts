@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { PatientStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { PatientViewablePatient } from './entities/patient-lab-order.entity';
 import { composePatientName } from './utils/compose-patient-name.util';
@@ -31,7 +32,12 @@ export class PatientScopeService {
     personId: string,
   ): Promise<PatientViewablePatient[]> {
     const own = await this.prisma.patient.findMany({
-      where: { tenantId, personId, deletedAt: null },
+      where: {
+        tenantId,
+        personId,
+        deletedAt: null,
+        status: { not: PatientStatus.DRAFT },
+      },
       select: {
         id: true,
         salutation: true,

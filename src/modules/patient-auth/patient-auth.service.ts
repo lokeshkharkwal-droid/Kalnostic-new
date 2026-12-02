@@ -1,3 +1,4 @@
+import { PatientStatus } from '@prisma/client';
 import { Injectable, Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import type { JwtSignOptions } from '@nestjs/jwt';
@@ -527,7 +528,12 @@ export class PatientAuthService {
           t.id,
           async (tx) =>
             (await tx.patient.count({
-              where: { tenantId: t.id, personId, deletedAt: null },
+              where: {
+                tenantId: t.id,
+                personId,
+                deletedAt: null,
+                status: { not: PatientStatus.DRAFT },
+              },
             })) > 0,
         ),
       ),
@@ -563,7 +569,12 @@ export class PatientAuthService {
     // where RLS hides the row and a valid patient is refused ("not enrolled").
     return this.prisma.withTenant(tenantId, (tx) =>
       tx.patient.findFirst({
-        where: { tenantId, personId, deletedAt: null },
+        where: {
+          tenantId,
+          personId,
+          deletedAt: null,
+          status: { not: PatientStatus.DRAFT },
+        },
         select: {
           id: true,
           branchId: true,

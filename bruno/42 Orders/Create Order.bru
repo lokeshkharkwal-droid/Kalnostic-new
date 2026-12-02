@@ -155,6 +155,11 @@ docs {
   the response is the fully-composed order. Captures `orderId` (and the first
   `paymentId`).
   
+  **A real order completes a draft patient (decided 2026-12-02):** when the order's `status` is `ORDER`
+  (created directly, or a draft order finalized with `PATCH`) and the patient is still a `DRAFT`, the
+  patient is completed (`CREATED`) and gets her portal login on her existing account. It never blocks
+  or fails the order. `QUOTE`, `APPOINTMENT` and `DRAFT` orders do not complete her.
+
   ## Basic fields
   
   - `status` — `DRAFT` | `QUOTE` | `APPOINTMENT` | `ORDER` (defaults to `DRAFT`).

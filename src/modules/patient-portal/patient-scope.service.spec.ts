@@ -47,6 +47,19 @@ describe('PatientScopeService', () => {
     expect(prisma.patientFamilyLink.findMany).not.toHaveBeenCalled();
   });
 
+  it('never lists a DRAFT patient record: a draft is not her patient record in the portal (decided 2026-12-02)', async () => {
+    const { service, prisma } = build({ own: [patientRow('p-self', 'Sahu')] });
+    await service.getViewablePatients(TENANT, PERSON);
+    expect(
+      firstCallArg<{ where: unknown }>(prisma.patient.findMany).where,
+    ).toEqual({
+      tenantId: TENANT,
+      personId: PERSON,
+      deletedAt: null,
+      status: { not: 'DRAFT' },
+    });
+  });
+
   it("lists the person's own record first, then linked family members with their relationship", async () => {
     const { service } = build({
       own: [patientRow('p-self', 'Sahu')],
