@@ -53,6 +53,38 @@ import {
  * always persisted complete (client partial merged over defaults). PDF rendering
  * delegates to `TemplateRenderService` (placeholders) + `PdfService` (Puppeteer).
  */
+/**
+ * Fill an image-valued tag (`header_image`, `shop_logo`) in a flat render
+ * context: `images[key]` (so a `{key}` in text becomes an `<img>`, see
+ * `BARE_IMAGE_TAG_KEYS`) and `variables[key]` (the URL, for
+ * `<img src="{key}">`). With no URL the variable is `''`, so the tag prints
+ * nothing — as the legacy engine did. Caller-supplied values win.
+ */
+function withImageTag(
+  context: GeneratePdfDto,
+  key: string,
+  url: string | null | undefined,
+): GeneratePdfDto {
+  const src = (url ?? '').trim();
+  const variables = { ...(context.variables ?? {}) };
+  if (!(key in variables)) {
+    variables[key] = src;
+  }
+  const images = { ...(context.images ?? {}) };
+  if (src && !(key in images)) {
+    images[key] = src;
+  }
+  return { ...context, variables, images };
+}
+
+/** Expose the template's uploaded header image to the `{header_image}` tag. */
+function withHeaderImage(
+  meta: PdfTemplateMeta,
+  context: GeneratePdfDto,
+): GeneratePdfDto {
+  return withImageTag(context, 'header_image', meta.header_image);
+}
+
 @Injectable()
 export class PdfReportTemplateService {
   constructor(
@@ -821,6 +853,7 @@ export class PdfReportTemplateService {
     meta: PdfTemplateMeta,
     context: GeneratePdfDto,
   ): Promise<GeneratePdfDto> {
+    const withHeader = withHeaderImage(meta, context);
     const referenced = extractImageTokens(
       meta.header_html,
       meta.body_html,
@@ -829,17 +862,42 @@ export class PdfReportTemplateService {
     const own = meta.images ?? {};
     const missing = referenced.filter((id) => !(id in own));
     if (!missing.length) {
-      return context;
+      return withHeader;
     }
     const rows = await this.prisma.printTemplateImage.findMany({
       where: { tenantId, token: { in: missing }, deletedAt: null },
       select: { token: true, url: true },
     });
     if (!rows.length) {
-      return context;
+      return withHeader;
     }
     const registry = Object.fromEntries(rows.map((r) => [r.token, r.url]));
-    return { ...context, images: { ...registry, ...(context.images ?? {}) } };
+    return {
+      ...withHeader,
+      images: { ...registry, ...(withHeader.images ?? {}) },
+    };
+  }
+
+  /**
+   * Add the caller tenant's business branding to a render-by-type context: the
+   * business (tenant) logo `Tenant.logoUrl` as the `{shop_logo}` image tag —
+   * the legacy ezHealthTrack inventory tag of the same name (`business_info`
+   * logo). In text it prints an `<img>`, inside an attribute the URL (so legacy
+   * `<img src="{shop_logo}">` markup keeps working); with no logo it prints
+   * nothing. A caller-supplied `shop_logo` variable/image is left as-is.
+   * @param tenantId the caller's tenant
+   * @param context the incoming render context
+   * @returns the context with `shop_logo` filled
+   */
+  async withTenantBranding(
+    tenantId: string,
+    context: GeneratePdfDto,
+  ): Promise<GeneratePdfDto> {
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: { logoUrl: true },
+    });
+    return withImageTag(context, 'shop_logo', tenant?.logoUrl);
   }
 
   /**
@@ -875,7 +933,13 @@ export class PdfReportTemplateService {
       });
       registry = Object.fromEntries(rows.map((r) => [r.token, r.url]));
     }
-    return { ...own, ...registry, ...(runtimeImages ?? {}) };
+    const header = meta.header_image?.trim();
+    return {
+      ...own,
+      ...registry,
+      ...(header ? { header_image: header } : {}),
+      ...(runtimeImages ?? {}),
+    };
   }
 
   /**

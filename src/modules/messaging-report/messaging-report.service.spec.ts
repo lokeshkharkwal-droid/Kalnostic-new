@@ -452,6 +452,245 @@ describe('MessagingReportService', () => {
     });
   });
 
+  describe('deliveryForLogs (Communication log columns)', () => {
+    const CREATED = new Date('2026-11-21T15:20:00.000Z');
+    const UPDATED = new Date('2026-11-21T15:21:00.000Z');
+    const log = (over: Record<string, unknown>) => ({
+      channel: MessagingChannel.WHATSAPP,
+      status: 'SENT',
+      retry: 0,
+      feature: 'lab_order_report_published_inform_patient',
+      exchangeId: null,
+      createdAt: CREATED,
+      updatedAt: UPDATED,
+      ...over,
+    });
+    const detailOk = (item: Record<string, unknown>) => ({
+      s: '200',
+      data: { peer_tenant_id: EXCHANGE_TENANT_ID, ...item },
+    });
+
+    it('maps a gateway row exactly like the report, and reads only the caller’s tenant', async () => {
+      findMany.mockResolvedValue([
+        log({ id: 'wa-1', exchangeId: '51234' }),
+        log({ id: 'sms-1', channel: MessagingChannel.SMS, exchangeId: '700' }),
+      ]);
+      exchange.getNotificationItemDetail.mockImplementation(
+        (_peer: unknown, id: number) =>
+          Promise.resolve(
+            id === 51234
+              ? detailOk({ ...legacyWhatsappRow, status: 'read' })
+              : detailOk({
+                  id: 700,
+                  n_status: 400,
+                  status: 'Undelivered',
+                  created_at: '2026-11-18 09:45:00',
+                  updated_at: '2026-11-18 09:47:10',
+                  response: JSON.stringify({
+                    msg: 'Hi',
+                    response: { part: 2 },
+                  }),
+                }),
+          ),
+      );
+
+      const rows = await service.deliveryForLogs(TENANT, ['wa-1', 'sms-1']);
+
+      expect(findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            tenantId: TENANT,
+            id: { in: ['wa-1', 'sms-1'] },
+            deletedAt: null,
+          },
+        }),
+      );
+      expect(exchange.getNotificationItemDetail).toHaveBeenCalledWith(
+        peer,
+        51234,
+      );
+      expect(exchange.getNotificationItemDetail).toHaveBeenCalledWith(
+        peer,
+        700,
+      );
+      expect(rows).toEqual([
+        {
+          id: 'wa-1',
+          source: 'gateway',
+          template: 'Lab create order, Inform Patient',
+          notificationStatus: 'Success',
+          deliveryStatus: 'read',
+          smsParts: null,
+          createdAt: '2026-11-21T15:25:00.000Z',
+          updatedAt: '2026-11-21T15:26:30.000Z',
+        },
+        {
+          id: 'sms-1',
+          source: 'gateway',
+          // No gateway template name → the local feature label (report fallback).
+          template: 'Lab Order Report Published — Inform Patient',
+          notificationStatus: 'Error',
+          deliveryStatus: 'Undelivered',
+          smsParts: 2,
+          createdAt: '2026-11-18T04:15:00.000Z',
+          updatedAt: '2026-11-18T04:17:10.000Z',
+        },
+      ]);
+    });
+
+    it('a numeric provider template id is never shown; the feature label is', async () => {
+      findMany.mockResolvedValue([log({ id: 'wa-2', exchangeId: '9' })]);
+      exchange.getNotificationItemDetail.mockResolvedValue(
+        detailOk({
+          id: 9,
+          n_status: 200,
+          status: 'failed',
+          response: JSON.stringify({ template_id: '1107161234567890' }),
+        }),
+      );
+      const [row] = await service.deliveryForLogs(TENANT, ['wa-2']);
+      expect(row.template).toBe('Lab Order Report Published — Inform Patient');
+      // A gateway row without timestamps keeps the log's own.
+      expect(row.createdAt).toBe(CREATED.toISOString());
+      expect(row.updatedAt).toBe(UPDATED.toISOString());
+    });
+
+    it('rows the gateway has no record of carry the local queue status', async () => {
+      findMany.mockResolvedValue([
+        log({ id: 'p', status: 'PENDING' }),
+        log({ id: 'r', status: 'PENDING', retry: 1 }),
+        log({ id: 's', status: 'SENT' }),
+        log({ id: 'f', status: 'FAILED', retry: 3, feature: null }),
+        log({ id: 'c', status: 'CANCELLED', channel: MessagingChannel.IAM }),
+      ]);
+      const rows = await service.deliveryForLogs(TENANT, [
+        'p',
+        'r',
+        's',
+        'f',
+        'c',
+      ]);
+      expect(rows.map((r) => [r.id, r.source, r.notificationStatus])).toEqual([
+        ['p', 'local', 'Pending'],
+        ['r', 'local', 'Retry'],
+        ['s', 'local', 'Success'],
+        ['f', 'local', 'Error'],
+        ['c', 'local', 'Cancelled'],
+      ]);
+      expect(rows[0]).toEqual({
+        id: 'p',
+        source: 'local',
+        template: 'Lab Order Report Published — Inform Patient',
+        notificationStatus: 'Pending',
+        deliveryStatus: null,
+        smsParts: null,
+        createdAt: CREATED.toISOString(),
+        updatedAt: UPDATED.toISOString(),
+      });
+      expect(rows[3].template).toBeNull();
+      // Nothing had an exchange id → the gateway is never asked.
+      expect(resolvePeer).not.toHaveBeenCalled();
+      expect(exchange.getNotificationItemDetail).not.toHaveBeenCalled();
+    });
+
+    it('another tenant’s / channel’s item, a miss, a non-answer or a throw only affects that row', async () => {
+      findMany.mockResolvedValue([
+        log({ id: 'other-tenant', exchangeId: '1' }),
+        log({ id: 'other-channel', exchangeId: '2' }),
+        log({ id: 'miss', exchangeId: '3' }),
+        log({ id: 'down', exchangeId: '4' }),
+        log({ id: 'boom', exchangeId: '5' }),
+        log({ id: 'ok', exchangeId: '6', channel: MessagingChannel.EMAIL }),
+        log({ id: 'bad-id', exchangeId: 'abc' }),
+      ]);
+      exchange.getNotificationItemDetail.mockImplementation(
+        (_peer: unknown, id: number) => {
+          switch (id) {
+            case 1:
+              return Promise.resolve(
+                detailOk({ ...legacyWhatsappRow, peer_tenant_id: 9999 }),
+              );
+            case 2:
+              return Promise.resolve(
+                detailOk({ ...legacyWhatsappRow, context_type: 'sms' }),
+              );
+            case 3:
+              return Promise.resolve({ s: '404', data: null });
+            case 4:
+              return Promise.resolve(null);
+            case 5:
+              return Promise.reject(new Error('socket hang up'));
+            default:
+              return Promise.resolve(
+                detailOk({
+                  id,
+                  n_status: 200,
+                  status: 'delivered',
+                  context_type: 'email',
+                }),
+              );
+          }
+        },
+      );
+      const rows = await service.deliveryForLogs(TENANT, [
+        'other-tenant',
+        'other-channel',
+        'miss',
+        'down',
+        'boom',
+        'ok',
+        'bad-id',
+      ]);
+      expect(rows.map((r) => [r.id, r.source])).toEqual([
+        ['other-tenant', 'local'],
+        ['other-channel', 'local'],
+        ['miss', 'local'],
+        ['down', 'local'],
+        ['boom', 'local'],
+        ['ok', 'gateway'],
+        ['bad-id', 'local'],
+      ]);
+      expect(rows[5]).toMatchObject({
+        deliveryStatus: 'delivered',
+        smsParts: null,
+      });
+      // 'bad-id' is not a gateway id → never looked up.
+      expect(exchange.getNotificationItemDetail).toHaveBeenCalledTimes(6);
+    });
+
+    it('falls back to local values when the gateway is not configured or the tenant has no Exchange id', async () => {
+      findMany.mockResolvedValue([log({ id: 'wa-1', exchangeId: '51234' })]);
+      exchange.isConfigured.mockReturnValue(false);
+      await expect(service.deliveryForLogs(TENANT, ['wa-1'])).resolves.toEqual([
+        expect.objectContaining({
+          id: 'wa-1',
+          source: 'local',
+          notificationStatus: 'Success',
+        }),
+      ]);
+      expect(resolvePeer).not.toHaveBeenCalled();
+
+      exchange.isConfigured.mockReturnValue(true);
+      resolvePeer.mockRejectedValueOnce(
+        new ExchangeTenantIdMissingException(TENANT),
+      );
+      await expect(service.deliveryForLogs(TENANT, ['wa-1'])).resolves.toEqual([
+        expect.objectContaining({ id: 'wa-1', source: 'local' }),
+      ]);
+      expect(exchange.getNotificationItemDetail).not.toHaveBeenCalled();
+    });
+
+    it('keeps the asked order, drops unknown / foreign ids and duplicates, and skips the DB for none', async () => {
+      findMany.mockResolvedValue([log({ id: 'b' }), log({ id: 'a' })]);
+      const rows = await service.deliveryForLogs(TENANT, ['a', 'x', 'b', 'a']);
+      expect(rows.map((r) => r.id)).toEqual(['a', 'b']);
+
+      findMany.mockClear();
+      await expect(service.deliveryForLogs(TENANT, [])).resolves.toEqual([]);
+      expect(findMany).not.toHaveBeenCalled();
+    });
+  });
+
   describe('helpers', () => {
     it('normaliseGatewayTimestamp reads naive strings as IST and keeps zoned ones', () => {
       expect(normaliseGatewayTimestamp('2026-11-21 20:55:00')).toBe(

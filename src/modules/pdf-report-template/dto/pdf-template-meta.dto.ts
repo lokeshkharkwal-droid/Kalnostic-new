@@ -223,6 +223,15 @@ export class PdfTemplateMetaDto {
   watermark_image?: string;
 
   /**
+   * Optional uploaded header image URL, printed by the `{header_image}` tag
+   * (full-width `<img>` in text, the bare URL inside an attribute).
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  header_image?: string;
+
+  /**
    * Registry of uploaded template images: `{{image:<id>}}` token id → resolved
    * (S3) URL. Populated by the editor's image-upload controls; the renderer
    * resolves `{{image:<id>}}` placeholders in header/body/footer HTML against it.
