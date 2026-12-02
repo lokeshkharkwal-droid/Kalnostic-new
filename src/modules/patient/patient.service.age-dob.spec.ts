@@ -27,6 +27,7 @@ describe('PatientService — an age typed without a date of birth', () => {
     withTenant: jest.Mock;
     tenant: { findUnique: jest.Mock };
     person: { findFirst: jest.Mock };
+    personCredentials: { findFirst: jest.Mock };
     patient: { findFirst: jest.Mock; update: jest.Mock };
   };
   let service: PatientService;
@@ -51,6 +52,7 @@ describe('PatientService — an age typed without a date of birth', () => {
     prisma = {
       withTenant: jest.fn((_t: string, fn: (t: unknown) => unknown) => fn(tx)),
       person: { findFirst: jest.fn().mockResolvedValue(null) },
+      personCredentials: { findFirst: jest.fn().mockResolvedValue(null) },
       tenant: {
         findUnique: jest
           .fn()

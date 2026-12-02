@@ -12,6 +12,7 @@ import {
   PatientDocument,
   PatientDocumentCategory,
   PatientFamilyLink,
+  PatientStatus,
   Prisma,
   Relationship,
 } from '@prisma/client';
@@ -36,6 +37,9 @@ import {
   CrossTenantLookupResult,
   LoginNumberBlockReason,
   LoginNumberOutcome,
+  PatientCreateResult,
+  PatientDetailResult,
+  PatientPortalLogin,
   PatientUpdateResult,
   FamilyMemberPortalLogin,
   FamilyMemberResult,
@@ -47,8 +51,10 @@ import {
   FamilyLinkNotFoundException,
   MedicalHistoryNotFoundException,
   PatientDocumentNotFoundException,
+  PatientCannotBecomeDraftException,
   PatientEmailConflictException,
   PatientMobileConflictException,
+  PatientMobileHeldByAnotherAccountException,
   PatientNotFoundException,
   PatientOtherBranchException,
   PatientUmIdConflictException,
@@ -67,7 +73,12 @@ import { calendarDayIn, dobFromAge } from '../../common/utils/age-dob.util';
  */
 type PersonLink =
   | { mode: 'existing'; personId: string }
-  | { mode: 'create'; phone: string | null }
+  | {
+      mode: 'create';
+      phone: string | null;
+      /** Set when her typed mobile was NOT given to her new account because a staff member holds it. */
+      phoneHeldBy?: 'STAFF_ACCOUNT';
+    }
   | { mode: 'none' };
 
 /** Max attempts to allocate a unique UMID before giving up (collision retry). */
@@ -385,7 +396,8 @@ export class PatientService {
    * @param tenantId tenant scope (from the JWT)
    * @param dto validated patient payload (+ optional `medicalHistories`)
    * @param ctx registration branch + acting person from the JWT
-   * @returns the created patient with its (newly created) medical histories
+   * @returns the created patient with its (newly created) medical histories; plus
+   *   `loginNumber` only when her mobile belongs to a staff member and so is not her login number
    * @throws PatientMobileConflictException if the mobile is already used by an
    *   active patient in this tenant
    * @throws PatientUmIdRequiredException if a manual UMID is required but absent
@@ -397,7 +409,7 @@ export class PatientService {
     dto: CreatePatientDto,
     ctx: PatientWriteContext,
     options?: CreatePatientOptions,
-  ): Promise<PatientWithHistory> {
+  ): Promise<PatientCreateResult> {
     await this.validatePtCategory(tenantId, ctx.branchId, dto.ptCategoryId);
     const personLink = await this.resolvePersonLinkForCreate(
       tenantId,
@@ -415,12 +427,19 @@ export class PatientService {
     // temporary credentials. Handled by PatientOnboardingService
     // (patient.created). Emitted post-commit and decoupled on purpose, so a
     // login/email failure can never roll back (or duplicate) the registration.
-    void this.eventEmitter.emitAsync('patient.created', {
-      tenantId,
-      branchId: ctx.branchId ?? null,
-      patientId: patient.id,
-      actorId: ctx.actorId ?? null,
-    });
+    // A DRAFT gets NO login and NO lab enrolment yet (decided 2026-12-02): she keeps her account
+    // (identity) but the login is created when she is completed (see `completeDraft`).
+    if (dto.status !== PatientStatus.DRAFT) {
+      this.emitPatientCreated(tenantId, patient.id, ctx);
+    }
+    // Her typed mobile is kept on her record, but a staff member holds that number, so her new
+    // account does not carry it: say so, so staff can tell her how she will sign in.
+    if (personLink.mode === 'create' && personLink.phoneHeldBy) {
+      return {
+        ...patient,
+        loginNumber: { status: 'blocked', reason: personLink.phoneHeldBy },
+      };
+    }
     return patient;
   }
 
@@ -634,6 +653,12 @@ export class PatientService {
       if (personByEmail) {
         throw new PatientEmailConflictException(email ?? '');
       }
+      // No live identity holds the number, but a STAFF member may still hold it: a deleted staff
+      // identity, or a staff LOGIN whose identity has no phone. Same rule as a live staff
+      // identity (F3, 2026-11-30): she gets her own account WITHOUT that number, never a clash.
+      if (await this.isNumberHeldByStaff(normalized)) {
+        return { mode: 'create', phone: null, phoneHeldBy: 'STAFF_ACCOUNT' };
+      }
       return { mode: 'create', phone: normalized };
     }
     const localActive = await this.prisma.patient.findFirst({
@@ -661,7 +686,7 @@ export class PatientService {
       if (personByEmail) {
         throw new PatientEmailConflictException(email ?? '');
       }
-      return { mode: 'create', phone: null };
+      return { mode: 'create', phone: null, phoneHeldBy: 'STAFF_ACCOUNT' };
     }
     // The email, when supplied, must not belong to a DIFFERENT person than the one
     // this phone resolves to (an inconsistent "person X's phone + person Y's email").
@@ -675,6 +700,131 @@ export class PatientService {
     // owning tenant's basic details are never overwritten (CLAUDE.md §4.4) — so
     // isolation is preserved.
     return { mode: 'existing', personId: existing.id };
+  }
+
+  /**
+   * Raise `patient.created` (post-commit, fire-and-forget): the automatic onboarding then gives
+   * her a portal login and a lab enrolment, reusing her account if she already has one (a second
+   * account is never created). Used for a normal registration and when a DRAFT is completed.
+   */
+  private emitPatientCreated(
+    tenantId: string,
+    patientId: string,
+    ctx: { branchId?: string | null; actorId?: string | null },
+  ): void {
+    void this.eventEmitter.emitAsync('patient.created', {
+      tenantId,
+      branchId: ctx.branchId ?? null,
+      patientId,
+      actorId: ctx.actorId ?? null,
+    });
+  }
+
+  /**
+   * When a DRAFT is completed: does her mobile belong to a STAFF member, so that her own account
+   * carries no phone and her number cannot be her portal login? Answers the same
+   * `STAFF_ACCOUNT` result a registration gives, so staff are told when she is completed (the
+   * draft save could not give her a login yet). Never throws; `null` when there is nothing to say.
+   * @param existing the patient row as it was before the edit
+   * @param newMobile the mobile in the edit payload, or `undefined` when not sent
+   */
+  private async staffNumberNoticeOnCompletion(
+    existing: Patient,
+    newMobile: string | undefined,
+  ): Promise<LoginNumberOutcome | null> {
+    try {
+      const phone = normalizePhone(newMobile ?? existing.mobile);
+      if (
+        !existing.personId ||
+        existing.isFamilyMember ||
+        !isValidPhone(phone)
+      ) {
+        return null;
+      }
+      const person = await this.prisma.person.findUnique({
+        where: { id: existing.personId },
+        select: { phone: true, isStaff: true },
+      });
+      if (!person || person.isStaff || person.phone) {
+        return null; // she has her own phone on her account: nothing to explain
+      }
+      return (await this.isNumberHeldByStaff(phone))
+        ? { status: 'blocked', reason: 'STAFF_ACCOUNT' }
+        : null;
+    } catch (e) {
+      this.logger.warn(
+        `Could not check the staff number for the completed draft ${existing.id}: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Complete a DRAFT patient when her first real order is made (decided 2026-12-02): flips her to
+   * `CREATED` and raises `patient.created`, so she now gets her portal login (an existing account
+   * is reused). Does nothing for a patient who is not a draft. Never throws: a failure here must
+   * never block the order (it is logged, and the Register Patient button still completes her).
+   * Safe against two orders at once: only the request that really flips the status raises the event.
+   * @param tenantId tenant scope
+   * @param patientId the patient the order was made for
+   * @param ctx registration branch + acting staff person
+   * @returns \`true\` when she was a draft and is now completed
+   */
+  async completeDraft(
+    tenantId: string,
+    patientId: string,
+    ctx: { branchId?: string | null; actorId?: string | null },
+  ): Promise<boolean> {
+    try {
+      const flipped = await this.prisma.patient.updateMany({
+        where: {
+          id: patientId,
+          tenantId,
+          deletedAt: null,
+          status: PatientStatus.DRAFT,
+        },
+        data: { status: PatientStatus.CREATED, updatedBy: ctx.actorId ?? null },
+      });
+      if (flipped.count === 0) {
+        return false;
+      }
+      this.emitPatientCreated(tenantId, patientId, ctx);
+      return true;
+    } catch (e) {
+      this.logger.warn(
+        `Draft patient ${patientId} was not completed after her order: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Does a STAFF member hold this number, as an identity phone (a deleted staff identity
+   * included) or as a login phone whose identity has no phone? Used at registration when no live
+   * identity holds the number, so such a number is never handed to a patient's new identity.
+   * @param normalized the 10-digit number
+   * @returns `true` when a staff member's identity or login holds it
+   */
+  private async isNumberHeldByStaff(normalized: string): Promise<boolean> {
+    const byIdentity = await this.prisma.person.findFirst({
+      where: { phone: normalized, isStaff: true },
+      select: { id: true },
+    });
+    if (byIdentity) {
+      return true;
+    }
+    const login = await this.prisma.personCredentials.findFirst({
+      where: { phone: normalized },
+      select: { personId: true },
+    });
+    if (!login) {
+      return false;
+    }
+    const owner = await this.prisma.person.findFirst({
+      where: { id: login.personId, isStaff: true },
+      select: { id: true },
+    });
+    return !!owner;
   }
 
   /**
@@ -1283,6 +1433,67 @@ export class PatientService {
   }
 
   /**
+   * The patient for the staff overview screen: everything {@link findById} returns plus how she
+   * signs in to the portal (`portalLogin`, decided 2026-12-02), so staff can tell her. Kept apart
+   * from `findById` so the many internal callers of that method are unchanged.
+   * @param id patient id
+   * @param tenantId tenant scope
+   * @throws PatientNotFoundException if missing or soft-deleted
+   */
+  async findDetail(id: string, tenantId: string): Promise<PatientDetailResult> {
+    const patient = await this.findById(id, tenantId);
+    return {
+      ...patient,
+      portalLogin: await this.portalLoginOf(patient.personId),
+    };
+  }
+
+  /**
+   * How an account signs in: her login mobile, else email, else generated `PTL-` username (the same
+   * order the portal login uses), or `null` when she has no account or no login yet. A STAFF
+   * member's account is never described (an old patient link to a staff account must not show the
+   * staff member's login). Reads platform tables only; never the password. Never throws.
+   * @param personId her platform account, or `null`
+   */
+  private async portalLoginOf(
+    personId: string | null,
+  ): Promise<PatientPortalLogin | null> {
+    if (!personId) {
+      return null;
+    }
+    try {
+      const [person, login] = await Promise.all([
+        this.prisma.person.findUnique({
+          where: { id: personId },
+          select: { isStaff: true },
+        }),
+        this.prisma.personCredentials.findFirst({
+          where: { personId, deletedAt: null },
+          select: { phone: true, email: true, systemUsername: true },
+        }),
+      ]);
+      if (!person || person.isStaff || !login) {
+        return null;
+      }
+      if (login.phone) {
+        return { identifier: login.phone, type: 'MOBILE' };
+      }
+      if (login.email) {
+        return { identifier: login.email, type: 'EMAIL' };
+      }
+      if (login.systemUsername) {
+        return { identifier: login.systemUsername, type: 'USERNAME' };
+      }
+      return null;
+    } catch (e) {
+      this.logger.warn(
+        `Could not read the portal login of account ${personId}: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return null;
+    }
+  }
+
+  /**
    * Update a patient's details. Only the provided fields are changed;
    * medical-history records are managed via their own endpoints.
    * @param id patient id
@@ -1290,12 +1501,16 @@ export class PatientService {
    * @param dto validated partial patient payload
    * @param ctx registration branch (for PT-category scoping) + acting person
    * @throws PatientNotFoundException if missing
+   * @throws PatientCannotBecomeDraftException if a registered patient is sent back to `DRAFT`
    * @throws PatientMobileConflictException on a duplicate active mobile
+   * @throws PatientMobileHeldByAnotherAccountException if the new mobile already belongs to
+   *   another person's account (nothing is saved)
    * @throws PtCategoryNotFoundException if `ptCategoryId` isn't valid for the branch
-   * @remarks A changed mobile also moves the patient's login number when that is
-   *   safe (see {@link syncIdentityPhone}), and a changed email moves her login email
-   *   the same way (see {@link syncIdentityEmail}); the edit itself never fails because
-   *   of either.
+   * @remarks A changed mobile also moves the patient's login number (identity and login together
+   *   with the record, see {@link saveWithLoginNumber}) when the number is free or already
+   *   belongs to her own account, and the edit is REFUSED when another person's account holds
+   *   it (decided 2026-12-01); a changed email moves her login email the same way (see
+   *   {@link syncIdentityEmail}) and never fails the edit.
    * @throws PatientEmailConflictException if the new email belongs to another person
    * @remarks Details are editable from any branch in the tenant, but the
    *   per-branch PT Category is owned by the patient's registration branch — a
@@ -1309,6 +1524,14 @@ export class PatientService {
     ctx: PatientWriteContext = { branchId: null },
   ): Promise<PatientUpdateResult> {
     const existing = await this.ensurePatient(id, tenantId);
+    // A registered patient never goes back to a draft (a draft is hidden in the portal, so she would
+    // lose her portal login). Refused before anything else is checked or written.
+    if (
+      dto.status === PatientStatus.DRAFT &&
+      existing.status === PatientStatus.CREATED
+    ) {
+      throw new PatientCannotBecomeDraftException(id);
+    }
     const patch: UpdatePatientDto = { ...dto };
     // Patient details are editable tenant-wide, but PT Category is a per-branch
     // field owned by the registration branch — never let another branch change
@@ -1364,6 +1587,23 @@ export class PatientService {
         dto.mobile,
       );
       await this.syncIdentityEmail(tenantId, existing, dto.email);
+      // A DRAFT completed by this edit (Register Patient): she now gets her portal login and lab
+      // enrolment (decided 2026-12-02), on her existing account, never a second one. And if her
+      // mobile belongs to a staff member, say so (the draft save could not give her a login yet).
+      const completing =
+        existing.status === PatientStatus.DRAFT &&
+        dto.status === PatientStatus.CREATED;
+      let loginResult = loginNumber;
+      if (completing) {
+        this.emitPatientCreated(tenantId, id, { ...ctx, actorId });
+        const staffNotice = await this.staffNumberNoticeOnCompletion(
+          existing,
+          dto.mobile,
+        );
+        if (staffNotice) {
+          loginResult = staffNotice;
+        }
+      }
       // Fire-and-forget: confirm the profile change to the patient. Handled by
       // ClinicalEventListener (patient_profile_update).
       void this.eventEmitter.emitAsync('patient.updated', {
@@ -1372,7 +1612,7 @@ export class PatientService {
         patientId: id,
         actorId: actorId ?? null, // `{updated_by}`
       });
-      return { ...updated, loginNumber };
+      return { ...updated, loginNumber: loginResult };
     } catch (e) {
       this.rethrowPatientWriteConflict(
         e,
@@ -1578,13 +1818,18 @@ export class PatientService {
    * interleave: the second waits, then moves the number from what the first one saved. (Before,
    * the record and the identity were separate steps and could end up on different numbers.)
    *
-   * The login number follows the edit only when ALL of these hold; otherwise only her patient
-   * record keeps the new number, nothing else changes, and the result says why:
+   * FIRST, before anything is written, the edit is REFUSED (409, nothing saved) when another
+   * person's account (identity or login, deleted ones included) already holds the new number; a
+   * number her OWN account holds is fine (decided 2026-12-01). Then the login number follows the
+   * edit only when ALL of these hold; otherwise only her patient record keeps the new number,
+   * nothing else changes, and the result says why:
    * - the mobile really changed (Create Order re-saves the patient on every order, so an unchanged
    *   number is ignored), the new number is a valid mobile, and she has a platform identity;
    * - the identity is not a staff member's and still holds her old number;
    * - no other record of THIS lab shares the identity;
-   * - no other identity or login, deleted ones included, holds the new number.
+   * - no other identity or login holds the new number (only a FAMILY member can get this far with a
+   *   held number; for anyone else the edit was refused above) and nobody took it in the very
+   *   same instant (the unique columns decide).
    * Being registered in several labs does not block it (decided 2026-11-30), and neither does a
    * different first name on her other records (decided 2026-11-30): if two people share one
    * account, the first edit moves the shared login and the other person signs in with the new
@@ -1622,8 +1867,18 @@ export class PatientService {
         where: { id, tenantId, deletedAt: null },
         select: { mobile: true },
       });
-      const updated = await tx.patient.update({ where: { id }, data });
       const freshOld = normalizePhone(fresh?.mobile ?? existing.mobile);
+      const numberHeld =
+        newPhone !== freshOld &&
+        (await this.isNumberHeldByAnotherAccount(tx, personId, newPhone));
+      if (numberHeld && !existing.isFamilyMember) {
+        // Refuse BEFORE anything is written: another person's number never lands on this record.
+        // (A family member is exempt: a household may share one number; her login just stays.)
+        throw new PatientMobileHeldByAnotherAccountException(
+          newMobile ?? newPhone,
+        );
+      }
+      const updated = await tx.patient.update({ where: { id }, data });
       if (newPhone === freshOld) {
         // another edit saved this very number a moment ago: nothing to move
         return { updated, loginNumber: { status: 'not_applicable' } };
@@ -1634,16 +1889,56 @@ export class PatientService {
         personId,
         oldPhone: freshOld,
         newPhone,
+        numberHeld,
+        isFamilyMember: existing.isFamilyMember,
       });
       return { updated, loginNumber };
     });
   }
 
   /**
+   * Does ANOTHER person's account already hold this number? Checked inside the transaction of
+   * {@link saveWithLoginNumber} (her account is already locked): the identity phone (`persons`,
+   * deleted ones included) and the login phone (`person_credentials`) of every account EXCEPT her
+   * own. So a staff member's number, another lab's patient's number and a deleted account's number
+   * all count, while a number her own account already holds does not (decided 2026-12-01). A
+   * holder is found in ANY spelling that ends with the 10 digits (`+91…`, `91…`, `0…`): older
+   * rows were stored that way (F2).
+   * @param tx the open tenant transaction
+   * @param personId her platform identity (her own account is never a holder)
+   * @param newPhone the new number, normalised to 10 digits
+   * @returns `true` when another account holds it
+   */
+  private async isNumberHeldByAnotherAccount(
+    tx: Prisma.TransactionClient,
+    personId: string,
+    newPhone: string,
+  ): Promise<boolean> {
+    // `endsWith`, not equality: older rows hold the number with a country code or a leading zero
+    // (`+91XXXXXXXXXX`, `91XXXXXXXXXX`, `0XXXXXXXXXX`), and those are the same number (F2).
+    const [heldByPerson, heldByLogin] = await Promise.all([
+      tx.person.findFirst({
+        where: { phone: { endsWith: newPhone }, id: { not: personId } },
+        select: { id: true },
+      }),
+      tx.personCredentials.findFirst({
+        where: { phone: { endsWith: newPhone }, personId: { not: personId } },
+        select: { id: true },
+      }),
+    ]);
+    return !!heldByPerson || !!heldByLogin;
+  }
+
+  /**
    * The identity + login half of {@link saveWithLoginNumber}, inside its transaction (her account
    * is already locked). Checks every condition; on any failure the identity and login are left
    * exactly as they were and the reason is returned. The two writes sit behind a savepoint, so a
-   * failure there (a number taken at the very same instant) cannot lose the patient edit.
+   * failure there (a number taken at the very same instant) cannot lose the patient edit. For a
+   * normal patient a number held by another account was already refused before the save (see
+   * {@link isNumberHeldByAnotherAccount}); if another account takes it in the very same instant
+   * (a unique-column failure here) the whole transaction is rolled back with the same refusal.
+   * Only a FAMILY member reaches here with a held number (`numberHeld`, or taken in that
+   * instant): she keeps her record's number and her login stays (`NUMBER_IN_USE`).
    */
   private async moveLoginNumber(
     tx: Prisma.TransactionClient,
@@ -1653,6 +1948,8 @@ export class PatientService {
       personId: string;
       oldPhone: string;
       newPhone: string;
+      numberHeld: boolean;
+      isFamilyMember: boolean;
     },
   ): Promise<LoginNumberOutcome> {
     const blocked = (reason: LoginNumberBlockReason): LoginNumberOutcome => ({
@@ -1669,31 +1966,26 @@ export class PatientService {
     if (person.isStaff) {
       return blocked('STAFF_ACCOUNT');
     }
+    if (person.phone === a.newPhone) {
+      // Her own account already holds the new number (the record had drifted away from it and
+      // staff put it back): nothing to move, and saying "login not changed" would be wrong.
+      return { status: 'not_applicable' };
+    }
     if (person.phone !== a.oldPhone) {
       return blocked('ACCOUNT_NOT_IN_SYNC');
     }
-    const [otherRows, heldByPerson, heldByLogin] = await Promise.all([
-      tx.patient.count({
-        where: {
-          personId: a.personId,
-          tenantId: a.tenantId,
-          deletedAt: null,
-          id: { not: a.patientId },
-        },
-      }),
-      tx.person.findFirst({
-        where: { phone: a.newPhone, id: { not: a.personId } },
-        select: { id: true },
-      }),
-      tx.personCredentials.findFirst({
-        where: { phone: a.newPhone, personId: { not: a.personId } },
-        select: { id: true },
-      }),
-    ]);
+    const otherRows = await tx.patient.count({
+      where: {
+        personId: a.personId,
+        tenantId: a.tenantId,
+        deletedAt: null,
+        id: { not: a.patientId },
+      },
+    });
     if (otherRows > 0) {
       return blocked('ANOTHER_RECORD_IN_THIS_LAB');
     }
-    if (heldByPerson || heldByLogin) {
+    if (a.numberHeld) {
       return blocked('NUMBER_IN_USE');
     }
     await tx.$executeRawUnsafe('SAVEPOINT login_number_move');
@@ -1720,6 +2012,16 @@ export class PatientService {
       return { status: 'moved' };
     } catch (e) {
       await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT login_number_move');
+      if (this.isUniqueViolation(e) && !a.isFamilyMember) {
+        // Another person's account took this number in the very same instant (it passed the
+        // check just before and committed first). The rule is the same as the up-front refusal:
+        // throw, so the WHOLE transaction (the patient record too) rolls back and nothing of this
+        // edit is saved. (A family member may share a number, so she keeps the old behaviour.)
+        this.logger.warn(
+          `Patient ${a.patientId} mobile edit refused: another account took the number at the same moment`,
+        );
+        throw new PatientMobileHeldByAnotherAccountException(a.newPhone);
+      }
       this.logger.warn(
         `Patient ${a.patientId} mobile saved, but her login number was not updated: ${e instanceof Error ? e.message : String(e)}`,
       );

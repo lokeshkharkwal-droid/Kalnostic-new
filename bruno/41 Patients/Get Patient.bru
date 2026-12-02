@@ -22,6 +22,12 @@ docs {
   Fetch one patient by id (scoped to the caller's tenant), including its active
   (non-deleted) `medicalHistories`. 404 `PATIENT_NOT_FOUND` if missing,
   soft-deleted, or owned by another tenant.
-  
+
+  **`portalLogin` (decided 2026-12-02):** also says how the patient signs in to the portal, for the
+  "Portal Login" row on the staff overview: `{ "identifier": "PTL-K7H4M2", "type": "USERNAME" }`
+  (`type` is `MOBILE`, `EMAIL` or `USERNAME`: her login mobile, else email, else generated `PTL-`
+  username), or `null` when she has no account or no login yet (for example a draft). Never the
+  password, and `null` for a patient linked to a staff member's account.
+
   Uses `patientId` captured by **List Patients** / **Create Patient**.
 }
