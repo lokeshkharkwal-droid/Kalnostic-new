@@ -2895,11 +2895,12 @@ export class OrderService {
   }
 
   /**
-   * Each panel's member tests (id + name, in the panel's own order), for the Order Console's panel hover.
-   * `BranchLabPanelTest` carries raw FKs (no Prisma relation), so the names are batch-resolved with two
-   * queries for the whole page — the same pattern as {@link panelMemberCounts}.
+   * Each panel's member tests (id + name, in the panel's own order), for the Order Console's panel hover
+   * and the public order page's per-test Report Status. `BranchLabPanelTest` carries raw FKs (no Prisma
+   * relation), so the names are batch-resolved with two queries for the whole page — the same pattern as
+   * {@link panelMemberCounts}. Must run inside the tenant's RLS context.
    */
-  private async panelMemberTests(
+  async panelMemberTests(
     tenantId: string,
     panelIds: string[],
   ): Promise<Map<string, { id: string; name: string }[]>> {
