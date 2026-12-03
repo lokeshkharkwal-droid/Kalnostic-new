@@ -168,7 +168,7 @@ describe('upsertResultValues — the status is checked AGAIN under the write loc
       status: statusUnderLock, // ...but by the time the lock is held it has moved on
     };
     m.prisma.withTenant.mockImplementation(
-      (_t: string, fn: (t: unknown) => unknown) =>
+      (_t: string, fn: Parameters<typeof m.prisma.withTenant>[1]) =>
         fn({
           labReportResultValue: m.labReportResultValue,
           labReportHistory: { create: jest.fn().mockResolvedValue({}) },
