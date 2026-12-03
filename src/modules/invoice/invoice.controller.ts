@@ -3,10 +3,14 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Post,
   Query,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { PermissionGuard } from '../permissions/guards/permission.guard';
 import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
 import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
@@ -16,6 +20,7 @@ import { CreateInvoiceDto } from './dto/create-invoice.dto';
 import { ReceiveInvoicePaymentDto } from './dto/receive-invoice-payment.dto';
 import { RevertInvoicePaymentDto } from './dto/revert-invoice-payment.dto';
 import { CancelInvoiceDto } from './dto/cancel-invoice.dto';
+import { PrintInvoiceDto } from './dto/print-invoice.dto';
 import { ListInvoicesDto } from './dto/list-invoices.dto';
 import { InvoiceSummaryQueryDto } from './dto/invoice-summary-query.dto';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
@@ -91,6 +96,47 @@ export class InvoiceController {
   @RequirePermission(PERMISSION_KEYS.FIN_INVOICE_LIST)
   payments(@CurrentTenant() tenantId: string, @Param('id') id: string) {
     return this.invoiceService.paymentHistory(id, tenantId);
+  }
+
+  /**
+   * Render a B2B invoice as a Referral Invoice PDF with the chosen template and
+   * stream it back (`application/pdf`). Uses a library-specific response so the
+   * `ResponseInterceptor` does not wrap the binary in the JSON envelope (same as
+   * `POST /orders/:id/print`). Printing reuses the invoice-list permission.
+   * Refused for a cancelled invoice and for a non-B2B invoice.
+   */
+  @Post(':id/print')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(PERMISSION_KEYS.FIN_INVOICE_LIST)
+  @Audit({
+    module: AuditModule.INVOICE,
+    action: AuditAction.OTHER,
+    description: 'Printed a referral invoice',
+  })
+  async print(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+    @Body() dto: PrintInvoiceDto,
+    @Res() res: Response,
+  ): Promise<void> {
+    const { pdf, invoiceNo } = await this.invoiceService.print(
+      id,
+      tenantId,
+      profile.branchId,
+      dto.templateId,
+    );
+    // The invoice number is tenant-configurable text: keep only file-name-safe
+    // characters so it cannot break out of the header value.
+    const safeNo = invoiceNo.replace(/[^A-Za-z0-9._-]/g, '_') || id;
+    res.status(HttpStatus.OK);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="invoice-${safeNo}.pdf"`,
+    );
+    res.setHeader('Content-Length', pdf.length);
+    res.end(pdf);
   }
 
   /** Record an invoice or TDS receipt against an invoice. */

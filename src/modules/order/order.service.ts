@@ -5122,6 +5122,51 @@ export class OrderService {
   }
 
   /**
+   * Load a set of orders with their billing figures for the Referral Invoice
+   * print — the single sanctioned reuse point for the Invoice module (rule #3,
+   * injected via DI). The figures come from the SAME `orderLevelFigures(o,
+   * 'outstanding')` the Outstanding report and invoice creation use, so the
+   * printed numbers reconcile with those screens by construction.
+   * @param tenantId tenant scope
+   * @param orderIds the invoice's source order ids
+   * @returns one entry per order found (patient, items, payments included) with
+   *   its gross / discount / net / paid / due; ids that do not resolve are omitted
+   */
+  async getOrdersForInvoicePrint(
+    tenantId: string,
+    orderIds: string[],
+  ): Promise<
+    Array<{
+      order: BillingOrder;
+      figures: {
+        gross: number;
+        discount: number;
+        net: number;
+        paid: number;
+        due: number;
+      };
+    }>
+  > {
+    const orders = await this.prisma.order.findMany({
+      where: { id: { in: orderIds }, tenantId, deletedAt: null },
+      include: BILLING_ORDER_INCLUDE,
+    });
+    return orders.map((order) => {
+      const f = this.orderLevelFigures(order, 'outstanding');
+      return {
+        order,
+        figures: {
+          gross: f.gross,
+          discount: f.discount,
+          net: f.net,
+          paid: f.paid,
+          due: f.due,
+        },
+      };
+    });
+  }
+
+  /**
    * Resolve, for a set of PAYMENTS (collected receipts), each payment's collected
    * amount + its order's four referral-party FKs + the payment date + the order's
    * COLLECTION money figures prorated to that payment (order figure × payment.paid ÷
