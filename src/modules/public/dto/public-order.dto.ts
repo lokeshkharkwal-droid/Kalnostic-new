@@ -1,4 +1,9 @@
-import { PaymentEntryType, PaymentMode, PaymentStatus } from '@prisma/client';
+import {
+  LabReportStatus,
+  PaymentEntryType,
+  PaymentMode,
+  PaymentStatus,
+} from '@prisma/client';
 
 /**
  * Patient-facing order progress, derived from the published state of the order's
@@ -68,6 +73,21 @@ export interface PublicOrderView {
      * direct (free-text) item or when the catalogue entry has no max TAT.
      */
     tat: string | null;
+    /**
+     * This line's own lab-report status (`LabReport.status`). `PENDING` while a
+     * lab test has no report yet (its sample is not accepted at Accession); for
+     * a panel line, its least-advanced member test's status. Null for a line
+     * that never gets a report — a direct (free-text) item or a bill-only
+     * test/panel.
+     */
+    reportStatus: LabReportStatus | null;
+    /**
+     * A panel line's member tests, in panel order, each with its own report
+     * status (`PENDING` until that test's report exists). Empty for a test,
+     * direct or bill-only line, and for an old panel line that has a single
+     * combined report.
+     */
+    memberTests: Array<{ name: string; reportStatus: LabReportStatus }>;
   }>;
   billing: {
     /** The bill reference shown to the patient — the order code. */
