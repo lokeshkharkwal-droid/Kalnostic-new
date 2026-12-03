@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
+  AccountKind,
   AgeType,
   ExternalIdFormat,
   ExternalIdPurpose,
@@ -64,6 +65,7 @@ import {
   UmIdGenerationConflictException,
 } from './exceptions/patient.exceptions';
 import { isValidPhone, normalizePhone } from '../../common/utils/phone.util';
+import { patientSidePersons } from '../../common/utils/account-kind.util';
 import { calendarDayIn, dobFromAge } from '../../common/utils/age-dob.util';
 
 /**
@@ -464,9 +466,14 @@ export class PatientService {
     if (!isValidPhone(normalized)) {
       return { match: null };
     }
-    // A staff member's account is never offered as a patient identity (F3).
+    // A staff member's account is never offered as a patient identity (F3): only the
+    // patient side is searched, and a legacy both-flags account is left out.
     const person = await this.prisma.person.findFirst({
-      where: { phone: normalized, deletedAt: null, isStaff: false },
+      where: patientSidePersons({
+        phone: normalized,
+        deletedAt: null,
+        isStaff: false,
+      }),
     });
     if (!person) {
       return { match: null };
@@ -608,21 +615,22 @@ export class PatientService {
       ctx.legacyPatientId == null &&
       isValidPhone(normalized);
 
-    // Email is a Person-level global de-dup key (like phone): a given email may
-    // belong to exactly one person. Resolve who (if anyone) owns it so we can
-    // reject two DIFFERENT patients sharing an email, while still allowing the
-    // SAME person to reuse their own email across tenants. Family members /
-    // migrated rows are exempt (they legitimately share contact details).
+    // Email is a Person-level de-dup key among PATIENT accounts (like phone): a given
+    // email may belong to exactly one patient person. Resolve who (if anyone) owns it
+    // so we can reject two DIFFERENT patients sharing an email, while still allowing
+    // the SAME person to reuse their own email across tenants. A staff account with the
+    // same email is no clash (unique per account type). Family members / migrated rows
+    // are exempt (they legitimately share contact details).
     const emailGuarded = !ctx.isFamilyMember && ctx.legacyPatientId == null;
     const email = dto.email?.trim() || null;
     const personByEmail =
       emailGuarded && email
         ? await this.prisma.person.findFirst({
             // Letter case never makes an email "different" (G2): `Riya@x.com` is `riya@x.com`.
-            where: {
+            where: patientSidePersons({
               email: { equals: email, mode: 'insensitive' },
               deletedAt: null,
-            },
+            }),
             select: { id: true },
           })
         : null;
@@ -643,8 +651,10 @@ export class PatientService {
       }
       return { mode: 'none' };
     }
+    // Only PATIENT-side people are looked at: a staff member holding the same number is no
+    // clash and no link (phone is unique per account type, decided 2026-12-03).
     const existing = await this.prisma.person.findFirst({
-      where: { phone: normalized, deletedAt: null },
+      where: patientSidePersons({ phone: normalized, deletedAt: null }),
       select: { id: true, isStaff: true },
     });
     if (!existing) {
@@ -653,10 +663,10 @@ export class PatientService {
       if (personByEmail) {
         throw new PatientEmailConflictException(email ?? '');
       }
-      // No live identity holds the number, but a STAFF member may still hold it: a deleted staff
-      // identity, or a staff LOGIN whose identity has no phone. Same rule as a live staff
-      // identity (F3, 2026-11-30): she gets her own account WITHOUT that number, never a clash.
-      if (await this.isNumberHeldByStaff(normalized)) {
+      // No live patient identity holds the number, but a deleted legacy staff-AND-patient
+      // identity may still hold it (the unique index counts it on the patient side too). She
+      // gets her own account WITHOUT that number, never a clash (F3, 2026-11-30).
+      if (await this.isNumberHeldByStaffPatientAccount(normalized)) {
         return { mode: 'create', phone: null, phoneHeldBy: 'STAFF_ACCOUNT' };
       }
       return { mode: 'create', phone: normalized };
@@ -677,11 +687,12 @@ export class PatientService {
     if (localActive) {
       throw new PatientMobileConflictException(dto.mobile ?? '');
     }
-    // The number belongs to a STAFF member's account. Never attach a patient to it (decided
-    // 2026-11-30, F3): the staff login would open the patient's records in the portal. She gets
-    // her OWN separate account without that phone (a phone can belong to one account only), so
-    // she signs in by her email or a generated PTL- name, as unify and enable already do. An
-    // email that any account holds, the staff member's included, is refused as elsewhere.
+    // The number belongs to a legacy account that is BOTH staff and patient. Never attach a
+    // patient to it (decided 2026-11-30, F3): the staff login would open the patient's records
+    // in the portal. That account counts on the patient side too, so the number cannot be given
+    // to a second patient account: she gets her OWN separate account without that phone and
+    // signs in by her email or a generated PTL- name, as unify and enable already do. (A
+    // staff-ONLY account with the number never reaches here: it is not on the patient side.)
     if (existing.isStaff) {
       if (personByEmail) {
         throw new PatientEmailConflictException(email ?? '');
@@ -748,7 +759,7 @@ export class PatientService {
       if (!person || person.isStaff || person.phone) {
         return null; // she has her own phone on her account: nothing to explain
       }
-      return (await this.isNumberHeldByStaff(phone))
+      return (await this.isNumberHeldByStaffPatientAccount(phone))
         ? { status: 'blocked', reason: 'STAFF_ACCOUNT' }
         : null;
     } catch (e) {
@@ -799,32 +810,22 @@ export class PatientService {
   }
 
   /**
-   * Does a STAFF member hold this number, as an identity phone (a deleted staff identity
-   * included) or as a login phone whose identity has no phone? Used at registration when no live
-   * identity holds the number, so such a number is never handed to a patient's new identity.
+   * Does a legacy account that is BOTH staff and patient hold this number as its identity
+   * phone (a deleted one included)? Such an account counts on the patient side of the unique
+   * rule too, so the number cannot be handed to a patient's new identity. A staff-ONLY account
+   * is not a holder: phone is unique per account type, so a patient may share its number.
+   * Used at registration when no live patient identity holds the number.
    * @param normalized the 10-digit number
-   * @returns `true` when a staff member's identity or login holds it
+   * @returns `true` when a staff-and-patient identity holds it
    */
-  private async isNumberHeldByStaff(normalized: string): Promise<boolean> {
-    const byIdentity = await this.prisma.person.findFirst({
-      where: { phone: normalized, isStaff: true },
+  private async isNumberHeldByStaffPatientAccount(
+    normalized: string,
+  ): Promise<boolean> {
+    const holder = await this.prisma.person.findFirst({
+      where: { phone: normalized, isStaff: true, isPatient: true },
       select: { id: true },
     });
-    if (byIdentity) {
-      return true;
-    }
-    const login = await this.prisma.personCredentials.findFirst({
-      where: { phone: normalized },
-      select: { personId: true },
-    });
-    if (!login) {
-      return false;
-    }
-    const owner = await this.prisma.person.findFirst({
-      where: { id: login.personId, isStaff: true },
-      select: { id: true },
-    });
-    return !!owner;
+    return !!holder;
   }
 
   /**
@@ -1652,7 +1653,7 @@ export class PatientService {
       return;
     }
     const holder = await this.prisma.person.findFirst({
-      where: { phone: newPhone, deletedAt: null },
+      where: patientSidePersons({ phone: newPhone, deletedAt: null }),
       select: { id: true },
     });
     const other = await this.prisma.patient.findFirst({
@@ -1700,7 +1701,10 @@ export class PatientService {
       return;
     }
     const holder = await this.prisma.person.findFirst({
-      where: { email: { equals: email, mode: 'insensitive' }, deletedAt: null },
+      where: patientSidePersons({
+        email: { equals: email, mode: 'insensitive' },
+        deletedAt: null,
+      }),
       select: { id: true },
     });
     if (holder && holder.id !== existing.personId) {
@@ -1771,11 +1775,18 @@ export class PatientService {
               },
             }),
             tx.person.findFirst({
-              where: { email: sameEmail, id: { not: personId } },
+              where: patientSidePersons({
+                email: sameEmail,
+                id: { not: personId },
+              }),
               select: { id: true },
             }),
             tx.personCredentials.findFirst({
-              where: { email: sameEmail, personId: { not: personId } },
+              where: {
+                email: sameEmail,
+                personId: { not: personId },
+                accountKind: AccountKind.PATIENT,
+              },
               select: { id: true },
             }),
           ]);
@@ -1897,13 +1908,14 @@ export class PatientService {
   }
 
   /**
-   * Does ANOTHER person's account already hold this number? Checked inside the transaction of
+   * Does ANOTHER PATIENT account already hold this number? Checked inside the transaction of
    * {@link saveWithLoginNumber} (her account is already locked): the identity phone (`persons`,
-   * deleted ones included) and the login phone (`person_credentials`) of every account EXCEPT her
-   * own. So a staff member's number, another lab's patient's number and a deleted account's number
-   * all count, while a number her own account already holds does not (decided 2026-12-01). A
-   * holder is found in ANY spelling that ends with the 10 digits (`+91…`, `91…`, `0…`): older
-   * rows were stored that way (F2).
+   * deleted ones included) and the login phone (`person_credentials`) of every PATIENT-side
+   * account EXCEPT her own. So another lab's patient's number and a deleted patient account's
+   * number count, while a number her own account already holds does not (decided 2026-12-01).
+   * A staff member holding the same number is no holder: phone is unique per account type
+   * (decided 2026-12-03). A holder is found in ANY spelling that ends with the 10 digits
+   * (`+91…`, `91…`, `0…`): older rows were stored that way (F2).
    * @param tx the open tenant transaction
    * @param personId her platform identity (her own account is never a holder)
    * @param newPhone the new number, normalised to 10 digits
@@ -1918,11 +1930,18 @@ export class PatientService {
     // (`+91XXXXXXXXXX`, `91XXXXXXXXXX`, `0XXXXXXXXXX`), and those are the same number (F2).
     const [heldByPerson, heldByLogin] = await Promise.all([
       tx.person.findFirst({
-        where: { phone: { endsWith: newPhone }, id: { not: personId } },
+        where: patientSidePersons({
+          phone: { endsWith: newPhone },
+          id: { not: personId },
+        }),
         select: { id: true },
       }),
       tx.personCredentials.findFirst({
-        where: { phone: { endsWith: newPhone }, personId: { not: personId } },
+        where: {
+          phone: { endsWith: newPhone },
+          personId: { not: personId },
+          accountKind: AccountKind.PATIENT,
+        },
         select: { id: true },
       }),
     ]);

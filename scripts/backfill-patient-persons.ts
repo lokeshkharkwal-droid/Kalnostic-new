@@ -124,8 +124,10 @@ async function main(): Promise<void> {
       group.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
       const earliest = group[0]!;
 
-      let person = await prisma.person.findUnique({
-        where: { phone },
+      // Patient side only: phone is unique per account type (staff / patient), so a staff
+      // account holding the same number is not a person to attach a patient to.
+      let person = await prisma.person.findFirst({
+        where: { phone, isPatient: true },
         select: { id: true },
       });
       if (person) {

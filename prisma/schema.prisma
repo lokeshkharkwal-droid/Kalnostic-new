@@ -74,6 +74,12 @@ enum StaffStatus {
   INACTIVE
 }
 
+/// Which login a `PersonCredentials` row is (see `PersonCredentials.accountKind`).
+enum AccountKind {
+  STAFF
+  PATIENT
+}
+
 enum BranchType {
   DIAGNOSTIC
   RADIOLOGY
@@ -1052,9 +1058,17 @@ model Person {
   gender      Gender?
   bloodGroup  BloodGroup? @map("blood_group")
 
-  /// Phone/email are global de-duplication keys; locked after first use.
-  phone String? @unique
-  email String? @unique
+  /// Phone/email are de-duplication keys, unique PER ACCOUNT TYPE (not across both):
+  /// at most one staff-side person and at most one patient-side person may hold a given
+  /// number or email, so a staff member and a patient can share one. The uniqueness is
+  /// enforced by partial unique indexes (`persons_phone_staff_key` / `persons_phone_patient_key`,
+  /// and the same pair for email) that Prisma cannot express: they live in the migration
+  /// `20261203120000_split_phone_email_uniqueness_by_account_kind` and in `prisma/rls.sql`.
+  /// Staff side = `is_staff OR NOT is_patient`; patient side = `is_patient`.
+  /// (A legacy person with BOTH flags counts on both sides.) Always filter a phone/email
+  /// lookup by account type (`src/common/utils/account-kind.util.ts`). Locked after first use.
+  phone String?
+  email String?
 
   address  Json?
   photoUrl String? @map("photo_url")
@@ -1110,6 +1124,10 @@ model Person {
 
   @@index([ownerTenantId])
   @@index([deletedAt])
+  // Plain lookup indexes: the unique rule is now two partial indexes (see above), which the
+  // planner cannot use for an unfiltered `WHERE phone = $1`.
+  @@index([phone])
+  @@index([email])
   @@map("persons")
 }
 
@@ -1118,9 +1136,16 @@ model PersonCredentials {
   id       String @id @default(uuid())
   personId String @unique @map("person_id")
 
+  /// Which login this row is: a STAFF (business) login or a PATIENT (portal) login. One row
+  /// per person, so a person that is both staff and patient (legacy) is STAFF. Phone and
+  /// email are unique PER KIND (partial unique indexes, see the note on `Person.phone`), so a
+  /// staff login and a patient login may share a number or email. Login lookups prefer the
+  /// matching kind (`auth.service.ts`, `patient-auth.service.ts`).
+  accountKind AccountKind @map("account_kind")
+
   // Login identifiers (precedence: phone → email → system_username)
-  phone                     String? @unique
-  email                     String? @unique
+  phone                     String?
+  email                     String?
   systemUsername            String? @unique @map("system_username")
   isSystemGeneratedUsername Boolean @default(false) @map("is_system_generated_username")
 
@@ -1139,6 +1164,8 @@ model PersonCredentials {
   updatedAt DateTime  @updatedAt @map("updated_at")
   deletedAt DateTime? @map("deleted_at")
 
+  @@index([phone])
+  @@index([email])
   @@map("person_credentials")
 }
 

@@ -10,7 +10,7 @@
  * number is valid and her record really holds it; she is not a staff account and her account is
  * live; her account holds an old number; no second record of that lab shares her account; her
  * first name is the same on every record she has; no record holds a third number; and NO other
- * account (staff and deleted ones included) or login holds the new number. A row that passes is
+ * PATIENT account (a deleted one included) or patient login holds the new number (a staff account or staff login with the same number is no holder: phone is unique per account type). A row that passes is
  * changed in ONE transaction: her account's phone and her login's phone move together, by
  * conditional writes. A login that has no phone (an email or PTL- login) is left as it is.
  *

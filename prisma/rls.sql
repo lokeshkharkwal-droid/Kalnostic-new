@@ -1864,6 +1864,32 @@ CREATE POLICY qr_code_scan_settings_tenant_isolation ON qr_code_scan_settings
 -- they sit above the tenant boundary. (The test_groups / equipment /
 -- support_infos partial unique indexes above are added for correctness, not RLS.)
 --
+-- Phone and email are unique PER ACCOUNT TYPE, not globally: no two staff accounts share
+-- one, no two patient accounts share one, but a staff account and a patient account may
+-- (migration 20261203120000_split_phone_email_uniqueness_by_account_kind). Prisma can't
+-- express partial unique indexes, so they live here. Same-named plain `@@index([phone])` /
+-- `@@index([email])` in schema.prisma serve the unfiltered lookups.
+--   persons:            staff side = is_staff OR NOT is_patient, patient side = is_patient
+--                       (a legacy person with both flags blocks the number for both types)
+--   person_credentials: `account_kind` (one login row per person; both flags => STAFF)
+-- Soft-deleted rows deliberately keep holding their number (no `deleted_at` condition).
+CREATE UNIQUE INDEX IF NOT EXISTS persons_phone_staff_key
+  ON persons (phone) WHERE (is_staff OR NOT is_patient);
+CREATE UNIQUE INDEX IF NOT EXISTS persons_phone_patient_key
+  ON persons (phone) WHERE is_patient;
+CREATE UNIQUE INDEX IF NOT EXISTS persons_email_staff_key
+  ON persons (email) WHERE (is_staff OR NOT is_patient);
+CREATE UNIQUE INDEX IF NOT EXISTS persons_email_patient_key
+  ON persons (email) WHERE is_patient;
+CREATE UNIQUE INDEX IF NOT EXISTS person_credentials_phone_staff_key
+  ON person_credentials (phone) WHERE account_kind = 'STAFF';
+CREATE UNIQUE INDEX IF NOT EXISTS person_credentials_phone_patient_key
+  ON person_credentials (phone) WHERE account_kind = 'PATIENT';
+CREATE UNIQUE INDEX IF NOT EXISTS person_credentials_email_staff_key
+  ON person_credentials (email) WHERE account_kind = 'STAFF';
+CREATE UNIQUE INDEX IF NOT EXISTS person_credentials_email_patient_key
+  ON person_credentials (email) WHERE account_kind = 'PATIENT';
+--
 -- NOTE on Person.aadhaar_number / pan_number: no unique index. Aadhaar is stored
 -- encrypted (AES-256-GCM with a random IV → identical inputs yield different
 -- ciphertext), so a uniqueness index would be meaningless; the v2.0 spec requires

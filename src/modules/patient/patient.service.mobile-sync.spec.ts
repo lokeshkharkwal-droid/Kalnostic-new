@@ -201,15 +201,23 @@ describe('PatientService.update — mobile change and the login number', () => {
       expect(result.loginNumber).toEqual({ status: 'not_applicable' });
     });
 
-    it('checks the new number against other identities (deleted ones included) and other logins', async () => {
+    it('checks the new number against other PATIENT identities (deleted ones included) and other patient logins', async () => {
       await edit(NEW);
 
       expect(tx.person.findFirst).toHaveBeenCalledWith({
-        where: { phone: { endsWith: NEW }, id: { not: PERSON } },
+        where: {
+          phone: { endsWith: NEW },
+          id: { not: PERSON },
+          isPatient: true,
+        },
         select: { id: true },
       });
       expect(tx.personCredentials.findFirst).toHaveBeenCalledWith({
-        where: { phone: { endsWith: NEW }, personId: { not: PERSON } },
+        where: {
+          phone: { endsWith: NEW },
+          personId: { not: PERSON },
+          accountKind: 'PATIENT',
+        },
         select: { id: true },
       });
       expect(tx.patient.count).toHaveBeenCalledWith({
@@ -471,11 +479,19 @@ describe('PatientService.update — mobile change and the login number', () => {
       await edit('+91 91234 56789');
 
       expect(tx.person.findFirst).toHaveBeenCalledWith({
-        where: { phone: { endsWith: NEW }, id: { not: PERSON } },
+        where: {
+          phone: { endsWith: NEW },
+          id: { not: PERSON },
+          isPatient: true,
+        },
         select: { id: true },
       });
       expect(tx.personCredentials.findFirst).toHaveBeenCalledWith({
-        where: { phone: { endsWith: NEW }, personId: { not: PERSON } },
+        where: {
+          phone: { endsWith: NEW },
+          personId: { not: PERSON },
+          accountKind: 'PATIENT',
+        },
         select: { id: true },
       });
     });

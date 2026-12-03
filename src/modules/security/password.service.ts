@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
-import { randomInt } from 'crypto';
+import { randomBytes, randomInt } from 'crypto';
 
 /**
  * Password generation, hashing, and policy validation (ported from
@@ -20,6 +20,9 @@ export class PasswordService {
   private readonly DIGITS = '23456789';
 
   private readonly rounds: number;
+
+  /** A hash of a random password, made once and only ever compared against (see {@link verifyDummy}). */
+  private dummyHash: Promise<string> | null = null;
 
   constructor(private readonly config: ConfigService) {
     this.rounds = this.config.get<number>('BCRYPT_ROUNDS', 12);
@@ -56,6 +59,20 @@ export class PasswordService {
    */
   async verify(plainText: string, hash: string): Promise<boolean> {
     return bcrypt.compare(plainText, hash);
+  }
+
+  /**
+   * Do the same bcrypt work as a real password check when NO login matched what was typed, so
+   * "no such login" takes as long as "wrong password" and the two cannot be told apart by time.
+   * The result is thrown away. The hash is made once, at the configured cost.
+   * @param plainText the password that was typed
+   */
+  async verifyDummy(plainText: string): Promise<void> {
+    this.dummyHash ??= bcrypt.hash(
+      randomBytes(24).toString('hex'),
+      this.rounds,
+    );
+    await bcrypt.compare(plainText, await this.dummyHash);
   }
 
   /**

@@ -1,22 +1,24 @@
-import { UserType } from '@prisma/client';
+import { Prisma, UserType } from '@prisma/client';
 import { UsersService } from './users.service';
 import {
   PersonAlreadyStaffException,
   PersonEmailTakenException,
+  PersonPhoneTakenException,
 } from './exceptions/users.exceptions';
 import type { CreateUserDto } from './dto/create-user.dto';
 import type { CreateQuickStaffDto } from './dto/create-quick-staff.dto';
 
 /**
- * Creating a staff user whose phone already belongs to a person:
- *  - a PATIENT-only person is never reused (she would share one login with the staff
- *    member: the staff password would replace hers and open her patient portal). The
- *    staff member gets a separate person with NO phone, and the patient's person and
- *    login are left exactly as they were;
+ * Creating a staff user whose phone or email already belongs to someone. Phone and email are
+ * unique PER ACCOUNT TYPE (decided 2026-12-03), so:
+ *  - a PATIENT who holds the same phone or email is no clash: the staff member gets their own
+ *    person AND login with the phone and email, and the patient's person and login are left
+ *    exactly as they were (a patient and a staff member never share one person);
  *  - staff of another lab (not a patient) are still reused;
  *  - a person already staff in this lab is still refused;
- *  - the patient's own email is refused, never copied.
- * Prisma is a small in-memory fake covering only the calls these paths make.
+ *  - another STAFF person holding the email is refused.
+ * Prisma is a small in-memory fake covering only the calls these paths make. Its `findFirst`
+ * honours the staff-side filter (`is_staff OR NOT is_patient`) the service sends.
  */
 const TENANT = 'lab-a';
 
@@ -30,6 +32,7 @@ interface PersonRow {
 }
 interface CredRow {
   personId: string;
+  accountKind?: string;
   phone: string | null;
   email: string | null;
   systemUsername: string;
@@ -37,10 +40,40 @@ interface CredRow {
   isTempPassword: boolean;
 }
 
+type PersonWhere = {
+  phone?: string;
+  email?: string;
+  isPatient?: boolean;
+  OR?: Array<Partial<PersonRow>>;
+};
+
+/** What the fake database does for a person lookup: same rules as the real filters. */
+function personMatches(p: PersonRow, where: PersonWhere): boolean {
+  const byKey =
+    (where.phone !== undefined && p.phone === where.phone) ||
+    (where.email !== undefined && p.email === where.email);
+  if (!byKey) return false;
+  if (where.isPatient !== undefined && p.isPatient !== where.isPatient) {
+    return false;
+  }
+  if (
+    where.OR &&
+    !where.OR.some((clause) =>
+      Object.entries(clause).every(
+        ([k, v]) => (p as unknown as Record<string, unknown>)[k] === v,
+      ),
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function makeService(opts: {
   persons: PersonRow[];
   creds?: CredRow[];
   staffOf?: Array<{ tenantId: string; personId: string }>;
+  txError?: unknown;
 }) {
   const persons = opts.persons;
   const creds = opts.creds ?? [];
@@ -116,14 +149,8 @@ function makeService(opts: {
 
   const prisma = {
     person: {
-      findFirst: ({ where }: { where: { phone?: string; email?: string } }) =>
-        Promise.resolve(
-          persons.find(
-            (p) =>
-              (where.phone !== undefined && p.phone === where.phone) ||
-              (where.email !== undefined && p.email === where.email),
-          ) ?? null,
-        ),
+      findFirst: ({ where }: { where: PersonWhere }) =>
+        Promise.resolve(persons.find((p) => personMatches(p, where)) ?? null),
     },
     tenantStaffMembership: {
       findFirst: ({
@@ -139,7 +166,11 @@ function makeService(opts: {
         ),
     },
     personCredentials: { findFirst: () => Promise.resolve(null) },
-    withTenant: (_t: string, fn: (t: typeof tx) => unknown) => fn(tx),
+    withTenant: (_t: string, fn: (t: typeof tx) => unknown) =>
+      opts.txError
+        ? // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- the test throws a Prisma-shaped plain object
+          Promise.reject(opts.txError)
+        : fn(tx),
   };
 
   const service = new UsersService(
@@ -172,6 +203,7 @@ const patientPerson = (over: Partial<PersonRow> = {}): PersonRow => ({
 });
 const patientLogin = (): CredRow => ({
   personId: 'patient-person',
+  accountKind: 'PATIENT',
   phone: '9866666666',
   email: 'neha@example.test',
   systemUsername: 'PTL-1',
@@ -190,8 +222,16 @@ const dto = (over: Partial<CreateUserDto> = {}): CreateUserDto => ({
   ...over,
 });
 
-describe('createUser: phone already held by a person', () => {
-  it('a PATIENT-only person is not reused: staff get a separate person with no phone', async () => {
+/** A Prisma unique-violation error naming the index that clashed. */
+const uniqueViolation = (index: string) =>
+  new Prisma.PrismaClientKnownRequestError('unique', {
+    code: 'P2002',
+    clientVersion: 'test',
+    meta: { target: [index] },
+  });
+
+describe('createUser: phone already held by a patient (per-type uniqueness)', () => {
+  it('staff get their OWN person that keeps the phone, next to the patient', async () => {
     const t = makeService({
       persons: [patientPerson()],
       creds: [patientLogin()],
@@ -199,10 +239,23 @@ describe('createUser: phone already held by a person', () => {
     const res = await t.service.createUser(TENANT, dto(), 'admin');
 
     expect(res.person.id).not.toBe('patient-person');
-    expect(res.person.phone).toBeNull();
+    expect(res.person.phone).toBe('9866666666');
     expect(res.person.isStaff).toBe(true);
     expect(res.person.isPatient).toBe(false);
-    expect(t.creds.find((c) => c.personId === res.person.id)?.phone).toBeNull();
+    expect(t.creds.find((c) => c.personId === res.person.id)?.phone).toBe(
+      '9866666666',
+    );
+  });
+
+  it('the new staff login is a STAFF login (accountKind)', async () => {
+    const t = makeService({
+      persons: [patientPerson()],
+      creds: [patientLogin()],
+    });
+    const res = await t.service.createUser(TENANT, dto(), 'admin');
+    expect(t.creds.find((c) => c.personId === res.person.id)).toMatchObject({
+      accountKind: 'STAFF',
+    });
   });
 
   it("leaves the patient's person and login exactly as they were", async () => {
@@ -239,15 +292,40 @@ describe('createUser: phone already held by a person', () => {
     expect(staffLogin.email).toBe('staff@example.test');
   });
 
-  it("the patient's own email is refused, not copied", async () => {
+  it("the patient's own email is no longer a clash: staff may use the same email", async () => {
     const t = makeService({
       persons: [patientPerson()],
       creds: [patientLogin()],
     });
+    const res = await t.service.createUser(
+      TENANT,
+      dto({ email: 'neha@example.test' }),
+      'admin',
+    );
+    expect(res.person.id).not.toBe('patient-person');
+    expect(res.person.email).toBe('neha@example.test');
+    expect(t.creds.find((c) => c.personId === res.person.id)?.email).toBe(
+      'neha@example.test',
+    );
+    // the patient keeps hers untouched
+    expect(t.persons.find((p) => p.id === 'patient-person')?.email).toBe(
+      'neha@example.test',
+    );
+  });
+
+  it('another STAFF person holding the email is still refused', async () => {
+    const otherStaff = patientPerson({
+      id: 'other-staff',
+      phone: '9800000001',
+      email: 'staff@example.test',
+      isPatient: false,
+      isStaff: true,
+    });
+    const t = makeService({ persons: [otherStaff] });
     await expect(
       t.service.createUser(
         TENANT,
-        dto({ email: 'neha@example.test' }),
+        dto({ mobileNumber: '9877777777', email: 'staff@example.test' }),
         'admin',
       ),
     ).rejects.toBeInstanceOf(PersonEmailTakenException);
@@ -311,6 +389,46 @@ describe('createUser: phone already held by a person', () => {
   });
 });
 
+describe('createUser: a clash the up-front checks cannot see', () => {
+  it('a unique violation on the phone index is a typed 409, not a raw 500', async () => {
+    const t = makeService({
+      persons: [],
+      txError: uniqueViolation('persons_phone_staff_key'),
+    });
+    await expect(
+      t.service.createUser(TENANT, dto(), 'admin'),
+    ).rejects.toBeInstanceOf(PersonPhoneTakenException);
+  });
+
+  it('a unique violation on a login phone index is the same typed 409', async () => {
+    const t = makeService({
+      persons: [],
+      txError: uniqueViolation('person_credentials_phone_staff_key'),
+    });
+    await expect(
+      t.service.createUser(TENANT, dto(), 'admin'),
+    ).rejects.toBeInstanceOf(PersonPhoneTakenException);
+  });
+
+  it('a unique violation on the email index is a typed email 409', async () => {
+    const t = makeService({
+      persons: [],
+      txError: uniqueViolation('persons_email_staff_key'),
+    });
+    await expect(
+      t.service.createUser(TENANT, dto(), 'admin'),
+    ).rejects.toBeInstanceOf(PersonEmailTakenException);
+  });
+
+  it('any other error is rethrown unchanged', async () => {
+    const boom = new Error('db down');
+    const t = makeService({ persons: [], txError: boom });
+    await expect(t.service.createUser(TENANT, dto(), 'admin')).rejects.toBe(
+      boom,
+    );
+  });
+});
+
 describe('createQuickStaff: phone already held by a patient', () => {
   const quick = (
     over: Partial<CreateQuickStaffDto> = {},
@@ -322,7 +440,7 @@ describe('createQuickStaff: phone already held by a patient', () => {
     ...over,
   });
 
-  it('creates a separate staff person with no phone and leaves the patient alone', async () => {
+  it('creates a separate staff person that keeps the phone and leaves the patient alone', async () => {
     const t = makeService({
       persons: [patientPerson()],
       creds: [patientLogin()],
@@ -337,11 +455,14 @@ describe('createQuickStaff: phone already held by a patient', () => {
     expect(res.id).not.toBe('patient-person');
     const staff = t.persons.find((p) => p.id === res.id)!;
     expect(staff).toMatchObject({
-      phone: null,
+      phone: '9866666666',
       isStaff: true,
       isPatient: false,
     });
-    expect(t.creds.find((c) => c.personId === res.id)?.phone).toBeNull();
+    expect(t.creds.find((c) => c.personId === res.id)).toMatchObject({
+      phone: '9866666666',
+      accountKind: 'STAFF',
+    });
     expect(t.credUpdates).toEqual([]);
     expect(t.creds.find((c) => c.personId === 'patient-person')).toEqual(
       patientLogin(),
