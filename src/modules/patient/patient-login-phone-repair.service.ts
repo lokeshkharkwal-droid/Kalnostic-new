@@ -143,8 +143,8 @@ export type RepairDecision =
  * @param f the facts about her account, login and ALL her records
  * @param confirmed the number a person confirmed (any format)
  * @param confirmingPatientId the record the approval came from
- * @param numberHeldElsewhere true when ANOTHER account, a staff or deleted one included, or
- *   another login already holds the confirmed number
+ * @param numberHeldElsewhere true when ANOTHER patient account (a deleted one included) or
+ *   another patient login already holds the confirmed number (a staff account is no holder)
  */
 export function decideRepair(
   f: AccountFacts,
@@ -510,8 +510,10 @@ export class PatientLoginPhoneRepairService {
       personActive: person.isActive,
       records,
     };
-    // Any holder counts: another live, staff or DELETED account, or another login. The numbers
-    // are compared in their normalised form so an old, unnormalised row is still found.
+    // Any PATIENT-side holder counts: another live or DELETED patient account, or another
+    // patient login. A staff account with the same number is no holder (phone is unique per
+    // account type). The numbers are compared in their normalised form so an old, unnormalised
+    // row is still found.
     const held = isValidPhone(n)
       ? await this.numberHeldElsewhere(personId, n)
       : false;
@@ -572,7 +574,11 @@ export class PatientLoginPhoneRepairService {
     return entry;
   }
 
-  /** Is the number held by an account other than hers, or by another login? Normalised compare. */
+  /**
+   * Is the number held by a PATIENT account other than hers, or by another patient login?
+   * Normalised compare. Staff accounts and staff logins are not holders (phone is unique per
+   * account type).
+   */
   private async numberHeldElsewhere(
     personId: string,
     n: string,
@@ -581,11 +587,13 @@ export class PatientLoginPhoneRepairService {
       this.prisma.$queryRaw<Array<{ id: string }>>`
         SELECT "id" FROM "persons"
          WHERE "id" <> ${personId}
+           AND "is_patient"
            AND right(regexp_replace(coalesce("phone", ''), '\\D', '', 'g'), 10) = ${n}
          LIMIT 1`,
       this.prisma.$queryRaw<Array<{ id: string }>>`
         SELECT "id" FROM "person_credentials"
          WHERE "person_id" <> ${personId}
+           AND "account_kind" = 'PATIENT'::"AccountKind"
            AND right(regexp_replace(coalesce("phone", ''), '\\D', '', 'g'), 10) = ${n}
          LIMIT 1`,
     ]);

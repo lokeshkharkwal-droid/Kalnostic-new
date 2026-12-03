@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
+  AccountKind,
   AuthRole,
   Branch,
   Gender,
@@ -17,6 +18,7 @@ import { mkdir, writeFile } from 'fs/promises';
 import { extname, join } from 'path';
 import { PrismaService } from '../../prisma/prisma.service';
 import { normalizePhone } from '../../common/utils/phone.util';
+import { staffSidePersons } from '../../common/utils/account-kind.util';
 import { PasswordService } from '../security/password.service';
 import { UsernameGeneratorService } from '../security/username-generator.service';
 import { EncryptionService } from '../security/encryption.service';
@@ -755,116 +757,120 @@ export class UsersService {
       ? this.isTenantLevelRole(primaryRole)
       : false;
 
-    const result = await this.prisma.withTenant(tenantId, async (tx) => {
-      const tenant = await tx.tenant.update({
-        where: { id: tenantId },
-        data: { staffCounter: { increment: 1 } },
-        select: { staffCounter: true },
-      });
-      const userCode = `USR-${String(tenant.staffCounter).padStart(5, '0')}`;
+    const result = await this.prisma
+      .withTenant(tenantId, async (tx) => {
+        const tenant = await tx.tenant.update({
+          where: { id: tenantId },
+          data: { staffCounter: { increment: 1 } },
+          select: { staffCounter: true },
+        });
+        const userCode = `USR-${String(tenant.staffCounter).padStart(5, '0')}`;
 
-      // Reuse the existing person (flag it staff, keep its identity intact) or
-      // create a fresh one. Reuse is how "patient first, then staff with the same
-      // phone" is supported without a duplicate-phone conflict.
-      const person =
-        personLink.mode === 'reuse'
-          ? await tx.person.update({
-              where: { id: personLink.personId },
-              data: { isStaff: true },
-            })
-          : await tx.person.create({
+        // Reuse the existing person (flag it staff, keep its identity intact) or
+        // create a fresh one. Reuse is how "patient first, then staff with the same
+        // phone" is supported without a duplicate-phone conflict.
+        const person =
+          personLink.mode === 'reuse'
+            ? await tx.person.update({
+                where: { id: personLink.personId },
+                data: { isStaff: true },
+              })
+            : await tx.person.create({
+                data: {
+                  platformMrn: this.generatePlatformMrn(),
+                  firstName: dto.employeeName,
+                  lastName: null,
+                  dateOfBirth: new Date(dto.dateOfBirth),
+                  gender: dto.gender,
+                  bloodGroup: dto.bloodGroup ?? null,
+                  phone: personLink.phone,
+                  email: dto.email,
+                  address: (dto.address ??
+                    Prisma.JsonNull) as Prisma.InputJsonValue,
+                  nationality: dto.nationality ?? 'Indian',
+                  fatherName: dto.fatherName ?? null,
+                  motherName: dto.motherName ?? null,
+                  aadhaarNumber: aadhaarEnc,
+                  panNumber: dto.panNumber ?? null,
+                  emergencyContactName: dto.emergencyContactName ?? null,
+                  emergencyContactNumber: dto.emergencyContactNumber ?? null,
+                  ownerTenantId: tenantId,
+                  isPatient: false,
+                  isStaff: true,
+                  isActive: true,
+                },
+              });
+
+        // Reserve the email on the shared identity when it has none yet, so email
+        // stays a global de-dup key across patient + staff for the same person.
+        if (personLink.mode === 'reuse' && dto.email) {
+          await tx.person.updateMany({
+            where: { id: person.id, email: null },
+            data: { email: dto.email },
+          });
+        }
+
+        await this.upsertStaffCredentials(tx, person.id, {
+          phone:
+            personLink.mode === 'create' ? personLink.phone : dto.mobileNumber,
+          email: dto.email,
+          username: dto.username,
+          passwordHash,
+          isTempPassword: false,
+          isSystemGeneratedUsername: false,
+        });
+
+        const membership = await tx.tenantStaffMembership.create({
+          data: {
+            tenantId,
+            personId: person.id,
+            userCode,
+            userType: dto.userType,
+            authRoleId: primaryRole?.id ?? null,
+            status,
+          },
+        });
+
+        if (prepared.length > 0) {
+          for (const a of prepared) {
+            await tx.userBranchProfile.create({
               data: {
-                platformMrn: this.generatePlatformMrn(),
-                firstName: dto.employeeName,
-                lastName: null,
-                dateOfBirth: new Date(dto.dateOfBirth),
-                gender: dto.gender,
-                bloodGroup: dto.bloodGroup ?? null,
-                phone: personLink.phone,
-                email: dto.email,
-                address: (dto.address ??
-                  Prisma.JsonNull) as Prisma.InputJsonValue,
-                nationality: dto.nationality ?? 'Indian',
-                fatherName: dto.fatherName ?? null,
-                motherName: dto.motherName ?? null,
-                aadhaarNumber: aadhaarEnc,
-                panNumber: dto.panNumber ?? null,
-                emergencyContactName: dto.emergencyContactName ?? null,
-                emergencyContactNumber: dto.emergencyContactNumber ?? null,
-                ownerTenantId: tenantId,
-                isPatient: false,
-                isStaff: true,
+                tenantId,
+                personId: person.id,
+                branchId: a.branchId,
+                authRoleId: a.authRoleId,
+                branchStatus: a.branchStatus,
+                defaultModuleId: a.defaultModuleId,
+                enabledModules: a.enabledModules,
+                isDefault: a.isDefault,
                 isActive: true,
+                assignedAt: new Date(),
+                assignedBy: createdBy,
               },
             });
-
-      // Reserve the email on the shared identity when it has none yet, so email
-      // stays a global de-dup key across patient + staff for the same person.
-      if (personLink.mode === 'reuse' && dto.email) {
-        await tx.person.updateMany({
-          where: { id: person.id, email: null },
-          data: { email: dto.email },
-        });
-      }
-
-      await this.upsertStaffCredentials(tx, person.id, {
-        phone:
-          personLink.mode === 'create' ? personLink.phone : dto.mobileNumber,
-        email: dto.email,
-        username: dto.username,
-        passwordHash,
-        isTempPassword: false,
-        isSystemGeneratedUsername: false,
-      });
-
-      const membership = await tx.tenantStaffMembership.create({
-        data: {
-          tenantId,
-          personId: person.id,
-          userCode,
-          userType: dto.userType,
-          authRoleId: primaryRole?.id ?? null,
-          status,
-        },
-      });
-
-      if (prepared.length > 0) {
-        for (const a of prepared) {
+          }
+        } else if (isTenantLevelRole && primaryRole) {
+          // Tenant-level role with no branch list: create the tenant-level profile
+          // so the auth/JWT path has a profile to land on.
           await tx.userBranchProfile.create({
             data: {
               tenantId,
               personId: person.id,
-              branchId: a.branchId,
-              authRoleId: a.authRoleId,
-              branchStatus: a.branchStatus,
-              defaultModuleId: a.defaultModuleId,
-              enabledModules: a.enabledModules,
-              isDefault: a.isDefault,
+              branchId: null,
+              authRoleId: primaryRole.id,
+              isDefault: true,
               isActive: true,
               assignedAt: new Date(),
               assignedBy: createdBy,
             },
           });
         }
-      } else if (isTenantLevelRole && primaryRole) {
-        // Tenant-level role with no branch list: create the tenant-level profile
-        // so the auth/JWT path has a profile to land on.
-        await tx.userBranchProfile.create({
-          data: {
-            tenantId,
-            personId: person.id,
-            branchId: null,
-            authRoleId: primaryRole.id,
-            isDefault: true,
-            isActive: true,
-            assignedAt: new Date(),
-            assignedBy: createdBy,
-          },
-        });
-      }
 
-      return { person, membership, userCode };
-    });
+        return { person, membership, userCode };
+      })
+      .catch((e: unknown) =>
+        this.rethrowIdentityConflict(e, dto.mobileNumber, dto.email),
+      );
 
     await this.eventEmitter.emitAsync('users.user.created', {
       personId: result.person.id,
@@ -941,90 +947,94 @@ export class UsersService {
       this.passwordService.generateTempPassword(),
     );
 
-    const person = await this.prisma.withTenant(tenantId, async (tx) => {
-      const tenant = await tx.tenant.update({
-        where: { id: tenantId },
-        data: { staffCounter: { increment: 1 } },
-        select: { staffCounter: true },
-      });
-      const userCode = `USR-${String(tenant.staffCounter).padStart(5, '0')}`;
-
-      // Reuse the existing person (flag it staff, keep its identity) or create one.
-      const created =
-        personLink.mode === 'reuse'
-          ? await tx.person.update({
-              where: { id: personLink.personId },
-              data: { isStaff: true },
-            })
-          : await tx.person.create({
-              data: {
-                platformMrn: this.generatePlatformMrn(),
-                firstName: firstName ?? dto.name.trim(),
-                lastName,
-                dateOfBirth: new Date('1990-01-01'),
-                gender: Gender.PREFER_NOT_TO_SAY,
-                phone: personLink.phone,
-                email: dto.email ?? null,
-                nationality: 'Indian',
-                ownerTenantId: tenantId,
-                isPatient: false,
-                isStaff: true,
-                isActive: true,
-              },
-            });
-
-      // Reserve the email on the shared identity when it has none yet (see createUser).
-      if (personLink.mode === 'reuse' && dto.email) {
-        await tx.person.updateMany({
-          where: { id: created.id, email: null },
-          data: { email: dto.email },
+    const person = await this.prisma
+      .withTenant(tenantId, async (tx) => {
+        const tenant = await tx.tenant.update({
+          where: { id: tenantId },
+          data: { staffCounter: { increment: 1 } },
+          select: { staffCounter: true },
         });
-      }
+        const userCode = `USR-${String(tenant.staffCounter).padStart(5, '0')}`;
 
-      await this.upsertStaffCredentials(tx, created.id, {
-        phone:
-          personLink.mode === 'create'
-            ? personLink.phone
-            : (dto.mobileNumber ?? null),
-        email: dto.email ?? null,
-        username,
-        passwordHash,
-        isTempPassword: true,
-        isSystemGeneratedUsername: true,
-      });
+        // Reuse the existing person (flag it staff, keep its identity) or create one.
+        const created =
+          personLink.mode === 'reuse'
+            ? await tx.person.update({
+                where: { id: personLink.personId },
+                data: { isStaff: true },
+              })
+            : await tx.person.create({
+                data: {
+                  platformMrn: this.generatePlatformMrn(),
+                  firstName: firstName ?? dto.name.trim(),
+                  lastName,
+                  dateOfBirth: new Date('1990-01-01'),
+                  gender: Gender.PREFER_NOT_TO_SAY,
+                  phone: personLink.phone,
+                  email: dto.email ?? null,
+                  nationality: 'Indian',
+                  ownerTenantId: tenantId,
+                  isPatient: false,
+                  isStaff: true,
+                  isActive: true,
+                },
+              });
 
-      await tx.tenantStaffMembership.create({
-        data: {
-          tenantId,
-          personId: created.id,
-          userCode,
-          userType: UserType.INTERNAL,
-          authRoleId: role.id,
-          status: StaffStatus.ACTIVE,
-        },
-      });
+        // Reserve the email on the shared identity when it has none yet (see createUser).
+        if (personLink.mode === 'reuse' && dto.email) {
+          await tx.person.updateMany({
+            where: { id: created.id, email: null },
+            data: { email: dto.email },
+          });
+        }
 
-      await tx.userBranchProfile.create({
-        data: {
-          tenantId,
-          personId: created.id,
-          branchId,
-          authRoleId: role.id,
-          branchStatus: StaffStatus.ACTIVE,
-          enabledModules,
-          defaultModuleId: this.defaultQuickLandingModule(
-            dto.role,
+        await this.upsertStaffCredentials(tx, created.id, {
+          phone:
+            personLink.mode === 'create'
+              ? personLink.phone
+              : (dto.mobileNumber ?? null),
+          email: dto.email ?? null,
+          username,
+          passwordHash,
+          isTempPassword: true,
+          isSystemGeneratedUsername: true,
+        });
+
+        await tx.tenantStaffMembership.create({
+          data: {
+            tenantId,
+            personId: created.id,
+            userCode,
+            userType: UserType.INTERNAL,
+            authRoleId: role.id,
+            status: StaffStatus.ACTIVE,
+          },
+        });
+
+        await tx.userBranchProfile.create({
+          data: {
+            tenantId,
+            personId: created.id,
+            branchId,
+            authRoleId: role.id,
+            branchStatus: StaffStatus.ACTIVE,
             enabledModules,
-          ),
-          isDefault: true,
-          isActive: true,
-          assignedAt: new Date(),
-          assignedBy: createdBy,
-        },
-      });
+            defaultModuleId: this.defaultQuickLandingModule(
+              dto.role,
+              enabledModules,
+            ),
+            isDefault: true,
+            isActive: true,
+            assignedAt: new Date(),
+            assignedBy: createdBy,
+          },
+        });
 
-      return created;
-    });
+        return created;
+      })
+      .catch((e: unknown) =>
+        this.rethrowIdentityConflict(e, dto.mobileNumber, dto.email),
+      );
 
     await this.eventEmitter.emitAsync('users.user.created', {
       personId: person.id,
@@ -1141,30 +1151,34 @@ export class UsersService {
       ? await this.passwordService.hash(dto.password)
       : null;
 
-    const updated = await this.prisma.withTenant(tenantId, async (tx) => {
-      const updatedPerson = await tx.person.update({
-        where: { id: personId },
-        data,
-      });
-      if (passwordHash) {
-        await tx.personCredentials.update({
-          where: { personId },
-          data: { passwordHash, isTempPassword: false },
+    const updated = await this.prisma
+      .withTenant(tenantId, async (tx) => {
+        const updatedPerson = await tx.person.update({
+          where: { id: personId },
+          data,
         });
-      }
-      const membershipData: Prisma.TenantStaffMembershipUpdateInput = {};
-      if (dto.userType !== undefined) membershipData.userType = dto.userType;
-      if (dto.status !== undefined) membershipData.status = dto.status;
-      // Primary role is informational only — never propagated to branch profiles.
-      if (newPrimaryRole) {
-        membershipData.authRole = { connect: { id: newPrimaryRole.id } };
-      }
-      const updatedMembership = await tx.tenantStaffMembership.update({
-        where: { id: membership.id },
-        data: membershipData,
-      });
-      return { person: updatedPerson, membership: updatedMembership };
-    });
+        if (passwordHash) {
+          await tx.personCredentials.update({
+            where: { personId },
+            data: { passwordHash, isTempPassword: false },
+          });
+        }
+        const membershipData: Prisma.TenantStaffMembershipUpdateInput = {};
+        if (dto.userType !== undefined) membershipData.userType = dto.userType;
+        if (dto.status !== undefined) membershipData.status = dto.status;
+        // Primary role is informational only — never propagated to branch profiles.
+        if (newPrimaryRole) {
+          membershipData.authRole = { connect: { id: newPrimaryRole.id } };
+        }
+        const updatedMembership = await tx.tenantStaffMembership.update({
+          where: { id: membership.id },
+          data: membershipData,
+        });
+        return { person: updatedPerson, membership: updatedMembership };
+      })
+      .catch((e: unknown) =>
+        this.rethrowIdentityConflict(e, dto.mobileNumber, null),
+      );
 
     await this.eventEmitter.emitAsync('users.user.updated', {
       personId,
@@ -2700,13 +2714,46 @@ export class UsersService {
     }
   }
 
-  /** Throw PersonPhoneTakenException if the phone belongs to a different person. */
+  /**
+   * Map a unique-index violation (P2002) from a staff write to the typed 409 for the phone or
+   * email that clashed; any other error is rethrown unchanged. Never returns. Needed because
+   * a number can be held by a row the up-front checks do not see (a soft-deleted staff member
+   * keeps its number, a login row can hold a number its person row does not), and two
+   * requests can race: without this such a clash surfaced as a raw 500.
+   * @param e the error thrown by the transaction
+   * @param phone the phone the request tried to use
+   * @param email the email the request tried to use
+   */
+  private rethrowIdentityConflict(
+    e: unknown,
+    phone?: string | null,
+    email?: string | null,
+  ): never {
+    if (
+      e instanceof Prisma.PrismaClientKnownRequestError &&
+      e.code === 'P2002'
+    ) {
+      const target = JSON.stringify(e.meta?.target ?? '');
+      if (target.includes('phone') && phone) {
+        throw new PersonPhoneTakenException(phone);
+      }
+      if (target.includes('email') && email) {
+        throw new PersonEmailTakenException(email);
+      }
+    }
+    throw e;
+  }
+
+  /**
+   * Throw PersonPhoneTakenException if the phone belongs to a different STAFF-side person.
+   * A patient holding the same number is fine: phone is unique per account type.
+   */
   private async assertPhoneUnique(
     phone: string,
     excludePersonId: string,
   ): Promise<void> {
     const existing = await this.prisma.person.findFirst({
-      where: { phone, deletedAt: null },
+      where: staffSidePersons({ phone, deletedAt: null }),
       select: { id: true },
     });
     if (existing && existing.id !== excludePersonId) {
@@ -2981,25 +3028,21 @@ export class UsersService {
 
   /**
    * Decide how a new staff member connects to the shared `Person` identity, keyed
-   * on **phone** (the global de-dup key — same basis as patient creation).
+   * on **phone**, among STAFF-side people only.
    *
-   * - Existing person for this phone that is a **patient only** (not staff) →
-   *   `create` a SEPARATE person with **no phone** (`phone: null`). A patient and a
-   *   staff member never share one person, because they would share one login: the
-   *   staff password would replace the patient's and open her patient portal. The
-   *   phone stays with the patient (`Person.phone` is unique); the staff member signs
-   *   in with their email or username. Same rule as registering a patient whose phone
-   *   a staff member holds.
-   * - Existing person for this phone, NOT a patient and not yet staff in this tenant
-   *   (for example staff of another lab) → `reuse`.
-   * - Existing person already a staff member of THIS tenant → `PersonAlreadyStaffException`.
-   * - A DIFFERENT person already owns the given email → `PersonEmailTakenException`
-   *   (email can't be attached to two identities; this includes the patient's own
-   *   email when she holds it).
-   * - No person for this phone → `create` a fresh one that keeps the phone.
+   * Phone and email are unique per account type (staff / patient), so a patient who holds
+   * the same phone or email is NOT looked at here: the staff member gets their own person and
+   * login, with the phone, next to the patient's. A patient and a staff member never share
+   * one person (they would share one login: the staff password would open the patient
+   * portal), so the staff member is never attached to a patient-only person.
+   *
+   * - A staff-side person already owns this phone (for example staff of another lab) → `reuse`.
+   * - ...and that person is already a staff member of THIS tenant → `PersonAlreadyStaffException`.
+   * - A DIFFERENT staff-side person already owns the given email → `PersonEmailTakenException`.
+   * - No staff-side person for this phone → `create` a fresh one that keeps the phone.
    *
    * @returns `reuse` with the person to extend, or `create` with the phone the new
-   *   person (and its login) may hold: the given phone, or `null` when a patient owns it
+   *   person (and its login) will hold
    */
   private async resolveStaffPersonForCreate(
     tenantId: string,
@@ -3010,13 +3053,13 @@ export class UsersService {
     | { mode: 'reuse'; personId: string }
   > {
     // Match the patient flow: `Person.phone` is stored normalized (canonical
-    // 10-digit), so normalize before looking up or the reuse would miss a patient
+    // 10-digit), so normalize before looking up or the reuse would miss a person
     // entered with a country code / spaces.
     const normalized = normalizePhone(phone);
     const byPhone = normalized
       ? await this.prisma.person.findFirst({
-          where: { phone: normalized, deletedAt: null },
-          select: { id: true, isPatient: true, isStaff: true },
+          where: staffSidePersons({ phone: normalized, deletedAt: null }),
+          select: { id: true },
         })
       : null;
 
@@ -3028,23 +3071,9 @@ export class UsersService {
       if (membership) {
         throw new PersonAlreadyStaffException(byPhone.id, tenantId);
       }
-      if (byPhone.isPatient && !byPhone.isStaff) {
-        // Keep the patient's identity and login untouched; the staff member gets
-        // their own person without the phone.
-        if (email) {
-          const emailHolder = await this.prisma.person.findFirst({
-            where: { email, deletedAt: null },
-            select: { id: true },
-          });
-          if (emailHolder) {
-            throw new PersonEmailTakenException(email);
-          }
-        }
-        return { mode: 'create', phone: null };
-      }
       if (email) {
         const byEmail = await this.prisma.person.findFirst({
-          where: { email, deletedAt: null },
+          where: staffSidePersons({ email, deletedAt: null }),
           select: { id: true },
         });
         if (byEmail && byEmail.id !== byPhone.id) {
@@ -3054,10 +3083,10 @@ export class UsersService {
       return { mode: 'reuse', personId: byPhone.id };
     }
 
-    // No person for this phone — an email owned by someone else still conflicts.
+    // No staff person for this phone — an email owned by another staff person still conflicts.
     if (email) {
       const byEmail = await this.prisma.person.findFirst({
-        where: { email, deletedAt: null },
+        where: staffSidePersons({ email, deletedAt: null }),
         select: { id: true },
       });
       if (byEmail) {
@@ -3069,11 +3098,12 @@ export class UsersService {
 
   /**
    * Create or update the person's single `PersonCredentials` row for staff login.
-   * On REUSE the person may already have credentials (e.g. a patient-portal login),
-   * so we UPDATE in place: the staff password becomes the shared password (one
-   * identity → one password), the staff username is set, and existing login
-   * phone/email are preserved (filled only when missing). A `PersonCredentials`
-   * row is unique per person, so a plain create would otherwise violate that.
+   * On REUSE the person already has credentials (it is staff of another lab; a
+   * patient-only person is never reused), so we UPDATE in place: the staff password
+   * becomes the shared password (one identity → one password), the staff username is
+   * set, and existing login phone/email are preserved (filled only when missing). A
+   * `PersonCredentials` row is unique per person, so a plain create would otherwise
+   * violate that. A new row is always a STAFF login (`accountKind`).
    */
   private async upsertStaffCredentials(
     tx: Prisma.TransactionClient,
@@ -3108,6 +3138,7 @@ export class UsersService {
     await tx.personCredentials.create({
       data: {
         personId,
+        accountKind: AccountKind.STAFF,
         phone: data.phone,
         email: data.email,
         systemUsername: data.username,

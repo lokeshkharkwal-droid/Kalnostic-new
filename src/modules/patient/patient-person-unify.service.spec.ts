@@ -52,24 +52,47 @@ function build(setup: Setup) {
     created++;
     return Promise.resolve({ id: `new-person-${created}` });
   });
-  const findUnique = jest
+  // The phone lookup: PATIENT-side people only (phone is unique per account type, so a
+  // staff-only account with the same number is not a holder). The fake refuses a lookup
+  // that does not say so, and a `setup.persons` entry with `isStaff` stands for a legacy
+  // staff-AND-patient account (the only staff account on the patient side).
+  const phoneLookup = jest
     .fn()
-    .mockImplementation(({ where }: { where: { phone: string } }) => {
-      const p = setup.persons?.[where.phone];
-      return Promise.resolve(
-        p
-          ? { id: p.id, deletedAt: p.deletedAt ?? null, isStaff: !!p.isStaff }
-          : null,
-      );
-    });
-  const holds = ({ where }: { where: { email: { equals: string } } }) =>
-    Promise.resolve(
+    .mockImplementation(
+      ({ where }: { where: { phone: string; isPatient?: boolean } }) => {
+        if (where.isPatient !== true) {
+          throw new Error(
+            'phone lookup must be restricted to the patient side',
+          );
+        }
+        const p = setup.persons?.[where.phone];
+        return Promise.resolve(
+          p
+            ? { id: p.id, deletedAt: p.deletedAt ?? null, isStaff: !!p.isStaff }
+            : null,
+        );
+      },
+    );
+  const holds = ({
+    where,
+  }: {
+    where: { phone?: string; email?: { equals: string }; isPatient?: boolean };
+  }) => {
+    if (where.phone !== undefined) {
+      return phoneLookup({
+        where: where as { phone: string; isPatient?: boolean },
+      }) as Promise<unknown>;
+    }
+    // the "is this email free?" check: patient-side people only
+    expect(where.isPatient).toBe(true);
+    return Promise.resolve(
       (setup.heldEmails ?? []).some(
-        (h) => h.toLowerCase() === where.email.equals.toLowerCase(),
+        (h) => h.toLowerCase() === where.email!.equals.toLowerCase(),
       )
         ? { id: 'someone' }
         : null,
     );
+  };
   const personFindFirst = jest.fn().mockImplementation(holds);
   const loginFindFirst = jest.fn().mockResolvedValue(null);
   const txFor = (tenantId: string) => ({
@@ -111,7 +134,6 @@ function build(setup: Setup) {
       },
     ),
     person: {
-      findUnique,
       findFirst: personFindFirst,
       create: personCreate,
     },
@@ -125,7 +147,7 @@ function build(setup: Setup) {
     prisma,
     updateMany,
     personCreate,
-    findUnique,
+    phoneLookup,
     personFindFirst,
     txs,
   };
@@ -259,7 +281,7 @@ describe('PatientPersonUnifyService', () => {
     });
 
     it('looks a Person up by PHONE only: the email is never used to find or attach to anyone', async () => {
-      const { service, findUnique, personFindFirst, updateMany } = build({
+      const { service, phoneLookup, personFindFirst, updateMany } = build({
         rows: [
           {
             id: 'a',
@@ -273,13 +295,19 @@ describe('PatientPersonUnifyService', () => {
 
       await service.unify({ apply: true });
 
-      expect(findUnique).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { phone: '9876543210' } }),
+      // PATIENT-side people only: a staff-only account with the same number is no holder
+      expect(phoneLookup).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { phone: '9876543210', isPatient: true },
+        }),
       );
       // the only email lookup is the "is it free?" check; its answer never links anyone
-      const emailLookups = personFindFirst.mock.calls as Array<
-        [{ where: { email: unknown } }]
-      >;
+      const emailLookups = (
+        personFindFirst.mock.calls as Array<
+          [{ where: { email?: unknown; phone?: unknown } }]
+        >
+      ).filter((c) => c[0].where.phone === undefined);
+      expect(emailLookups.length).toBeGreaterThan(0);
       expect(emailLookups.every((c) => 'email' in c[0].where)).toBe(true);
       const links = (
         updateMany.mock.calls as Array<[{ data: { personId: string } }]>
@@ -381,7 +409,7 @@ describe('PatientPersonUnifyService', () => {
     });
 
     it('a phone taken at the same moment by another request is reused, not an error', async () => {
-      const { service, personCreate, findUnique, updateMany } = build({
+      const { service, personCreate, phoneLookup, updateMany } = build({
         rows: [{ id: 'a', tenantId: T('A'), mobile: '9876543210' }],
       });
       personCreate.mockReset();
@@ -389,10 +417,10 @@ describe('PatientPersonUnifyService', () => {
         new Prisma.PrismaClientKnownRequestError('dup', {
           code: 'P2002',
           clientVersion: 'x',
-          meta: { target: ['persons_phone_key'] },
+          meta: { target: ['persons_phone_patient_key'] },
         }),
       );
-      findUnique
+      phoneLookup
         .mockResolvedValueOnce(null) // first look: nobody
         .mockResolvedValueOnce({
           id: 'winner',

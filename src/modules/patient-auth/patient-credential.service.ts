@@ -1,11 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { BloodGroup, Gender, Prisma } from '@prisma/client';
+import { AccountKind, BloodGroup, Gender, Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PasswordService } from '../security/password.service';
 import { UsernameGeneratorService } from '../security/username-generator.service';
 import { NotFoundException } from '../../common/exceptions/kaltros.exception';
 import { isValidPhone, normalizePhone } from '../../common/utils/phone.util';
+import { patientSidePersons } from '../../common/utils/account-kind.util';
 import {
   PatientIdentityRaceException,
   PatientLinkedToStaffAccountException,
@@ -389,8 +390,9 @@ export class PatientCredentialService {
    * generated `PTL-` username (flagged system-generated). Fixed temp password.
    *
    * **A handle another login already holds is left off, not an error** (decided 2026-11-30):
-   * login phone and email are unique, and in old data another login can hold the number or the
-   * email of an identity that does not list it. The patient then signs in by the other handle
+   * login phone and email are unique among PATIENT logins (a staff login may hold the same
+   * number or email, that is no clash), and in old data another patient login can hold the
+   * number or the email of an identity that does not list it. The patient then signs in by the other handle
    * (her email) or a generated `PTL-` name, and the identity still keeps its phone. This is what
    * the old backfill migration did for the handle, plus the `PTL-` fallback it lacked.
    */
@@ -408,7 +410,11 @@ export class PatientCredentialService {
     const [phoneHeld, emailHeld] = await Promise.all([
       person.phone
         ? tx.personCredentials.findFirst({
-            where: { phone: person.phone, personId: { not: person.id } },
+            where: {
+              phone: person.phone,
+              personId: { not: person.id },
+              accountKind: AccountKind.PATIENT,
+            },
             select: { id: true },
           })
         : null,
@@ -417,6 +423,7 @@ export class PatientCredentialService {
             where: {
               email: { equals: person.email, mode: 'insensitive' },
               personId: { not: person.id },
+              accountKind: AccountKind.PATIENT,
             },
             select: { id: true },
           })
@@ -437,6 +444,7 @@ export class PatientCredentialService {
     const created = await tx.personCredentials.create({
       data: {
         personId: person.id,
+        accountKind: AccountKind.PATIENT,
         phone,
         email,
         systemUsername,
@@ -479,7 +487,11 @@ export class PatientCredentialService {
     return this.freePhone(tx, patient.mobile);
   }
 
-  /** The normalised phone when it is valid and no identity or login holds it, else null. */
+  /**
+   * The normalised phone when it is valid and no PATIENT identity or patient login holds it,
+   * else null. A staff account holding the same number is no clash (phone is unique per
+   * account type).
+   */
   private async freePhone(
     tx: Prisma.TransactionClient,
     mobile: string | null,
@@ -490,18 +502,21 @@ export class PatientCredentialService {
     }
     const [person, login] = await Promise.all([
       tx.person.findFirst({
-        where: { phone: normalized },
+        where: patientSidePersons({ phone: normalized }),
         select: { id: true },
       }),
       tx.personCredentials.findFirst({
-        where: { phone: normalized },
+        where: { phone: normalized, accountKind: AccountKind.PATIENT },
         select: { id: true },
       }),
     ]);
     return person || login ? null : normalized;
   }
 
-  /** The email when no identity or login holds it, else null. */
+  /**
+   * The email when no PATIENT identity or patient login holds it, else null. A staff account
+   * holding the same email is no clash (email is unique per account type).
+   */
   private async freeEmail(
     tx: Prisma.TransactionClient,
     email: string | null,
@@ -514,11 +529,11 @@ export class PatientCredentialService {
     const sameEmail = { equals: trimmed, mode: 'insensitive' as const };
     const [person, login] = await Promise.all([
       tx.person.findFirst({
-        where: { email: sameEmail },
+        where: patientSidePersons({ email: sameEmail }),
         select: { id: true },
       }),
       tx.personCredentials.findFirst({
-        where: { email: sameEmail },
+        where: { email: sameEmail, accountKind: AccountKind.PATIENT },
         select: { id: true },
       }),
     ]);

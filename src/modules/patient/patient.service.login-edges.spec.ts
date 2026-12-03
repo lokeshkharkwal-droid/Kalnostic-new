@@ -205,7 +205,7 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
     });
   });
 
-  describe("a number that belongs to a STAFF member's account (F3, decided 2026-11-30)", () => {
+  describe('a number that belongs to a legacy staff-AND-patient account (F3, 2026-11-30; narrowed 2026-12-03)', () => {
     it('never attaches the patient to the staff account: she gets her OWN account without that phone', async () => {
       prismaMock.person.findFirst.mockResolvedValueOnce({
         id: 'staff-person',
@@ -279,10 +279,10 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
       expect(linked.loginNumber).toBeUndefined();
     });
 
-    it('F9: a DELETED staff identity holding the number is treated like a staff number (own account without it), not a crash', async () => {
+    it('F9: a DELETED legacy staff-AND-patient identity holding the number gives her own account without it, not a crash', async () => {
       prismaMock.person.findFirst
-        .mockResolvedValueOnce(null) // no LIVE identity holds the number
-        .mockResolvedValueOnce({ id: 'gone-staff' }); // a deleted staff identity does
+        .mockResolvedValueOnce(null) // no LIVE patient identity holds the number
+        .mockResolvedValueOnce({ id: 'gone-staff' }); // a deleted staff-and-patient identity does
 
       const result = await service.create(
         't1',
@@ -293,7 +293,7 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
       expect(
         (prismaMock.person.findFirst.mock.calls[1] as [{ where: object }])[0]
           .where,
-      ).toEqual({ phone: '9876543210', isStaff: true }); // deleted ones are included
+      ).toEqual({ phone: '9876543210', isStaff: true, isPatient: true }); // deleted ones are included
       expect(txMock.person.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({ phone: null }),
@@ -305,15 +305,22 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
       });
     });
 
-    it('F10: a number held only by a staff LOGIN (the identity has no phone) is treated like a staff number', async () => {
-      prismaMock.person.findFirst
-        .mockResolvedValueOnce(null) // no live identity holds the number
-        .mockResolvedValueOnce(null) // no staff identity holds it
-        .mockResolvedValueOnce({ id: 'staff-person' }); // but the login's owner is staff
-      prismaMock.personCredentials.findFirst.mockResolvedValueOnce({
-        personId: 'staff-person',
-      });
+    it('the live lookup is on the PATIENT side only (a staff-only account never matches it)', async () => {
+      await service.create('t1', { ...base, mobile: '9876543210' }, ctx);
 
+      expect(
+        (prismaMock.person.findFirst.mock.calls[0] as [{ where: object }])[0]
+          .where,
+      ).toEqual({
+        phone: '9876543210',
+        deletedAt: null,
+        isPatient: true,
+      });
+    });
+
+    it('a number held only by a staff-ONLY account (and a staff login) is no clash: she gets her own account WITH the number (decided 2026-12-03)', async () => {
+      // the patient-side lookup finds nobody (the staff-only person is filtered out by the
+      // query), and neither does the legacy staff-and-patient lookup
       const result = await service.create(
         't1',
         { ...base, mobile: '9876543210' },
@@ -322,26 +329,9 @@ describe('PatientService — registration identity lookups (edge cases)', () => 
 
       expect(txMock.person.create).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({ phone: null }),
+          data: expect.objectContaining({ phone: '9876543210' }),
         }),
       );
-      expect(result.loginNumber).toEqual({
-        status: 'blocked',
-        reason: 'STAFF_ACCOUNT',
-      });
-    });
-
-    it('F10: a number held by a login of a NON-staff person is not mistaken for a staff number', async () => {
-      prismaMock.personCredentials.findFirst.mockResolvedValueOnce({
-        personId: 'a-patient',
-      }); // the owner lookup finds no staff (default null)
-
-      const result = await service.create(
-        't1',
-        { ...base, mobile: '9876543210' },
-        ctx,
-      );
-
       expect(result.loginNumber).toBeUndefined();
     });
 
@@ -666,7 +656,7 @@ describe('PatientService.update — mobile edit (edge cases)', () => {
       await edit('+91 98765 43210');
 
       expect(prisma.person.findFirst).toHaveBeenCalledWith({
-        where: { phone: '9876543210', deletedAt: null },
+        where: { phone: '9876543210', deletedAt: null, isPatient: true },
         select: { id: true },
       });
       const where = (
@@ -833,6 +823,7 @@ describe('PatientService.update — email edit (G7)', () => {
         where: {
           email: { equals: 'Meera@X.com', mode: 'insensitive' },
           deletedAt: null,
+          isPatient: true, // patient accounts only: a staff account may share the email
         },
         select: { id: true },
       });
@@ -934,11 +925,15 @@ describe('PatientService.update — email edit (G7)', () => {
         },
       });
       expect(tx.person.findFirst).toHaveBeenCalledWith({
-        where: { email: same, id: { not: 'person-1' } },
+        where: { email: same, id: { not: 'person-1' }, isPatient: true },
         select: { id: true },
       });
       expect(tx.personCredentials.findFirst).toHaveBeenCalledWith({
-        where: { email: same, personId: { not: 'person-1' } },
+        where: {
+          email: same,
+          personId: { not: 'person-1' },
+          accountKind: 'PATIENT',
+        },
         select: { id: true },
       });
     });

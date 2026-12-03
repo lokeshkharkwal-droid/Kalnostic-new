@@ -4,8 +4,11 @@
  *
  * Joins old patients of different labs who share a valid phone number onto ONE platform
  * `Person`, so they get one login in the all-labs portal, like a patient registered today.
- * Rules (see `PatientPersonUnifyService`): phone only, never by email; skips a phone held by
- * a staff Person or a soft-deleted Person; skips anything that would put two patients of one
+ * Rules (see `PatientPersonUnifyService`): phone only, never by email. Phone is unique PER ACCOUNT TYPE
+ * (decided 2026-12-03): a staff-only account with the same number is NOT a holder and never blocks, the
+ * patient gets her own Person with the number. It skips a phone held by a soft-deleted patient-side Person
+ * or by a legacy account flagged BOTH staff and patient (reported as "phone held by a staff Person");
+ * skips anything that would put two patients of one
  * lab on one Person; leaves out patients saved as DRAFT or marked inactive (run it again once
  * they are completed); never touches family members or existing links; creates NO logins and
  * NO enrolments (run `enable-patient-login` afterwards).
@@ -67,8 +70,8 @@ async function main(): Promise<void> {
         `(${report.leftOutDraftOrInactive} draft or inactive patients left out on purpose): ` +
         `${APPLY ? '' : 'would '}link ${report.linkedToExisting} to an existing Person, ` +
         `${APPLY ? '' : 'would '}create ${report.personsCreated} new Persons (linking ${report.linkedToNew} patients to them). ` +
-        `Skipped: ${s.no_valid_phone} without a valid phone, ${s.phone_held_by_deleted_person} phone held by a soft-deleted Person, ` +
-        `${s.phone_held_by_staff_person} phone held by a staff Person, ${s.same_lab_conflict} same-lab conflicts, ` +
+        `Skipped: ${s.no_valid_phone} without a valid phone, ${s.phone_held_by_deleted_person} phone held by a soft-deleted patient-side Person, ` +
+        `${s.phone_held_by_staff_person} phone held by a legacy staff-and-patient account, ${s.same_lab_conflict} same-lab conflicts, ` +
         `${s.already_linked} already linked meanwhile, ${s.error} failed. Errors: ${report.errors}. ` +
         `Audit file: ${file}${APPLY ? '' : ' Re-run with --apply to make these changes.'}`,
     );
