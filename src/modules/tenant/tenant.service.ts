@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   AccessionGroupingMode,
+  AccountKind,
   AuditAction,
   AuditModule,
   Prisma,
@@ -24,6 +25,7 @@ import { CityService } from '../location/city.service';
 import { AreaService } from '../location/area.service';
 import { LocationHierarchyMismatchException } from '../location/exceptions/location.exceptions';
 import { formatTenantAddress } from './utils/tenant-address.util';
+import { staffSidePersons } from '../../common/utils/account-kind.util';
 import {
   InternalException,
   ValidationException,
@@ -216,8 +218,10 @@ export class TenantService {
       slug = await this.generateUniqueSlug(dto.name);
     }
 
+    // The admin is a STAFF account: phone and email are unique among staff accounts only, so a
+    // patient holding the same number or email is no clash.
     const phoneTaken = await this.prisma.person.findFirst({
-      where: { phone: dto.adminPhone, deletedAt: null },
+      where: staffSidePersons({ phone: dto.adminPhone, deletedAt: null }),
       select: { id: true },
     });
     if (phoneTaken) {
@@ -226,7 +230,7 @@ export class TenantService {
 
     if (dto.adminEmail) {
       const emailTaken = await this.prisma.person.findFirst({
-        where: { email: dto.adminEmail, deletedAt: null },
+        where: staffSidePersons({ email: dto.adminEmail, deletedAt: null }),
         select: { id: true },
       });
       if (emailTaken) {
@@ -307,6 +311,7 @@ export class TenantService {
         await tx.personCredentials.create({
           data: {
             personId: admin.id,
+            accountKind: AccountKind.STAFF,
             phone: dto.adminPhone,
             email: dto.adminEmail ?? null,
             passwordHash,

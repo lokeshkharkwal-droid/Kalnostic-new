@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import type { JwtSignOptions } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { BranchType, StaffStatus } from '@prisma/client';
+import { AccountKind, BranchType, StaffStatus } from '@prisma/client';
 import { createHash, randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PasswordService } from '../security/password.service';
@@ -89,17 +89,11 @@ export class AuthService {
     dto: LoginDto,
     clientIp: string,
   ): Promise<{ accessToken: string; refreshToken: string }> {
-    const credentials = await this.prisma.personCredentials.findFirst({
-      where: {
-        OR: [
-          { phone: dto.identifier },
-          { email: dto.identifier },
-          { systemUsername: dto.identifier },
-        ],
-        deletedAt: null,
-      },
-    });
+    const credentials = await this.findLoginCredentials(dto.identifier);
     if (!credentials) {
+      // Nobody holds it (a PATIENT login holding the same number is not looked at here): same
+      // password work and same answer as a wrong password.
+      await this.passwordService.verifyDummy(dto.password);
       throw new InvalidCredentialsException();
     }
     if (credentials.lockedUntil && credentials.lockedUntil > new Date()) {
@@ -136,11 +130,10 @@ export class AuthService {
       throw new InvalidCredentialsException();
     }
 
-    // Patient Login hardening: a patient-only identity (a patient record with no
-    // staff identity) must use the patient portal, never business auth. Checked
-    // only after a correct password so account type isn't revealed to guessers.
-    // Staff always carry isStaff=true (users/tenant creation), so this can't lock
-    // out legitimate staff.
+    // Defensive guard only: business login reads STAFF logins only (see
+    // `findLoginCredentials`), so a patient-only identity can no longer get here. Kept in case a
+    // patient-only person ever holds a STAFF-kind login through bad data. Staff always carry
+    // isStaff=true (users/tenant creation), so this can't lock out legitimate staff.
     if (person.isPatient && !person.isStaff) {
       throw new BusinessLoginNotAllowedForPatientException(person.id);
     }
@@ -351,6 +344,29 @@ export class AuthService {
   }
 
   // ── Private helpers ────────────────────────────────────────────────────────
+
+  /**
+   * Find the STAFF login row for what was typed (phone, email or username). Only STAFF logins
+   * are looked at (decided 2026-12-03): a patient login may hold the same phone or email, and it
+   * is never read, counted against or answered here, so wrong guesses at the business sign-in
+   * cannot lock a patient out of the portal and a patient password cannot reveal itself as right
+   * by a different reply. A patient who types their number here simply gets the same "invalid
+   * credentials" as anyone else. One query, served by the partial unique indexes.
+   * @param identifier the phone, email or username that was typed
+   */
+  private findLoginCredentials(identifier: string) {
+    return this.prisma.personCredentials.findFirst({
+      where: {
+        OR: [
+          { phone: identifier },
+          { email: identifier },
+          { systemUsername: identifier },
+        ],
+        accountKind: AccountKind.STAFF,
+        deletedAt: null,
+      },
+    });
+  }
 
   /**
    * Build the complete JWT payload, embedding all branch+profile assignments

@@ -129,6 +129,7 @@ describe('PatientAuthService', () => {
       get: (_k: string, d: unknown) => d,
     } as unknown as ConfigService);
     jest.spyOn(pw, 'verify').mockResolvedValue(true);
+    jest.spyOn(pw, 'verifyDummy').mockResolvedValue(undefined);
     jest.spyOn(pw, 'hash').mockResolvedValue('new-hash');
     jwt = new JwtService({ secret: 'unit-test-secret' });
     service = new PatientAuthService(
@@ -144,7 +145,7 @@ describe('PatientAuthService', () => {
     const login = (identifier = '9876543210', password = 'whatever') =>
       service.login({ identifier, password }, IP);
 
-    it('looks the login up by phone, email or upper-cased username, never a deleted one', async () => {
+    it('looks the login up by phone, email or upper-cased username, never a deleted one, PATIENT logins only', async () => {
       await login('  ptl-ab12cd  ');
 
       expect(prisma.personCredentials.findFirst).toHaveBeenCalledWith({
@@ -155,8 +156,24 @@ describe('PatientAuthService', () => {
             { systemUsername: 'PTL-AB12CD' },
           ],
           deletedAt: null,
+          // a STAFF login (even one holding the same phone/email) is never read here
+          accountKind: 'PATIENT',
         },
       });
+    });
+
+    it('reads only PATIENT logins in the exact AND the forgiving lookup', async () => {
+      prisma.personCredentials.findFirst.mockClear();
+      prisma.personCredentials.findFirst
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(creds());
+      await login('+91 98765 43210');
+      const calls = prisma.personCredentials.findFirst.mock.calls as Array<
+        [{ where: { accountKind?: unknown } }]
+      >;
+      expect(calls).toHaveLength(2);
+      expect(calls[0]![0].where.accountKind).toBe('PATIENT');
+      expect(calls[1]![0].where.accountKind).toBe('PATIENT');
     });
 
     it('rejects an unknown identifier without ever checking a password', async () => {
@@ -166,6 +183,8 @@ describe('PatientAuthService', () => {
         PatientInvalidCredentialsException,
       );
       expect(pw.verify).not.toHaveBeenCalled();
+      // but the same bcrypt work is done on a dummy hash, so "no such login" is not faster
+      expect(pw.verifyDummy).toHaveBeenCalledTimes(1);
     });
 
     it('refuses a locked account BEFORE checking the password, so a right password cannot unlock it', async () => {
