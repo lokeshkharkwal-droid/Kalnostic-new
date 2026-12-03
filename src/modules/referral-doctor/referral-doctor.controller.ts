@@ -19,6 +19,7 @@ import { UpdateReferralDoctorDto } from './dto/update-referral-doctor.dto';
 import { ListReferralDoctorsDto } from './dto/list-referral-doctors.dto';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
@@ -72,6 +73,21 @@ export class ReferralDoctorController {
       profile.branchId,
       query,
     );
+  }
+
+  /**
+   * The referral doctor's Edit History Log, newest version first (paginated: `page`,
+   * `limit` default 10 / max 50). Visible to whoever may edit referral doctors
+   * (same permission as `PATCH /:id`).
+   */
+  @Get(':id/edit-history')
+  @RequirePermission(PERMISSION_KEYS.BR_REF_UPDATE_DOCTOR)
+  findEditHistory(
+    @CurrentTenant() tenantId: string,
+    @Param('id') id: string,
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.referralDoctorService.findEditHistory(id, tenantId, query);
   }
 
   /**

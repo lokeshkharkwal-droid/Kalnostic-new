@@ -72,14 +72,24 @@ async function main(): Promise<void> {
       continue;
     }
 
-    // Guard uniqueness against other persons / other credentials.
+    // Guard uniqueness against other STAFF persons / staff credentials (phone is unique per
+    // account type: a patient holding the same number is no clash).
     const [personClash, credClash] = await Promise.all([
       prisma.person.findFirst({
-        where: { phone: stripped, id: { not: person.id }, deletedAt: null },
+        where: {
+          phone: stripped,
+          id: { not: person.id },
+          deletedAt: null,
+          OR: [{ isStaff: true }, { isPatient: false }],
+        },
         select: { id: true },
       }),
       prisma.personCredentials.findFirst({
-        where: { phone: stripped, personId: { not: person.id } },
+        where: {
+          phone: stripped,
+          personId: { not: person.id },
+          accountKind: 'STAFF',
+        },
         select: { id: true },
       }),
     ]);

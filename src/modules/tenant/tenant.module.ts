@@ -6,10 +6,12 @@ import { AuthRoleModule } from '../auth-role/auth-role.module';
 import { BranchModule } from '../branch/branch.module';
 import { LocationModule } from '../location/location.module';
 import { ExchangeModule } from '../communication/exchange/exchange.module';
+import { SubscriptionModule } from '../subscription/subscription.module';
 import { TenantController } from './tenant.controller';
 import { TenantLocaleController } from './tenant-locale.controller';
 import { TenantAccessionSettingsController } from './tenant-accession-settings.controller';
 import { TenantService } from './tenant.service';
+import { TenantBusinessReportService } from './tenant-business-report.service';
 import { TenantTimeZoneModule } from './tenant-timezone.module';
 import { ExchangeTenantIdService } from './exchange-tenant-id.service';
 
@@ -29,6 +31,7 @@ import { ExchangeTenantIdService } from './exchange-tenant-id.service';
     BranchModule,
     LocationModule,
     ExchangeModule,
+    SubscriptionModule,
     TenantTimeZoneModule,
   ],
   controllers: [
@@ -36,7 +39,11 @@ import { ExchangeTenantIdService } from './exchange-tenant-id.service';
     TenantLocaleController,
     TenantAccessionSettingsController,
   ],
-  providers: [TenantService, ExchangeTenantIdService],
+  providers: [
+    TenantService,
+    ExchangeTenantIdService,
+    TenantBusinessReportService,
+  ],
   exports: [TenantService, ExchangeTenantIdService, TenantTimeZoneModule],
 })
 export class TenantModule {}

@@ -1,0 +1,101 @@
+meta {
+  name: 09 Business Feature Count
+  type: http
+  seq: 9
+}
+
+post {
+  url: {{subscriptionBaseUrl}}/subscription/api/businessFeatureCount
+  body: json
+  auth: none
+}
+
+headers {
+  key: {{subscriptionApiKey}}
+  secret: {{subscriptionApiSecret}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "business_id": "{{subscriptionBusinessId}}",
+    "bill_period_from": "2026-08-01",
+    "bill_period_to": "2026-11-30",
+    "bill_features": ["sms", "email", "whatsapp", "users", "branch", "branch-inventory", "user-web", "user-web-b2b", "lab-diagnostic", "diagnostic", "lab-radiology", "radiology", "collection-branch", "collection_center", "machine-interfacing", "machine-interface"]
+  }
+}
+
+tests {
+  test("HTTP 200", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("envelope ok", function () {
+    expect(res.getBody().s).to.equal("200");
+    expect(res.getBody().data).to.be.an("object");
+  });
+  // The plan's feature slugs differ from the internal metric codes for 4 features.
+  // The usage service aliases them, so each plan slug must return the SAME metric
+  // as its internal code — otherwise the bill would price these at zero usage.
+  test("alias: lab-diagnostic == diagnostic", function () {
+    const d = res.getBody().data;
+    expect(d["lab-diagnostic"]).to.deep.equal(d["diagnostic"]);
+  });
+  test("alias: lab-radiology == radiology", function () {
+    const d = res.getBody().data;
+    expect(d["lab-radiology"]).to.deep.equal(d["radiology"]);
+  });
+  test("alias: collection-branch == collection_center", function () {
+    const d = res.getBody().data;
+    expect(d["collection-branch"]).to.deep.equal(d["collection_center"]);
+  });
+  test("alias: machine-interfacing == machine-interface", function () {
+    const d = res.getBody().data;
+    expect(d["machine-interfacing"]).to.deep.equal(d["machine-interface"]);
+  });
+}
+
+docs {
+  # Business Feature Count  (INBOUND — ad-hoc, any period + subset)
+
+  Ad-hoc usage count over an arbitrary period and feature subset, ported from
+  EzHealthTrack `subscription/api/businessFeatureCount`. This is exactly what the
+  subscription service's `FeatureClient` calls at **bill-generation** time to price
+  each dynamic (usage-based) plan feature.
+
+  ## Request
+  - Method/URL: `POST /subscription/api/businessFeatureCount`
+  - Auth: `key` + `secret` **headers** (the `FeatureClient` sends these; the legacy
+    `{data:{key,secret,...}}` body envelope is no longer accepted).
+  - Body (flat, top-level):
+    - `business_id` (required) — integer id (as a string).
+    - `bill_period_from` / `bill_period_to` (optional) — `YYYY-MM-DD` or
+      `YYYY-MM-DD HH:mm:ss`. Omitted → the current day.
+    - `bill_features` (optional) — the feature codes to compute. Omit → full catalogue.
+
+  ## Feature-code aliasing (why this request lists pairs)
+  The subscription **plan** stores feature slugs (`lab-diagnostic`, `lab-radiology`,
+  `collection-branch`, `machine-interfacing`) that differ from the internal metric
+  codes (`diagnostic`, `radiology`, `collection_center`, `machine-interface`). The
+  usage service maps the plan slug → internal metric, computes it, and echoes the
+  result back under **both** keys. The tests above assert each pair is identical —
+  if the alias ever regresses, these features would silently bill at **zero usage**.
+
+  ## Response format
+  `data` is the `{ code → metric }` map (each entry `{ count }` or `{ value }`):
+
+  ```json
+  {
+    "s": "200", "m": "Business feature details",
+    "data": {
+      "branch": { "count": 22 }, "diagnostic": { "count": 20 },
+      "lab-diagnostic": { "count": 20 }, "radiology": { "count": 1 },
+      "lab-radiology": { "count": 1 }, "machine-interface": { "count": 10 },
+      "machine-interfacing": { "count": 10 }, "collection_center": { "count": 1 },
+      "collection-branch": { "count": 1 }, "branch-inventory": { "count": 22 },
+      "user-web-b2b": { "count": 2 }, "sms": { "count": 104 }
+    }
+  }
+  ```
+
+  Unknown `business_id` → `{ "s": "500", "m": "Business not found!" }`.
+}

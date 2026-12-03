@@ -169,6 +169,10 @@ export function resolveImageTokens(
  *  - `public_order_qr_code` — QR to the patient's public order page (a URL).
  *  - `qr_download_bill` — QR to auto-download the patient bill PDF (a URL).
  *  - `qr_download_all_report` — QR to auto-download the merged reports PDF (a URL).
+ *  - `header_image` — the template's uploaded header image (`meta.header_image`;
+ *    legacy ezHealthTrack `{header_image}`, printed full-width).
+ *  - `shop_logo` — the business (tenant) logo, supplied by render-by-type
+ *    (the legacy inventory tag of the same name).
  * Every other image-valued key (`patient_image`, …) keeps printing its URL.
  */
 export const BARE_IMAGE_TAG_KEYS = new Set([
@@ -178,7 +182,17 @@ export const BARE_IMAGE_TAG_KEYS = new Set([
   'public_order_qr_code',
   'qr_download_bill',
   'qr_download_all_report',
+  'header_image',
+  'shop_logo',
 ]);
+
+/**
+ * Extra attributes for a bare image tag's `<img>`. `header_image` spans the
+ * page width, exactly like the legacy `<img … width="100%"/>` it replaces.
+ */
+const BARE_IMAGE_TAG_ATTRS: Readonly<Record<string, string>> = {
+  header_image: ' style="width:100%"',
+};
 
 /** A flat single-brace `{identifier}` tag (same shape as the flat engine's). */
 const BARE_TAG_PATTERN = /\{([a-zA-Z0-9_][a-zA-Z0-9_.]*)\}/g;
@@ -215,7 +229,7 @@ export function resolveBareImageTags(
         src.lastIndexOf('<', offset) > src.lastIndexOf('>', offset);
       return insideTag
         ? whole
-        : `<img src="${escapeAttr(image)}" alt="${id}" />`;
+        : `<img src="${escapeAttr(image)}" alt="${id}"${BARE_IMAGE_TAG_ATTRS[id] ?? ''} />`;
     },
   );
 }

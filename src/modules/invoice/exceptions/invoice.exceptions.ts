@@ -168,3 +168,78 @@ export class BillingSettingNotConfiguredException extends KaltrosException {
     );
   }
 }
+
+/** 422 — a cancelled invoice cannot be printed. */
+export class InvoicePrintCancelledException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'INVOICE_PRINT_BLOCKED_CANCELLED',
+      'A cancelled invoice cannot be printed',
+      { id },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/** 422 — the Referral Invoice print is only available for B2B invoices. */
+export class InvoicePrintPartyNotSupportedException extends KaltrosException {
+  constructor(id: string, partyType: string) {
+    super(
+      'INVOICE_PRINT_PARTY_NOT_SUPPORTED',
+      'Referral invoice print is available for B2B invoices only',
+      { id, partyType },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/** 422 — the chosen template is not a Referral Invoice template. */
+export class InvoicePrintTemplateTypeException extends KaltrosException {
+  constructor(templateId: string, type: string) {
+    super(
+      'INVOICE_PRINT_TEMPLATE_TYPE_MISMATCH',
+      'The selected template is not a Referral Invoice template',
+      { templateId, type },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/** 422 — the chosen template has no header, body or footer, so it would print a blank page. */
+export class InvoicePrintTemplateEmptyException extends KaltrosException {
+  constructor(templateId: string) {
+    super(
+      'INVOICE_PRINT_TEMPLATE_EMPTY',
+      'The selected template is empty (no header, body or footer), so there is nothing to print',
+      { templateId },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/** 422 - the chosen template is switched off (inactive), so it must not be used to print. */
+export class InvoicePrintTemplateInactiveException extends KaltrosException {
+  constructor(templateId: string) {
+    super(
+      'INVOICE_PRINT_TEMPLATE_INACTIVE',
+      'The selected template is switched off. Choose another template.',
+      { templateId },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 - one or more orders the invoice was made from can no longer be found
+ * (deleted), so printing would give the panel an incomplete invoice.
+ */
+export class InvoicePrintOrdersMissingException extends KaltrosException {
+  constructor(invoiceId: string, missingOrderIds: string[]) {
+    super(
+      'INVOICE_PRINT_ORDERS_MISSING',
+      `${missingOrderIds.length} order(s) on this invoice are missing or deleted, so the invoice cannot be printed. Please contact support.`,
+      { invoiceId, missingOrderIds },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}

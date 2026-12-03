@@ -1,0 +1,190 @@
+meta {
+  name: 82 Subscription
+  seq: 82
+}
+
+docs {
+  # Subscription
+
+  Business Admin › Business Settings › Subscription Plan — a thin **proxy** to the
+  external subscription microservice (`SUBSCRIPTION_API_URL`), ported from the
+  EzHealthTrack `businessSubscription` flow. Kalnostics stores no subscription
+  data: the subscription server owns the client record, plans, orders and bills.
+
+  How it works:
+  - The caller's tenant comes from the JWT; the integer `business_id` the server
+    keys the client by is resolved server-side from `Tenant.legacyTenantId`
+    (falling back to `exchangeTenantId`). The client never supplies a business id.
+  - Each call is signed with the `key` / `secret` headers. Writes (`register`,
+    `change-plan`) carry the `{ data: { key, secret, peer_tenant_id, … , data } }`
+    envelope; reads send the signed headers plus a query string.
+  - The server answers `{ s, m, data: { original } }` with `s === '200'` on success;
+    list payloads live in `data.original.data`.
+
+  Error codes:
+  - `SUBSCRIPTION_NOT_CONFIGURED` (503) — the env vars are not set for this
+    environment.
+  - `SUBSCRIPTION_BUSINESS_ID_MISSING` (409) — the tenant has no integer business id
+    yet, so it cannot be keyed on the subscription server.
+  - `SUBSCRIPTION_REGISTRATION_FAILED` / `SUBSCRIPTION_PLAN_CHANGE_FAILED` (502) —
+    the subscription server rejected the write.
+  - `SUBSCRIPTION_UNREACHABLE` (502) — the subscription server did not respond.
+
+  Use a Business Admin token (`{{businessAccessToken}}`). Requires
+  `SUBSCRIPTION_API_URL` / `SUBSCRIPTION_API_KEY` / `SUBSCRIPTION_API_SECRET` to be
+  set, and the caller's tenant to have a `legacyTenantId` / `exchangeTenantId`.
+
+  ---
+
+  ## Inbound subscription API (requests 08–10)
+
+  The opposite direction: the external **subscription scheduler** calls Kalnostics,
+  ported 1:1 from EzHealthTrack `subscription/api/*`:
+  - `08` `generateBusinessFeatureReport` — scheduled daily/monthly usage report.
+  - `09` `businessFeatureCount` — ad-hoc usage count (explicit period + subset).
+  - `10` `changeBusinessStatus` — suspend / reactivate a business (dunning).
+
+  - **Exact legacy URLs:** the route names are byte-identical to the PHP actions
+    and are served **outside** the `/api/v1` prefix (excluded in `main.ts`, like the
+    EMI routes), so the scheduler calls the same `/subscription/api/…` URLs with
+    only a host change. In Bruno these use **`{{subscriptionBaseUrl}}`** (bare
+    host), not `{{baseUrl}}`.
+  - These routes are **`@Public()`** (no business JWT) and authenticated by the
+    shared **`key` / `secret` headers** (= `SUBSCRIPTION_API_KEY` /
+    `SUBSCRIPTION_API_SECRET`), checked constant-time and **fail-closed**
+    (`401 SUBSCRIPTION_API_UNAUTHORIZED` when unconfigured or mismatched) — closing
+    the hole the legacy PHP endpoint left open.
+  - `business_id` (integer) is resolved to a tenant via `legacyTenantId` →
+    `exchangeTenantId`. No match → HTTP 200 with `{ s: "500", m: "Business not
+    found!" }` (legacy contract).
+  - Responses are the raw EzHealthTrack `{ s, m, data }` envelope (these routes
+    bypass the global `ResponseInterceptor`), so the scheduler is drop-in
+    compatible. Usage reporting is **send-only** — nothing is persisted locally;
+    `changeBusinessStatus` sets `Tenant.subscriptionStatus` + fires the
+    suspend/reinstate notification.
+  - Scheduling lives on the subscription service (daily `report_context=yesterday`
+    + monthly `report_context=monthly`); Kalnostics runs no cron for this.
+
+  ### Setup for testing (08–10)
+
+  Set these in the **Local** environment:
+  - `subscriptionBaseUrl` = bare host (default `http://localhost:3000`).
+  - `subscriptionApiKey` = your `SUBSCRIPTION_API_KEY` (default `kalnostic_com`).
+  - `subscriptionApiSecret` (a **secret** var) = your `SUBSCRIPTION_API_SECRET`
+    (paste it in Bruno → Environment → secret vars; it is not committed).
+  - `subscriptionBusinessId` = an integer id that resolves to a tenant — i.e. a
+    tenant whose `legacyTenantId` OR `exchangeTenantId` equals this number. Pick a
+    tenant with real orders/payments to see non-zero values. (Find one with:
+    `SELECT exchange_tenant_id, legacy_tenant_id, name FROM tenants
+    WHERE exchange_tenant_id IS NOT NULL OR legacy_tenant_id IS NOT NULL;`)
+
+  The server must be running the **updated build** that includes these routes.
+
+  ### Response envelope & metric format
+
+  All three return the raw EzHealthTrack envelope `{ "s", "m", "data" }` (`s` is a
+  STRING: `"200"` ok, `"500"` business-level failure; transport/guard failures use
+  normal HTTP codes 400/401). Every metric is one of:
+  - `{ "count": <integer> }` — a whole-number count, or
+  - `{ "value": <number> }` — a monetary amount (rupees; `*_amount` / commission;
+    may carry decimals from the payment ledger).
+
+  `generateBusinessFeatureReport` wraps the map:
+  `data = { business_id, report_type, report_context, date_from, date_to, features:{…} }`.
+  `businessFeatureCount` returns the map directly on `data`.
+
+  ### Feature-code reference
+
+  DAILY set (`report_context=yesterday`/`today`; period-bounded activity):
+  | code | type | meaning |
+  | --- | --- | --- |
+  | `order_count` | count | orders placed in the period (status ORDER) |
+  | `order_amount` | value | Σ gross amount |
+  | `discount_amount` | value | Σ discount |
+  | `billed_amount` | value | Σ net amount |
+  | `transaction_successful` | count | collected payments (PAYMENT rows) |
+  | `transaction_successful_amount` | value | Σ paid amount |
+  | `transaction_refunded` | count | refunds (REFUND rows) |
+  | `transaction_refunded_amount` | value | Σ refund amount |
+  | `sms` / `email` / `whatsapp` | count | messages sent per channel |
+  | `adapter_filled` | count | **0 — stub** (no source yet) |
+  | `transaction_failed` | count | **0 — stub** (no failed-payment state) |
+  | `whatsapp_marketing` | count | **0 — stub** (marketing split not tracked) |
+  | `transaction_commission_ez` / `_pg` | value | **0 — stub** (no commission column) |
+
+  MONTHLY set (`report_context=monthly`; point-in-time):
+  | code | type | meaning |
+  | --- | --- | --- |
+  | `branch` | count | active branches (excl. COMBINED) |
+  | `opd` / `ipd` / `diagnostic` / `radiology` / `collection_center` | count | active branches of that `branchType` |
+  | `inventory` | count | active PHARMACY/INVENTORY branches |
+  | `branch-inventory` | count | branches with the Inventory module enabled |
+  | `users` | count | active staff memberships |
+  | `user-sales` | count | marketing_executive + marketing_manager |
+  | `user-phlebo` | count | phlebotomist |
+  | `user-doctor` | count | doctor + consultant_doctor + reporting_doctor |
+  | `user-assistant` | count | receptionist |
+  | `user-web-b2b` | count | b2b_referring_panel |
+  | `user-web` | count | total − (doctor + assistant + b2b) |
+  | `machine-interface` / `adapter` | count | active (non-INACTIVE) lab adapters |
+  | `cms` | count | **0 — stub** (no CMS concept) |
+  | `user-app-sales` / `user-app-phlebo` | count | **0 — stub** (no app-session model) |
+
+  ---
+
+  ## Full E2E auth + integration flow (test the WHOLE integration, not just 08–10)
+
+  The subscription integration has **three auth modes** across **two directions**.
+  Everything below already exists in this Bruno collection — this is the map.
+
+  ### Auth modes
+  | Mode | How to obtain | Used by |
+  | --- | --- | --- |
+  | **Business JWT** | `82 › 00 Business Login` (self-contained; same as `04 Business Auth › Login`) → `businessAccessToken` (15m) | Outbound proxy `82 › 01–07` |
+  | **SiteAdmin JWT** | `01 SiteAdmin Auth › Login` → captures `siteAdminToken` (8h) | SiteAdmin registration `83`, `03 Tenants (SiteAdmin)` |
+  | **key/secret headers** | set `subscriptionApiKey` + secret `subscriptionApiSecret` (NO login) | Inbound **public** `82 › 08–10` |
+
+  Run `82` top to bottom: `00 Login` → `01–07` (JWT outbound) → `08–10` (public,
+  key/secret). The public `08–10` can also be run entirely on their own.
+
+  ### Path A — Inbound usage reporting (PUBLIC, machine-to-machine) — NO login
+  The direction the subscription scheduler itself drives.
+  1. Set `subscriptionApiKey` / `subscriptionApiSecret` / `subscriptionBusinessId` (see Setup above).
+  2. Run `08` (daily/monthly report), `09` (ad-hoc count), `10` (suspend/reactivate).
+
+  ### Path B — Outbound proxy as a BUSINESS user (JWT)
+  Sends the business to the service + reads plans/bills, keyed off the JWT's tenant.
+  1. `82 › 00 Business Login` (identifier + password + `tenantSlug`) → `businessAccessToken`.
+     The tenant MUST already have an integer business id (`legacyTenantId`/`exchangeTenantId`);
+     if not, register it via Path C (or `64 Exchange Registration E2E`).
+  2. `82 › 01 Get Subscription` (null `data` = not registered yet).
+  3. `82 › 02 Register Subscription` (POST /clients) — **sends** the business to the service.
+  4. `82 › 03 Get Plans`, `04 Change Plan` (POST /orders), `05 Get Bills`, `06/07` bill JSON/PDF.
+  Requires `SUBSCRIPTION_API_URL` / `_KEY` / `_SECRET` set and the service reachable.
+
+  ### Path C — Full SiteAdmin registration E2E (folder `83`)
+  Run `83 Subscription Registration E2E` top to bottom (each step captures a var the
+  next needs): `01 SiteAdmin Login → 02 Sync Exchange Ids → 03 List Tenants →
+  04 Plans (connectivity) → 05 Register Tenant → 06 Status (verify) → 07 Change Plan`.
+  Step `02` guarantees every tenant has the integer `business_id`.
+
+  ### True end-to-end (register a tenant, THEN report its usage)
+  1. Path C `02` → tenant gets an integer `business_id`; `05` registers it on the service.
+  2. From `03`/`06`, note that tenant's `business_id`; set it as `subscriptionBusinessId`.
+  3. Run Path A (`08`/`09`) for that id → exactly the usage the scheduler would pull.
+
+  ### Testing the outbound side offline (no real service)
+  Point `SUBSCRIPTION_API_URL` at the bundled mock (`node mock-subscription-server.mjs`,
+  listens on :8099) — it implements `/clients`, `/clients/show`, `/plans`, `/orders`,
+  `/bills`. The mock has **no usage-ingestion endpoint** on purpose: usage is
+  inbound-**pull** (Path A), never pushed, so there is nothing to mock there.
+
+  ### Scope note — what is and isn't a subscription-service call
+  - The **public** subscription APIs are exactly `08`/`09`/`10` (the complete set).
+  - `register` / `change-plan` also send info to the subscription service, but they
+    are **JWT-gated** (Paths B/C), not public, and user/SiteAdmin-initiated (not cron).
+  - The EzHealthTrack `yii-subscription` extension also bundled WhatsApp/SMS/Email
+    endpoints — those hit the **Exchange** gateway (a *different* service; see
+    `64 Exchange Registration E2E` / `78 Messaging Reports`), NOT the subscription
+    billing service. Usage metrics only *read* exchange counts as a data source.
+}

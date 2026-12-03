@@ -1,0 +1,29 @@
+meta {
+  name: 03 Viewable Patients
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{baseUrl}}/patient-portal/patients
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{patientAccessToken}}
+}
+
+docs {
+  The patients this person may view across EVERY business they belong to: in each
+  business (alphabetical) their own record(s) first (`isSelf: true`,
+  `relationship: "SELF"`), then the family members linked there (staff-managed
+  `PatientFamilyLink`, which belongs to ONE business; a family member is a patient
+  row with no login of its own, so only the head can see them). Feeds the portal's
+  "Viewing" dropdown. Every row names the business it lives in.
+
+  Response `data`: `[{ patientId, name, relationship, isSelf, tenantId, tenantName }]`
+
+  Requires a patient JWT; on a temp-password session returns `403
+  PATIENT_PASSWORD_CHANGE_REQUIRED`.
+}

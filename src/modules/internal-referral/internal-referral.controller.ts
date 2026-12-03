@@ -19,6 +19,7 @@ import { UpdateInternalReferralDto } from './dto/update-internal-referral.dto';
 import { ListInternalReferralsDto } from './dto/list-internal-referrals.dto';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
@@ -73,6 +74,21 @@ export class InternalReferralController {
       profile.branchId,
       query,
     );
+  }
+
+  /**
+   * The internal referral's Edit History Log, newest version first (paginated: `page`,
+   * `limit` default 10 / max 50). Visible to whoever may edit internal referrals
+   * (same permission as `PATCH /:id`).
+   */
+  @Get(':id/edit-history')
+  @RequirePermission(PERMISSION_KEYS.BR_REF_UPDATE_INTERNAL)
+  findEditHistory(
+    @CurrentTenant() tenantId: string,
+    @Param('id') id: string,
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.internalReferralService.findEditHistory(id, tenantId, query);
   }
 
   /**

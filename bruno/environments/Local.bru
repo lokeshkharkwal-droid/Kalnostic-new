@@ -1,6 +1,9 @@
 vars {
   baseUrl: http://localhost:3000/api/v1
   emiBaseUrl: http://localhost:3000
+  subscriptionBaseUrl: http://localhost:3000
+  subscriptionApiKey: kalnostic_com
+  subscriptionBusinessId: 805
   adapterToken: EMI-TEST-TOKEN-0001
   emiSpecimenId: 10028
   adapterLogId:
@@ -26,8 +29,15 @@ vars {
   cityId: 
   areaId: 
   testGroupId: 
-  patientId: 
-  medicalHistoryId: 
+  patientId:
+  patientLoginIdentifier:
+  patientBootstrapToken:
+  patientAccessToken:
+  patientLabOrderId:
+  patientBusinessId:
+  patientLabReportId:
+  patientRefreshToken:
+  medicalHistoryId:
   patientDocumentId: 
   radiologistId: 
   phlebotomistId: 
@@ -89,5 +99,6 @@ vars {
 }
 vars:secret [
   siteAdminToken,
-  tenantId
+  tenantId,
+  subscriptionApiSecret
 ]

@@ -27,6 +27,10 @@ import {
   PublicBillNotPrintableException,
   PublicOrderNotFoundException,
 } from './exceptions/public.exceptions';
+import {
+  lineReportStatus,
+  orphanMemberTestIds,
+} from './utils/line-report-status.util';
 
 /** The QR Code Scan settings the public print paths need. */
 interface PublicQrSettings {
@@ -41,6 +45,12 @@ const DEFAULT_QR_SETTINGS: PublicQrSettings = {
   billPrintTemplateId: null,
   reportPrintTemplateId: null,
 };
+
+/** Names the per-test Report Status needs: each panel's members, plus tests that left their panel. */
+interface LineTestNames {
+  panelMembers: Map<string, { id: string; name: string }[]>;
+  testNames: Map<string, string>;
+}
 
 /** A validated public order plus the little extra the page needs. */
 interface ValidatedPublicOrder {
@@ -233,11 +243,54 @@ export class PublicService {
     const qr = await this.prisma.runWithTenant(tenantId, () =>
       this.readQrSettings(tenantId, branchId),
     );
+    const lineTestNames = await this.prisma.runWithTenant(tenantId, () =>
+      this.loadLineTestNames(tenantId, order),
+    );
     // The tenant's display locale — so the page renders payment timestamps (stored
     // in UTC) and amounts in the business's own time zone / currency, not the
     // server's or the patient device's. `getLocale` is platform-level (no RLS).
     const locale = await this.tenantService.getLocale(tenantId);
-    return this.toView(order, branch, patientPhotoUrl, qr, locale);
+    return this.toView(
+      order,
+      branch,
+      patientPhotoUrl,
+      qr,
+      locale,
+      lineTestNames,
+    );
+  }
+
+  /**
+   * The test names the Order Breakdown's per-test Report Status needs: every
+   * panel line's member tests (reusing the Order Console's panel-member lookup)
+   * and, only when some exist, the names of tests whose report outlived their
+   * membership of the panel. Must run inside the tenant RLS context.
+   */
+  private async loadLineTestNames(
+    tenantId: string,
+    order: OrderWithRelations,
+  ): Promise<LineTestNames> {
+    const panelIds = [
+      ...new Set(
+        order.items
+          .map((it) => it.branchLabPanel?.id)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    const panelMembers = await this.orderService.panelMemberTests(
+      tenantId,
+      panelIds,
+    );
+    const orphanIds = orphanMemberTestIds(order.items, panelMembers);
+    const testNames = new Map<string, string>();
+    if (orphanIds.length > 0) {
+      const tests = await this.prisma.branchLabTest.findMany({
+        where: { tenantId, id: { in: orphanIds } },
+        select: { id: true, testName: true },
+      });
+      for (const t of tests) testNames.set(t.id, t.testName);
+    }
+    return { panelMembers, testNames };
   }
 
   /**
@@ -395,6 +448,7 @@ export class PublicService {
       dateFormat: string;
       timeFormat: string;
     },
+    lineTestNames: LineTestNames,
   ): PublicOrderView {
     const p = order.patient;
     const name = [p.firstName, p.middleName, p.lastName]
@@ -423,6 +477,12 @@ export class PublicService {
         quantity: 1,
         unitPrice: num(it.unitPrice),
         tat: formatTat(catalogue?.tatMaxValue, catalogue?.tatMaxUnit),
+        // This line's OWN report status (a panel: each member test's own).
+        ...lineReportStatus(
+          it,
+          lineTestNames.panelMembers,
+          lineTestNames.testNames,
+        ),
       };
     });
 

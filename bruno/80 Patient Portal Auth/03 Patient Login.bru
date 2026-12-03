@@ -1,0 +1,57 @@
+meta {
+  name: 03 Patient Login
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/patient-portal/auth/login
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "identifier": "{{patientLoginIdentifier}}",
+    "password": "Password@123"
+  }
+}
+
+script:post-response {
+  const body = res.getBody();
+  const data = body && body.data;
+  if (data && data.bootstrapToken) {
+    bru.setEnvVar("patientBootstrapToken", data.bootstrapToken);
+  }
+}
+
+docs {
+  **Patient portal — step 1 of 2 ("login then pick business").** Authenticates the
+  platform identity (no tenant yet). Separate `'jwt-patient'` auth system; a
+  patient token is rejected on every business/SiteAdmin route by construction.
+
+  Fields:
+  - `identifier` (required) — registered mobile, email, or generated username
+    (`PTL-XXXXXX`, case-insensitive; used by family members who have no phone or
+    email). Precedence mobile → email → username. An exact match always wins; if
+    nothing matches exactly, a number is also matched in the forms people type it
+    (`+91 98765 43210`, `98765-43210`, `098765 43210`, 11 digits: its last 10 digits
+    are the key) and an email is matched without regard to letter case.
+  - `password` (required) — the staff-issued temp password on first login
+    (`Password@123`), or the patient's chosen password afterwards.
+
+  Returns `data`: `{ bootstrapToken, mustChangePassword, businesses[] }`, where
+  `businesses` is `{ tenantId, tenantName, tenantSlug, shortName, logoUrl }[]` and lists
+  only the labs where the patient still has an ACTIVE patient record (a lab that
+  deleted her record is left out, so the first listed lab always accepts her).
+  Captures `patientBootstrapToken`. Exchange it at **Select Business**.
+
+  Enforces the shared lockout (10 fails → 15 min). Errors: `401
+  PATIENT_INVALID_CREDENTIALS` (also for an inactive or removed account, which answers
+  exactly like a wrong password so its state is not revealed); `423 PATIENT_ACCOUNT_LOCKED`; `403 PATIENT_NO_LOGIN_ACCESS` (identity not enrolled
+  as a patient anywhere — staff must run **Issue Patient Credentials** first).
+}

@@ -82,6 +82,26 @@
   <a href="#auth-logout">POST /auth/logout</a>
   <a href="#auth-me">GET /auth/me</a>
   <a href="#tenant-locale">GET /tenant/locale</a>
+  <h3>Patient portal auth</h3>
+  <a href="#patient-issue-credentials">POST /patients/:id/login-credentials</a>
+  <a href="#patient-login">POST /patient-portal/auth/login</a>
+  <a href="#patient-select-business">POST /patient-portal/auth/select-business</a>
+  <a href="#patient-refresh">POST /patient-portal/auth/refresh</a>
+  <a href="#patient-switch-business">POST /patient-portal/auth/switch-business</a>
+  <a href="#patient-home">GET /patient-portal/home</a>
+  <a href="#patient-businesses">GET /patient-portal/businesses</a>
+  <a href="#patient-viewable">GET /patient-portal/patients</a>
+  <a href="#patient-appointments">GET /patient-portal/appointments</a>
+  <a href="#patient-appointment-counts">GET /patient-portal/appointments/counts</a>
+  <a href="#patient-lab-orders">GET /patient-portal/lab-orders</a>
+  <a href="#patient-lab-order-detail">GET /patient-portal/lab-orders/:orderId</a>
+  <a href="#patient-lab-order-reports-pdf">GET /patient-portal/lab-orders/:orderId/reports.pdf</a>
+  <a href="#patient-lab-order-report-pdf">GET /patient-portal/lab-orders/:orderId/reports/:reportId/pdf</a>
+  <a href="#patient-transactions">GET /patient-portal/transactions</a>
+  <a href="#patient-transaction">GET /patient-portal/transactions/:id</a>
+  <a href="#patient-change-password">POST /patient-portal/auth/change-password</a>
+  <a href="#patient-me">GET /patient-portal/auth/me</a>
+  <a href="#patient-logout">POST /patient-portal/auth/logout</a>
   <h3>Branches</h3>
   <a href="#branch-create">POST /branches</a>
   <a href="#branch-list">GET /branches</a>
@@ -190,6 +210,9 @@
   <a href="#technician-worklist-dates">Technician special worklists — date filter</a>
   <h3>Notes</h3>
   <a href="#order-notes">Order &amp; Technician notes</a>
+  <h3>Messaging Reports</h3>
+  <a href="#messaging-report-list">GET /messaging-reports/whatsapp|sms</a>
+  <a href="#messaging-report-detail">GET /messaging-reports/whatsapp|sms/:id</a>
 </nav>
 <main>
 
@@ -329,7 +352,7 @@ Pagination metadata is returned in <code>meta</code>.</p>
   <tr><td>SiteAdminRole</td><td>CONTENT_ADMIN, OPERATIONS_ADMIN, FULL_ADMIN, SUPER_OWNER (cumulative)</td></tr>
   <tr><td>Gender</td><td>MALE, FEMALE, OTHER, PREFER_NOT_TO_SAY</td></tr>
   <tr><td>BloodGroup</td><td>A_POS, A_NEG, B_POS, B_NEG, O_POS, O_NEG, AB_POS, AB_NEG, UNKNOWN</td></tr>
-  <tr><td>Profile keys</td><td>business_admin, branch_admin, doctor, lab_technician, receptionist, patient</td></tr>
+  <tr><td>Profile keys</td><td>business_admin, branch_admin, doctor, lab_technician, receptionist, patient (+ the User Management v2.0 roles, incl. <code>typist</code>; full list: <code>GET /users/manage/roles</code>)</td></tr>
 </table>
 
 <h2 id="profiles">Business profiles &amp; branches</h2>
@@ -343,6 +366,7 @@ profiles have <code>branch_id = NULL</code>.</p>
   <tr><td><code>doctor</code></td><td>Doctor</td><td>Branch</td><td>OPD, IPD, DIAGNOSTIC</td></tr>
   <tr><td><code>lab_technician</code></td><td>Lab Technician</td><td>Branch</td><td>DIAGNOSTIC, IPD</td></tr>
   <tr><td><code>receptionist</code></td><td>Receptionist</td><td>Branch</td><td>DIAGNOSTIC, OPD, IPD, PHARMACY, FRANCHISE</td></tr>
+  <tr><td><code>typist</code></td><td>Typist</td><td>Branch</td><td>DIAGNOSTIC, RADIOLOGY, BLOOD_BANK, COMBINED, TECHNICIAN (default modules: lab_operations + registration)</td></tr>
   <tr><td><code>patient</code></td><td>Patient</td><td>Tenant-level</td><td>— (no branch)</td></tr>
 </table>
 
@@ -401,6 +425,12 @@ declare requirements via <code>@RequireSiteAdminPermission()</code>; the guard A
   <tr><td><code>billing:read</code></td><td>business_admin, branch_admin, receptionist</td></tr>
   <tr><td><code>billing:manage</code></td><td>business_admin</td></tr>
 </table>
+<p class="lbl">Business Admin › Reports (module permission keys) — granted to the business_admin baseline</p>
+<table>
+  <tr><th>Permission key</th><th>Guards</th></tr>
+  <tr><td><code>business_admin:reports__view_whatsapp_report</code></td><td><code>GET /messaging-reports/whatsapp</code>, <code>GET /messaging-reports/whatsapp/:id</code></td></tr>
+  <tr><td><code>business_admin:reports__view_sms_report</code></td><td><code>GET /messaging-reports/sms</code>, <code>GET /messaging-reports/sms/:id</code></td></tr>
+</table>
 <p class="lbl">SiteAdmin permissions (13) — minimum role that holds them (cumulative)</p>
 <table>
   <tr><th>Permission key</th><th>Minimum role</th></tr>
@@ -435,6 +465,26 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>POST /auth/logout</td><td>Business JWT</td><td>self</td></tr>
   <tr><td>GET /auth/me</td><td>Business JWT</td><td>self</td></tr>
   <tr><td>GET /tenant/locale</td><td>Business JWT</td><td>own tenant</td></tr>
+  <tr><td>POST /patients/:id/login-credentials</td><td>Business JWT</td><td>own tenant (staff enables patient login)</td></tr>
+  <tr><td>POST /patients/:id/login-credentials/reset</td><td>Business JWT</td><td>own tenant (staff resets patient password)</td></tr>
+  <tr><td>POST /patient-portal/auth/login</td><td>Public</td><td>—</td></tr>
+  <tr><td>POST /patient-portal/auth/select-business</td><td>Public</td><td>bootstrap token</td></tr>
+  <tr><td>POST /patient-portal/auth/refresh</td><td>Public</td><td>—</td></tr>
+  <tr><td>POST /patient-portal/auth/switch-business</td><td>Patient JWT</td><td>self (enrolled tenants)</td></tr>
+  <tr><td>GET /patient-portal/home</td><td>Patient JWT</td><td>self (own patient + tenant)</td></tr>
+  <tr><td>GET /patient-portal/businesses</td><td>Patient JWT</td><td>self</td></tr>
+  <tr><td>GET /patient-portal/patients</td><td>Patient JWT</td><td>self + linked family members, in every business the person belongs to</td></tr>
+  <tr><td>GET /patient-portal/appointments</td><td>Patient JWT</td><td>self + linked family members, across every business the person belongs to</td></tr>
+  <tr><td>GET /patient-portal/appointments/counts</td><td>Patient JWT</td><td>same scope; the four tab counts</td></tr>
+  <tr><td>GET /patient-portal/lab-orders</td><td>Patient JWT</td><td>self + linked family members, across every business the person belongs to</td></tr>
+  <tr><td>GET /patient-portal/lab-orders/:orderId</td><td>Patient JWT</td><td>self + linked family members</td></tr>
+  <tr><td>GET /patient-portal/lab-orders/:orderId/reports.pdf</td><td>Patient JWT</td><td>self + linked family members; PUBLISHED reports only</td></tr>
+  <tr><td>GET /patient-portal/lab-orders/:orderId/reports/:reportId/pdf</td><td>Patient JWT</td><td>self + linked family members; PUBLISHED report on that order only</td></tr>
+  <tr><td>GET /patient-portal/transactions</td><td>Patient JWT</td><td>self (own patient + tenant, all branches)</td></tr>
+  <tr><td>GET /patient-portal/transactions/:id</td><td>Patient JWT</td><td>self (owner-checked)</td></tr>
+  <tr><td>POST /patient-portal/auth/change-password</td><td>Patient JWT</td><td>self</td></tr>
+  <tr><td>GET /patient-portal/auth/me</td><td>Patient JWT</td><td>self</td></tr>
+  <tr><td>POST /patient-portal/auth/logout</td><td>Patient JWT</td><td>self</td></tr>
   <tr><td>POST /branches</td><td>Business JWT</td><td>intended <code>staff:manage</code></td></tr>
   <tr><td>GET /branches</td><td>Business JWT</td><td>intended <code>staff:read</code></td></tr>
   <tr><td>GET /branches/:id</td><td>Business JWT</td><td>intended <code>staff:read</code></td></tr>
@@ -487,7 +537,7 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>GET /siteadmin/lab-panels/:id</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ (global template)</td></tr>
   <tr><td>PATCH /siteadmin/lab-panels/:id</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ (global template)</td></tr>
   <tr><td>DELETE /siteadmin/lab-panels/:id</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ (global template)</td></tr>
-  <tr><td>POST /siteadmin/master-data/abnormal-flag-logic/reset-to-bold?tenantId=…</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ — for the <code>tenantId</code> query param, update all the tenant's reference ranges + values from Abnormal Flag Logic BOLD_AND_RED → BOLD_ONLY ("Bold"); other flags untouched</td></tr>
+  <tr><td>POST /siteadmin/master-data/abnormal-flag-logic/reset-to-bold?tenantId=…</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ — for the <code>tenantId</code> query param, update all the tenant's result parameters from Abnormal Flag Logic BOLD_AND_RED → BOLD_ONLY ("Bold") (returns <code>{ parametersUpdated }</code>); other styles untouched</td></tr>
   <tr><td>GET /master-data/tenant</td><td>Business JWT</td><td>get-or-create the tenant-level Tenant Master Data singleton (branchId NULL)</td></tr>
   <tr><td>GET /master-data/branch</td><td>Business JWT</td><td>get-or-create the active branch's Branch Master Data (branch from JWT)</td></tr>
   <tr><td>POST /master-data/branch/import-from-tenant</td><td>Business JWT</td><td>sync Tenant Master Data → active Branch Master Data (full overwrite, tests + panels); also carries each test/panel TAT into its Lab Test/Panel List copies in every list (empty or un-customised copies only — branch-customised TAT is kept). Branch Master Data test/panel update, bulk-edit and Excel update propagate TAT the same way</td></tr>
@@ -558,6 +608,10 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>GET /referral-doctors</td><td>Business JWT</td><td>paginated referral doctors (search name/mobile, departmentId, categoryId, status, branchId; newest first) — each row also carries <code>hasActiveOrder</code>, <code>labTestList</code>/<code>labPanelList</code>, <code>lastOrderCreatedAt</code> (ISO <code>createdAt</code> of the latest non-deleted order using it, drafts &amp; quotations excluded; <code>null</code> when none) and <code>isB2bLoginEnabled</code> (always false: only panels have B2B logins)</td></tr>
   <tr><td>GET /external-referrals</td><td>Business JWT</td><td>paginated external referrals (search name/organisation/mobile/code, status, branchId; newest first) — each row also carries <code>hasActiveOrder</code>, <code>labTestList</code>/<code>labPanelList</code>, <code>lastOrderCreatedAt</code> (ISO <code>createdAt</code> of the latest non-deleted order using it, drafts &amp; quotations excluded; <code>null</code> when none) and <code>isB2bLoginEnabled</code> (always false: only panels have B2B logins)</td></tr>
   <tr><td>GET /internal-referrals</td><td>Business JWT</td><td>paginated internal referrals (search name/mobile, status, branchId; newest first) — each row also carries <code>hasActiveOrder</code>, <code>labTestList</code>/<code>labPanelList</code>, <code>lastOrderCreatedAt</code> (ISO <code>createdAt</code> of the latest non-deleted order using it, drafts &amp; quotations excluded; <code>null</code> when none) and <code>isB2bLoginEnabled</code> (always false: only panels have B2B logins)</td></tr>
+  <tr><td>GET /referral-panels/:id/edit-history</td><td>Business JWT</td><td><code>branch_admin:referrals__update_referral_panel</code> (same as the update) — the referral panel's Edit History Log, newest version first (<code>page</code>, <code>limit</code> default 10 / max 50): <code>{id, versionNo, changedAt, changedBy:{id,name}|null, changedFields[]}</code>. One append-only entry per <code>PATCH /referral-panels/:id</code> that changed at least one stored field (field keys, e.g. <code>mobileNumber</code>, <code>attachment</code>, <code>labTestList</code>); a no-op save records nothing. Stored in <code>referral_edit_logs</code> + junction <code>referral_panel_edit_logs</code>. 404 if missing / deleted / another tenant's</td></tr>
+  <tr><td>GET /referral-doctors/:id/edit-history</td><td>Business JWT</td><td><code>branch_admin:referrals__update_referral_doctor</code> (same as the update) — the referral doctor's Edit History Log, newest version first (<code>page</code>, <code>limit</code> default 10 / max 50): <code>{id, versionNo, changedAt, changedBy:{id,name}|null, changedFields[]}</code>. One append-only entry per <code>PATCH /referral-doctors/:id</code> that changed at least one stored field (field keys, e.g. <code>mobileNumber</code>, <code>attachment</code>, <code>labTestList</code>); a no-op save records nothing. Stored in <code>referral_edit_logs</code> + junction <code>referral_doctor_edit_logs</code>. 404 if missing / deleted / another tenant's</td></tr>
+  <tr><td>GET /external-referrals/:id/edit-history</td><td>Business JWT</td><td><code>branch_admin:referrals__update_external_referral_user</code> (same as the update) — the external referral's Edit History Log, newest version first (<code>page</code>, <code>limit</code> default 10 / max 50): <code>{id, versionNo, changedAt, changedBy:{id,name}|null, changedFields[]}</code>. One append-only entry per <code>PATCH /external-referrals/:id</code> that changed at least one stored field (field keys, e.g. <code>mobileNumber</code>, <code>attachment</code>, <code>labTestList</code>); a no-op save records nothing. Stored in <code>referral_edit_logs</code> + junction <code>external_referral_edit_logs</code>. 404 if missing / deleted / another tenant's</td></tr>
+  <tr><td>GET /internal-referrals/:id/edit-history</td><td>Business JWT</td><td><code>branch_admin:referrals__update_internal_referral_user</code> (same as the update) — the internal referral's Edit History Log, newest version first (<code>page</code>, <code>limit</code> default 10 / max 50): <code>{id, versionNo, changedAt, changedBy:{id,name}|null, changedFields[]}</code>. One append-only entry per <code>PATCH /internal-referrals/:id</code> that changed at least one stored field (field keys, e.g. <code>mobileNumber</code>, <code>attachment</code>, <code>labTestList</code>); a no-op save records nothing. Stored in <code>referral_edit_logs</code> + junction <code>internal_referral_edit_logs</code>. 404 if missing / deleted / another tenant's</td></tr>
   <tr><td>POST /siteadmin/departments</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ (global template, code SA-Dep-{n})</td></tr>
   <tr><td>GET /siteadmin/departments</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ (global templates)</td></tr>
   <tr><td>GET /siteadmin/departments/:id</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ (global template)</td></tr>
@@ -620,6 +674,7 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>GET /invoices/:id/payments</td><td>Business JWT</td><td>intended <code>billing:read</code> — invoice payment history</td></tr>
   <tr><td>POST /invoices/:id/receive-payment</td><td>Business JWT</td><td>intended <code>billing:manage</code> — record an INVOICE or TDS receipt (separate rows per for/mode/ref; capped at outstanding)</td></tr>
   <tr><td>POST /invoices/:id/cancel</td><td>Business JWT</td><td>intended <code>billing:manage</code> — cancel with a mandatory reason (blocked once payments exist; number never reused)</td></tr>
+  <tr><td>POST /invoices/:id/print</td><td>Business JWT</td><td><code>FIN_INVOICE_LIST</code> — render a <b>B2B</b> invoice as a Referral Invoice PDF (binary <code>application/pdf</code>, not enveloped). Body <code>{ templateId? }</code> (a <code>referral_invoice</code> template; omitted = Configuration default). Answers <b>200</b>, <code>inline; filename="invoice-&lt;invoice number&gt;.pdf"</code>. The tenant logo is fetched server-side (5 s, 2 MB, http(s) only; private hosts skipped in production) and left out if it cannot be loaded. 422 <code>INVOICE_PRINT_BLOCKED_CANCELLED</code> / <code>INVOICE_PRINT_PARTY_NOT_SUPPORTED</code> / <code>INVOICE_PRINT_TEMPLATE_TYPE_MISMATCH</code> / <code>INVOICE_PRINT_TEMPLATE_EMPTY</code> / <code>INVOICE_PRINT_TEMPLATE_INACTIVE</code> / <code>INVOICE_PRINT_ORDERS_MISSING</code> (a source order was deleted). Template tags added: <code>invoice_round_off_formatted</code>, <code>invoice_has_tds</code>.</td></tr>
   <tr><td>GET /finance/payments</td><td>Business JWT</td><td>intended <code>billing:read</code> — consolidated payment ledger (order <code>PaymentDetails</code> + <code>InvoicePayment</code> merged, paginated, newest first); filters: branchId/dateFrom/dateTo/search/mode/type(DIRECT|INVOICE)/status(COMPLETED|CANCELLED|REFUNDED)/referral ids/userId. Status derived (REFUND row → REFUNDED; parent cancelled → CANCELLED)</td></tr>
   <tr><td>GET /finance/payments/summary</td><td>Business JWT</td><td>intended <code>billing:read</code> — KPI totals (cash/upi/bankTransfer/debitCard/creditCard + cancelled/refunded count+amount) over the same filters, ignoring mode/status; wallet/privilege/loyalty excluded</td></tr>
   <tr><td>POST /finance/settlements</td><td>Business JWT</td><td>intended <code>billing:manage</code> — create a settlement from selected Collection-report PAYMENT records (each collection row = one collected payment; server re-derives party + money from <code>sourcePaymentIds</code>; basis = each payment's REMAINING collected amount, so partial re-settlement across multiple settlements is allowed until fully settled; same-party enforced; enters PENDING_APPROVAL, proposed approvedAmount = remaining, capped at it)</td></tr>
@@ -923,6 +978,291 @@ coherent example: SiteAdmin <i>owner@kalnostics.com</i> created tenant <b>City D
   "timezone": "Asia/Kolkata", "currency": "INR",
   "dateFormat": "DD/MM/YYYY", "timeFormat": "12h", "language": "en"
 }, "meta": { "timestamp": "…" } }</pre>
+</div>
+
+<!-- ───────────────────────── PATIENT PORTAL AUTH ───────────────────────── -->
+<h2>Patient Portal Authentication</h2>
+<p>A third, isolated auth system (separate <code>'jwt-patient'</code> strategy +
+<code>type: "patient"</code> token). Reuses the platform-level credential/refresh
+tables; a patient token is rejected on every business/SiteAdmin route by
+construction. Flow is two-step — <strong>login then pick business</strong>.
+Credentials are enabled by staff (below); patients never self-register here.</p>
+
+<div class="ep" id="patient-issue-credentials">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patients/:id/login-credentials</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Staff action. Enables patient-portal login: uses the patient's own platform <code>Person</code> when set, otherwise creates a <strong>new, separate</strong> identity (it never attaches to an existing person by phone or email; phone/email are copied only when still free, else a generated <code>PTL-</code> username is used), creates credentials with the fixed temp password <code>Password@123</code> (bcrypt-hashed, <code>isTempPassword</code>), and records a <code>PersonTenantEnrollment</code>. Tenant + actor come from the token. Idempotent on an existing login (a staff+patient hybrid's password is kept). <code>POST …/login-credentials/reset</code> forces the password back to the temp password and ends her existing portal sessions. Both routes need the same permission as editing a patient's details (<code>403 PERMISSION_DENIED</code> otherwise). If her phone or email is already held by another login, the login uses the other handle (her email) or a generated <code>PTL-</code> username instead of failing (<code>handleFallback</code> in the response).</p>
+  <p><strong>Portal login shown to staff.</strong> <code>GET /api/v1/patients/:id</code> also returns <code>portalLogin: { identifier, type }</code> (<code>type</code> is <code>MOBILE</code>, <code>EMAIL</code> or <code>USERNAME</code>: her login mobile, else email, else generated <code>PTL-</code> username) or <code>null</code> when she has no account or no login yet (for example a draft) or her account is a staff member's. Never the password. The staff overview shows it as "Portal Login".</p>
+  <p><strong>Draft patients get no login yet.</strong> A patient saved with <code>status: "DRAFT"</code> still gets her account (identity) but no portal login and no lab enrolment, and <code>patient.created</code> is not raised. She is completed by an edit that sets <code>status: "CREATED"</code> (Register Patient) or by her first real order (<code>status: "ORDER"</code>, created or finalized from a draft order); then the login is created on her existing account, never a second one. Portal reads never list a draft patient. A draft on a staff member's mobile still returns <code>loginNumber: { status: 'blocked', reason: 'STAFF_ACCOUNT' }</code>, and so does the completing edit.</p>
+  <p><strong>Refused for a patient linked to a staff member's account.</strong> If the patient's own platform account is a staff member's, this (and <code>POST /patients/:id/login-credentials/reset</code>) answers 409 <code>PATIENT_LINKED_TO_STAFF_ACCOUNT</code> and writes nothing: the staff account is not marked "patient", not enrolled, and its password is never overwritten. The <code>enable-patient-login</code> backfill skips and reports these patients the same way.</p>
+  <p><strong>Also runs automatically on patient registration.</strong> Every <code>POST /api/v1/patients</code> (and the quotation + Create-Order inline patient, which share the same creation path) now auto-provisions this login after the patient commits — fire-and-forget, so it never blocks or rolls back registration. When a <strong>new</strong> login is generated and the patient has an <code>email</code>, a credentials email (login URL <code>FRONTEND_URL/patient/login</code>, login id, temp password, change-password reminder) is queued via the Exchange gateway. An already-existing login is only enrolled in the tenant — no email. No email on record → login created, email skipped. Existing patients/logins are unaffected.</p>
+  <p><strong>Family members.</strong> <code>POST /api/v1/patients/:id/family-members</code> also gives the new member her own login (separate path: new identity, never the head's, no email; if the <code>mobile</code> sent is her own number, meaning a valid mobile that differs from the head's and that no other identity or login holds, it is stored on her identity and she signs in with it, otherwise she gets a generated <code>PTL-XXXXXX</code> username). Its response adds <code>portalLogin: { "username": "PTL-K7H4M2" }</code> where <code>username</code> is the identifier she signs in with (the <code>PTL-</code> username or her own mobile number), or <code>null</code> if it could not be created; <code>GET …/family-members</code> returns <code>member.portalUsername</code> (generated usernames only). Patients with no identity (no <code>personId</code>, no phone/email) are skipped by the automatic step. The same Add Family Member request repeated within 30 seconds (same head, name, relationship and mobile) returns the member it already created instead of adding a second one.</p>
+  <p><strong>No way back to a draft.</strong> <code>PATCH /api/v1/patients/:id</code> with <code>status: "DRAFT"</code> for a patient who is already <code>CREATED</code> is <strong>refused with 409 <code>PATIENT_CANNOT_BECOME_DRAFT</code> and nothing is saved</strong>: a draft is hidden from the patient portal, so the change would lock her out of her login. A patient who is still a draft can be saved as a draft again; <code>DRAFT</code> to <code>CREATED</code> (completing her) is unchanged.</p>
+  <p><strong>Mobile edits.</strong> <code>PATCH /api/v1/patients/:id</code> with a changed <code>mobile</code> is <strong>refused with 409 <code>PATIENT_MOBILE_HELD_BY_ANOTHER_ACCOUNT</code> and nothing is saved</strong> when another person's account (a patient of another lab, a staff member, or a deleted account; identity phone and login phone are both checked) already holds the new number; a number her own account holds is fine, and family members and patients with no account are not checked. Otherwise it also moves the patient's login number when: she has a platform account that is not a staff member's and still holds her old number; and no other record of this lab shares the account. Being registered in several labs does not block it, and neither does a different first name on her other records (two people sharing one account both sign in with the new number). The record, account and login are written in one transaction while her account is locked, so two edits at the same moment cannot split them. Otherwise only the patient record changes. The response is the saved patient plus <code>loginNumber: { status, reason? }</code>: <code>moved</code>, <code>not_applicable</code> (mobile unchanged or invalid, or no account) or <code>blocked</code> with a <code>reason</code> (<code>STAFF_ACCOUNT</code>, <code>ACCOUNT_NOT_IN_SYNC</code>, <code>ANOTHER_RECORD_IN_THIS_LAB</code>, <code>NUMBER_IN_USE</code> only for a family member whose number another account holds, <code>SYNC_FAILED</code>); <code>not_applicable</code> also means her own account already holds the new number. A blocked login move never fails the edit; if another account takes the number in the very same instant the whole edit is refused (409, nothing saved). On registration (<code>POST /api/v1/patients</code>) <code>loginNumber: { status: 'blocked', reason: 'STAFF_ACCOUNT' }</code> is returned only when her typed mobile belongs to a staff member (a deleted staff identity or a staff login with no identity phone count too); she then gets her own account without that phone. A mobile edit to a number another active patient of the lab already has is refused with 409 <code>PATIENT_MOBILE_CONFLICT</code> even when it is written differently (<code>98765 43210</code>, <code>+9198765…</code>); family members are exempt. An <code>email</code> that belongs to another person (any lab, any letter case) is refused with 409 <code>PATIENT_EMAIL_CONFLICT</code>, like registration. A changed email also moves her login email, under the same safety rules as the mobile number; otherwise only the patient record changes.</p>
+  <p class="lbl">201 response</p>
+  <pre>{ "success": true, "data": {
+  "patientId": "uuid", "personId": "uuid", "loginIdentifier": "9876543210",
+  "tempPassword": "Password@123", "credentialsAlreadyExisted": false
+}, "meta": { "timestamp": "…" } }</pre>
+</div>
+
+<div class="ep" id="patient-login">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patient-portal/auth/login</span></div>
+  <div class="tags"><span class="tag pub">public</span></div>
+  <p>Step 1 — authenticate the platform identity (mobile, email or generated <code>PTL-</code> username + password). Returns a short-lived bootstrap token and the businesses the patient may enter. A number may be typed as <code>+91 98765 43210</code>, <code>98765-43210</code> or <code>098765 43210</code> (matched by its last 10 digits) and an email in any letter case; an exact match always wins. The <code>businesses</code> list only has labs where the patient still has an active record. Shared lockout (10 fails → 15 min). <code>403 PATIENT_NO_LOGIN_ACCESS</code> when the identity isn't enrolled as a patient anywhere.</p>
+  <p class="lbl">Request body</p>
+  <pre>{ "identifier": "9876543210", "password": "Password@123" }</pre>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": {
+  "bootstrapToken": "eyJhbGciOi…", "mustChangePassword": true,
+  "businesses": [ { "tenantId":"uuid","tenantName":"Flow Lab","tenantSlug":"flow-lab",
+                    "shortName":null,"logoUrl":null } ]
+}, "meta": { "timestamp": "…" } }</pre>
+</div>
+
+<div class="ep" id="patient-select-business">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patient-portal/auth/select-business</span></div>
+  <div class="tags"><span class="tag pub">public</span></div>
+  <p>Step 2 — exchange the bootstrap token + a chosen <code>tenantId</code> (from the login response) for a tenant-scoped access (15m) + refresh (30d) pair. The tenant is validated against the person's enrolments (<code>403 PATIENT_TENANT_NOT_SELECTABLE</code> otherwise). When <code>mustChangePassword</code> is true the session is restricted to change-password.</p>
+  <p class="lbl">Request body</p>
+  <pre>{ "bootstrapToken": "eyJhbGciOi…", "tenantId": "uuid" }</pre>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": {
+  "accessToken": "eyJhbGciOi…", "refreshToken": "a1b2c3…",
+  "patient": { "patientId":"uuid","personId":"uuid","tenantId":"uuid",
+               "branchId":"uuid","platformMrn":"KAL-…","name":"Sample Patient" },
+  "mustChangePassword": true
+}, "meta": { "timestamp": "…" } }</pre>
+</div>
+
+<div class="ep" id="patient-refresh">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patient-portal/auth/refresh</span></div>
+  <div class="tags"><span class="tag pub">public</span></div>
+  <p>Rotate a patient refresh token (single-use). Audience-isolated: a business refresh token is rejected here and vice-versa (<code>token_type</code>). Stays scoped to the selected tenant.</p>
+  <p class="lbl">Request body</p>
+  <pre>{ "refreshToken": "a1b2c3…" }</pre>
+</div>
+
+<div class="ep" id="patient-switch-business">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patient-portal/auth/switch-business</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>Switch an authenticated session to another of the patient's businesses — <strong>no re-login</strong> (mirrors business switch-profile). Returns a fresh access + refresh pair scoped to the target tenant. Blocked on a temp-password session. Powers the portal's lab switcher.</p>
+  <p class="lbl">Request body</p>
+  <pre>{ "tenantId": "uuid" }</pre>
+</div>
+
+<div class="ep" id="patient-home">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/home</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>Composed home summary for the logged-in <b>person</b>, consolidated across <b>every business (lab) they are enrolled in</b> and every branch within each. There is no single active business: each business is read inside its own tenant context and the slices are merged. Best-effort (empty/zero where a source is thin). <code>403 PATIENT_PASSWORD_CHANGE_REQUIRED</code> on a temp-password session.</p>
+  <p class="lbl">Query (optional)</p>
+  <pre>patientId  narrow the appointment and report parts to ONE viewable patient (self or a linked family member);
+           only ever intersected with each business's scope — a business that patient does not belong to adds nothing;
+           an id outside every scope gives an empty summary; a malformed id is 400</pre>
+  <p><b>Upcoming rule:</b> <code>upcomingAppointments</code> and <code>nextAppointment</code> use the same rule as <code>GET /patient-portal/appointments</code> (tab <code>upcoming</code>): New and Confirmed count until the appointment <b>time</b> passes (not until midnight); Checked-in and In-progress count until Completed.</p>
+  <p><b>Whose records:</b> <code>upcomingAppointments</code>, <code>reportsReady</code>, <code>nextAppointment</code> and <code>reportsReady[]</code> cover the person's own record(s) plus linked family members in each business (same scope as Lab Orders). <code>balanceDue</code> / <code>billsCount</code> use the <b>same scope</b>: all viewable people when <code>patientId</code> is omitted, only that patient's bills when it is given.</p>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": {
+  "patient": { "patientId":"","name":"Mr Sahu Kumar","firstName":"Sahu","initials":"SK","platformMrn":"KAL-…",
+               "photoUrl":null,"tenantId":"","tenantName":"All businesses" },
+  "stats": { "upcomingAppointments":1,"reportsReady":3,"unreadMessages":null,"balanceDue":1250,"billsCount":2 },
+  "nextAppointment": { "orderCode":"…","appointmentAt":"…","appointmentType":"OPD",
+                       "doctorName":"Dr. Sunakshi Doc","doctorSpeciality":"Dentist","patientName":"Sahu Kumar",
+                       "branchName":"Main","reason":"test","status":"NEW","cancellationCutoffHours":6,
+                       "tenantId":"uuid","tenantName":"Flow Lab","timeZone":"Asia/Kolkata" },
+  "reportsReady": [ { "id":"uuid","orderId":"uuid","testName":"FSH","orderNo":"ORD-00825","orderDate":"2026-11-16",
+                      "branchName":"Main Branch","branchCity":"Pune","patientId":"uuid","patientName":"Sahu Kumar",
+                      "publishedAt":"2026-11-16T19:49:09.890Z","tenantId":"uuid","tenantName":"Flow Lab" } ],
+  "recentMessages": []
+}, "meta": { "timestamp": "…" } }</pre>
+  <p>Counts and balances are <b>summed across businesses</b>; <code>nextAppointment</code> is the single earliest; <code>reportsReady</code> is the 5 newest across businesses. <code>stats.reportsReady</code> = reports published in the <b>current calendar month</b>, each business counted on <b>its own clock</b>; the list is the 5 newest of all time (PUBLISHED reports of placed orders; a cancelled order's reports are left out; a report with no publish date sorts last). <code>orderDate</code> is the <b>order</b> date. Open a report's PDF with <code>GET /patient-portal/lab-orders/{orderId}/reports/{id}/pdf?tenantId={tenantId}</code>. <code>unreadMessages</code> is <code>null</code> until a patient inbox exists (the screen shows "coming soon"). <code>cancellationCutoffHours</code> is the branch's "cancellation closes N hours before" setting and <code>timeZone</code> is the appointment's business clock.</p>
+</div>
+
+<div class="ep" id="patient-businesses">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/businesses</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>The businesses (labs) this patient can switch into, for the lab switcher.</p>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": [
+  { "tenantId":"uuid","tenantName":"Flow Lab","tenantSlug":"flow-lab","shortName":null,"logoUrl":null }
+], "meta": { "timestamp": "…" } }</pre>
+</div>
+
+<div class="ep" id="patient-viewable">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/patients</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>The patients this person may view across <b>every business</b> they belong to: in each business (alphabetical) their own record first, then the family members linked there (a family link belongs to one business, and a family member is a patient row with no login, so only the head sees them). Feeds the \"Viewing\" dropdown; every row names its business.</p>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": [
+  { "patientId":"uuid","name":"Sahu Kumar","relationship":"SELF","isSelf":true,"tenantId":"uuid","tenantName":"Flow Lab" },
+  { "patientId":"uuid","name":"Shree Kumar","relationship":"DAUGHTER","isSelf":false,"tenantId":"uuid","tenantName":"Flow Lab" }
+], "meta": { "timestamp": "…" } }</pre>
+</div>
+
+<div class="ep" id="patient-appointments">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/appointments</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>The patient's appointments (orders saved as APPOINTMENT) across <b>every business the person is enrolled in</b> and every branch within each. Read-only. Each business is read for its first <code>page × limit</code> rows, merged and sliced to the page; <code>meta.total</code> is the sum of the per-business totals. Scope = the person's own record and linked family members in each business (same as Home and Lab Orders).</p>
+  <p class="lbl">Tabs (one rule, shared with the Home card)</p>
+  <pre>upcoming   New, Confirmed, Checked-in, In-progress. New and Confirmed leave Upcoming at the appointment TIME (not midnight);
+           Checked-in and In-progress stay until Completed. Soonest first. (default)
+tentative  New only, inside Upcoming.   confirmed  Confirmed only, inside Upcoming.
+history    everything else: Completed, Cancelled, Rescheduled, and a New/Confirmed appointment whose time has passed. Newest first.</pre>
+  <p class="lbl">Query (all optional)</p>
+  <pre>tab        upcoming | tentative | confirmed | history
+status     narrow further to one status (useful on history)
+page (default 1) · limit (default 10, max 100)
+tenantId   narrow to ONE business; only ever intersected with the person's businesses
+patientId  narrow to ONE viewable patient; an id outside the scope returns an empty list
+type       DIAGNOSTIC | OPD | RADIOLOGY ("Appointment with")
+visit      CLINIC | HOME | TELECONSULTATION ("Consultation type")
+search     appointment number, patient, doctor or branch (literal text: % and _ are not wildcards)</pre>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": [
+  { "orderId":"uuid","code":"APT-25112026-0021","appointmentAt":"2026-11-26T05:00:00.000Z",
+    "status":"CONFIRMED","appointmentType":"DIAGNOSTIC",
+    "patientId":"uuid","patientName":"Riya Sharma","isSelf":false,
+    "doctorName":null,"doctorSpeciality":null,"branchName":"Main Branch","visit":"CLINIC",
+    "paidAmount":0,"netAmount":250,"balanceAmount":250,
+    "reason":null,"cancellationCutoffHours":2,
+    "tenantId":"uuid","tenantName":"Kalnostic Test Lab","timeZone":"Asia/Kolkata" }
+], "meta": { "total":5,"page":1,"limit":10,"totalPages":1,"timestamp":"…" } }</pre>
+  <p><code>appointmentAt</code> is a UTC instant: show it on <code>timeZone</code> (the lab's clock). <code>status</code>: NEW (shown to patients as Tentative) · CONFIRMED · CHECKED_IN · IN_PROGRESS · COMPLETED · CANCELLED · RESCHEDULED. <code>reason</code> is always <code>null</code> for now (where to store it is not decided). <code>400</code> for a bad filter, <code>401</code> without a patient token (a staff token is refused).</p>
+</div>
+
+<div class="ep" id="patient-appointment-counts">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/appointments/counts</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>How many appointments each tab shows, summed over every business. Same scope and tab rules as the list. Accepts <code>tenantId</code>, <code>patientId</code>, <code>type</code>, <code>visit</code>, <code>search</code>; <code>tab</code>, <code>status</code>, <code>page</code> and <code>limit</code> are refused (<code>400</code>).</p>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": { "upcoming":5, "tentative":2, "confirmed":2, "history":3 }, "meta": { "timestamp":"…" } }</pre>
+  <p>Tentative and Confirmed sit inside Upcoming, so <code>tentative + confirmed ≤ upcoming</code>.</p>
+</div>
+
+<div class="ep" id="patient-lab-orders">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>The patient's lab orders (orders with a lab/diagnostics section), newest first, across <b>every business the person is enrolled in</b> and every branch within each. Read-only. Each business is read for its newest <code>page × limit</code> rows, merged and sliced to the page; <code>meta.total</code> is the sum of the per-business totals. Scope = the person's own record and linked family members in each business; drafts, quotes and appointments never appear, cancelled orders do.</p>
+  <p class="lbl">Query (all optional)</p>
+  <pre>page (default 1) · limit (default 10, max 100)
+tenantId   narrow to ONE business (the "Business" filter); only ever intersected with the person's businesses — anything else is an empty list
+patientId  narrow to ONE viewable patient; only ever intersected with the scope — an id outside it returns an empty list
+search     order number, external order id, or a test/panel name
+dateFrom / dateTo   inclusive ISO dates on the order date</pre>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": [
+  { "orderId":"uuid","orderNo":"ORD2026/11/16/0006","orderDate":"2026-11-16",
+    "patientId":"uuid","patientName":"Amit Sharma",
+    "branchName":"Main Branch","branchCity":"Pune",
+    "tests":["Complete Urine Examination","BUN, Body Fluid"],
+    "status":"PARTIALLY_COMPLETE","reportStatus":"PARTIALLY_PUBLISHED",
+    "publishedReportCount":2,"canDownloadReports":true,"billStatus":"PAID",
+    "tenantId":"uuid","tenantName":"Flow Lab" }
+], "meta": { "total":13,"page":1,"limit":10,"totalPages":2,"timestamp":"…" } }</pre>
+  <p><code>status</code> is testing progress, not publish state: <code>PENDING</code> (no test has reached reporting) · <code>IN_PROGRESS</code> · <code>PARTIALLY_COMPLETE</code> · <code>COMPLETE</code> (every test line is approved or published; a line with no report yet counts as unfinished) · <code>CANCELLED</code>. <code>reportStatus</code>: <code>NOT_PUBLISHED</code> · <code>PARTIALLY_PUBLISHED</code> · <code>PUBLISHED</code>. <code>orderNo</code> is the external order id, else the order code. <code>403 PATIENT_PASSWORD_CHANGE_REQUIRED</code> on a temp-password session; a staff token gets <code>401</code>.</p>
+</div>
+
+<div class="ep" id="patient-lab-order-detail">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders/:orderId?tenantId=</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>One lab order with per-test report rows. <code>tenantId</code> (optional query) names the business the order belongs to (from the list row); without it the session's business is used; it is always checked against the person's businesses, and any other value is the same plain 404. Any order that is not a lab order of a patient in the scope (not yours, unknown id) is the same <code>404 PATIENT_LAB_ORDER_NOT_FOUND</code>.</p>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": {
+  "…every list field…",
+  "orderTime":"10:30","referringDoctorName":null,"billNo":"DIG-720",
+  "testRows": [
+    { "reportId":"uuid","testName":"Complete Urine Examination","groupName":null,
+      "isPublished":true,"publishedAt":"2026-11-16T19:49:09.890Z" },
+    { "reportId":null,"testName":"BUN, Body Fluid","groupName":null,
+      "isPublished":false,"publishedAt":null }
+  ],
+  "locale": { "timeZone":"Asia/Kolkata","dateFormat":"DD/MM/YYYY","timeFormat":"12h" }
+}, "meta": { "timestamp": "…" } }</pre>
+  <p>A panel expands into its member tests (<code>groupName</code> = the panel), including members with no report yet. <code>reportId</code> is present only for a published report on a non-cancelled order; an unpublished test's internal status is never exposed. <code>publishedAt</code> can be <code>null</code> on a published report.</p>
+</div>
+
+<div class="ep" id="patient-lab-order-reports-pdf">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders/:orderId/reports.pdf?tenantId=</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>All of the order's <b>PUBLISHED</b> reports (business named by the optional <code>tenantId</code> query, as on the detail route) as one merged PDF (<code>application/pdf</code>, inline, binary — no JSON envelope). Fetch it with the Authorization header (a plain link cannot send it).</p>
+  <p class="lbl">Errors</p>
+  <pre>404 PATIENT_LAB_ORDER_NOT_FOUND     order not in the patient's scope
+404 PATIENT_REPORT_NOT_AVAILABLE    nothing published yet
+403 PATIENT_REPORT_NOT_AVAILABLE    cancelled order, or withheld by the lab's rules (e.g. a referrer's credit restriction)
+503 PATIENT_REPORT_NOT_AVAILABLE    the lab has no usable print template
+(message is always "Report not available. Please contact the lab." — the lab's private figures are never returned)</pre>
+</div>
+
+<div class="ep" id="patient-lab-order-report-pdf">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/lab-orders/:orderId/reports/:reportId/pdf?tenantId=</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>One <b>PUBLISHED</b> report as a PDF. The report must be published and must sit on this order, and the order must be in the patient's scope — a report id alone is never enough. Take <code>reportId</code> from the order detail's <code>testRows</code>. Errors as above; an unpublished report id, or one from another order, is <code>404 PATIENT_REPORT_NOT_AVAILABLE</code>.</p>
+</div>
+
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>The bill as a PDF (<code>application/pdf</code>, inline, binary — no JSON envelope). It goes through the staff print path, so the lab's "print bill only for paid billings" branch setting applies. Fetch it with the Authorization header (a plain link cannot send it).</p>
+  <p class="lbl">Errors</p>
+  <pre>404 PATIENT_BILL_NOT_FOUND         not a bill in the patient's scope
+403 PATIENT_BILL_NOT_AVAILABLE     the lab only allows paid bills to be printed
+503 PATIENT_BILL_NOT_AVAILABLE     the lab has no usable bill template
+(message is always "Bill not available. Please contact the lab.")</pre>
+</div>
+
+<div class="ep" id="patient-transactions">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/transactions</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>Paginated transaction history for the authenticated patient — the <strong>same</strong> payment records shown under a bill's Payment History (no separate store). Consolidated across <strong>every branch</strong> of the active tenant; scoped to the session's person + tenant. Only real collections appear (PAYMENT rows with money, not reverted); refunds, reverted and ₹0 draft rows are excluded. No branch filter. <code>transactionType</code> is exactly one of <code>APPOINTMENT</code> / <code>ORDER</code> (collected inline at order creation) / <code>BILL</code> (collected later via Make Payment); an appointment order always wins (from its appointment FK).</p>
+  <p class="lbl">Query params</p>
+  <pre>page=1&amp;limit=10         # limit max 100
+dateFrom=ISO&amp;dateTo=ISO  # optional inclusive date-range filter</pre>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": [
+  { "id":"uuid", "dateTime":"2026-11-03T00:00:00.000Z", "patientName":"Sahu Kumar",
+    "totalPayment":11100, "transactionType":"ORDER", "transactionTypeLabel":"Lab Test / Order" }
+], "meta": { "total":147,"page":1,"limit":10,"totalPages":15,"timestamp":"…" } }</pre>
+  <p>The page's "Payment Status" and "Source" columns are intentionally blank for now, so they are not returned.</p>
+</div>
+
+<div class="ep" id="patient-transaction">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/transactions/:id</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>One transaction's full detail for the detail modal, <strong>owner-checked</strong>: the payment's order must belong to one of the session person's patient records in the tenant, else <code>404 TRANSACTION_NOT_FOUND</code> (no info leak). <code>order.appointmentAt</code> is the ORDER's appointment date/time (null for non-appointment orders) — never the transaction timestamp. <code>refundDate</code> is the order's latest refund date, or null.</p>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": {
+  "id":"uuid", "amount":11100, "transactionId":"uuid",
+  "transactionType":"ORDER", "transactionTypeLabel":"Lab Test / Order",
+  "billOrderId":"uuid",
+  "order": { "patientName":"Sahu Kumar", "patientId":"PAT-…", "appointmentAt":null,
+             "orderId":"ORD-00323", "billStatus":"PAID", "billStatusLabel":"Paid",
+             "branchName":"Main" },
+  "payment": { "transactionId":"uuid", "paidOn":"2026-11-03T00:00:00.000Z",
+               "amount":11100, "paidVia":"Cash", "refundDate":null }
+}, "meta": { "timestamp": "…" } }</pre>
+</div>
+
+<div class="ep" id="patient-change-password">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patient-portal/auth/change-password</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>Change the patient's password (requires the current one). Reachable on a temp-password session — this is how a patient clears the staff-issued temp password. Clears the temp flag and revokes existing patient sessions (log in again afterwards). The shared temporary password cannot be chosen as the new password (<code>422 INVALID_PASSWORD</code>).</p>
+  <p class="lbl">Request body</p>
+  <pre>{ "currentPassword": "Password@123", "newPassword": "MyNewPass2" }</pre>
+</div>
+
+<div class="ep" id="patient-me">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-portal/auth/me</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>Current patient session info. On a temp-password session returns <code>403 PATIENT_PASSWORD_CHANGE_REQUIRED</code> until the password is changed.</p>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true, "data": {
+  "person_id":"uuid","patient_id":"uuid","tenant_id":"uuid","active_branch_id":"uuid",
+  "platform_mrn":"KAL-…","is_patient_context":true,"must_change_password":false
+}, "meta": { "timestamp": "…" } }</pre>
+</div>
+
+<div class="ep" id="patient-logout">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patient-portal/auth/logout</span></div>
+  <div class="tags"><span class="tag biz">patient JWT</span></div>
+  <p>Revoke the person's patient refresh tokens (business sessions, if any, untouched).</p>
 </div>
 
 <!-- ───────────────────────── BRANCHES ───────────────────────── -->
@@ -1263,6 +1603,54 @@ coherent example: SiteAdmin <i>owner@kalnostics.com</i> created tenant <b>City D
   <p>Reactivate a suspended business — sets <code>subscriptionStatus</code> to <code>ACTIVE</code>.</p>
 </div>
 
+<!-- ───────────────────────── SUBSCRIPTION USAGE API ───────────────────────── -->
+<h2 id="subscription-usage">Subscription Usage API <span style="font-size:13px;color:var(--muted)">(inbound — called by the subscription scheduler)</span></h2>
+<div class="note">The external <b>subscription service</b> calls Kalnostics (ported 1:1 from EzHealthTrack
+<code>subscription/api/*</code>). These routes keep their <b>exact legacy URLs</b> and are served
+<b>outside the <code>/api/v1</code> prefix</b> (excluded in <code>main.ts</code>, like the EMI routes),
+so the scheduler calls the same <code>/subscription/api/…</code> URLs with only a host change. They are
+<b>Public</b> (no business JWT) and authenticate with the shared <code>key</code> / <code>secret</code>
+headers (= <code>SUBSCRIPTION_API_KEY</code> / <code>SUBSCRIPTION_API_SECRET</code>), checked
+constant-time and <b>fail-closed</b> (<code>401 SUBSCRIPTION_API_UNAUTHORIZED</code>).
+<code>business_id</code> (integer) is resolved to a tenant via <code>legacyTenantId</code> →
+<code>exchangeTenantId</code>; no match returns HTTP 200 with <code>{ s:"500", m:"Business not found!" }</code>.
+Responses are the raw EzHealthTrack <code>{ s, m, data }</code> envelope (these routes <b>bypass the global
+response interceptor</b>). Usage reporting is <b>send-only</b> (nothing persisted); metrics with no source
+yet (<code>transaction_failed</code>, <code>transaction_commission_ez/pg</code>,
+<code>whatsapp_marketing</code>, <code>cms</code>, <code>user-app-sales/phlebo</code>,
+<code>adapter_filled</code>) are emitted as <code>0</code>.</div>
+
+<div class="ep" id="subscription-generate-report">
+  <div><span class="m get">GET</span><span class="path">/subscription/api/generateBusinessFeatureReport</span></div>
+  <div class="tags"><span class="tag">Public</span><span class="tag">key/secret headers</span><span class="tag">no /api/v1</span></div>
+  <p>Scheduled daily/monthly report for one business. Query: <code>business_id</code> (required),
+  <code>report_context</code> = <code>yesterday</code> (default) / <code>today</code> (daily set) or
+  <code>monthly</code> (monthly set).</p>
+  <pre>{ "s":"200","m":"Business feature report","data":{ "business_id":347,"report_type":"daily",
+  "date_from":"2026-11-25 00:00:00","date_to":"2026-11-25 23:59:59",
+  "features":{ "order_count":{"count":12},"order_amount":{"value":48200},"sms":{"count":30} } } }</pre>
+</div>
+
+<div class="ep" id="subscription-feature-count">
+  <div><span class="m post">POST</span><span class="path">/subscription/api/businessFeatureCount</span></div>
+  <div class="tags"><span class="tag">Public</span><span class="tag">key/secret headers</span><span class="tag">no /api/v1</span></div>
+  <p>Ad-hoc count for an explicit period + feature subset. Body: <code>business_id</code> (required),
+  optional <code>bill_period_from</code>/<code>bill_period_to</code>
+  (<code>YYYY-MM-DD</code> or <code>YYYY-MM-DD HH:mm:ss</code>) and optional <code>bill_features[]</code>
+  (defaults to the full catalogue). <code>data</code> is the <code>{ code → metric }</code> map.</p>
+</div>
+
+<div class="ep" id="subscription-change-status">
+  <div><span class="m get">GET</span><span class="path">/subscription/api/changeBusinessStatus</span></div>
+  <div class="tags"><span class="tag">Public</span><span class="tag">key/secret headers</span><span class="tag">no /api/v1</span></div>
+  <p>Suspend / reactivate a business (dunning). Query: <code>business_id</code> (required),
+  <code>grace_period</code> (required, days, <code>&gt; 0</code>), <code>action</code> =
+  <code>suspend</code> | <code>active</code>. Sets <code>Tenant.subscriptionStatus</code>
+  (<code>SUSPENDED</code>/<code>ACTIVE</code>) and fires the suspend/reinstate notification; a suspend is
+  held off while <code>gracePeriodEndsAt</code> is still in the future
+  (<code>{ s:"200", m:"Business is within the grace period; not suspended." }</code>).</p>
+</div>
+
 <!-- ───────────────────────── LAB TESTS ───────────────────────── -->
 <h2 id="lab-tests">Lab Tests <span style="font-size:13px;color:var(--muted)">(nested under a master data)</span></h2>
 <div class="note">Lab tests live inside a <b>master data</b> container and are addressed as
@@ -1467,7 +1855,18 @@ tests never appear regardless of status.</div>
   member becomes the display label the sheet uses (<code>SINGLE_STEP</code> → <code>"Single Step"</code>).
   Applies to every field on the test/sample/result-parameter/reference-range/value DTOs.</p>
   <pre>{ "success": true, "data": { "created": 1, "updated": 1, "skipped": [
-  { "rowLabel": "Row 5", "errors": [ "Price Maximum must be ≤ Price MSRP" ] } ] } }</pre>
+  { "rowLabel": "Row 5", "errors": [ "Price Maximum must be ≤ Price MSRP" ] } ],
+  "unresolvedClassifications": [], "sampleNameNotices": [], "ignoredColumnNotices": [] } }</pre>
+  <p><b>Abnormal Flag Logic (v1.3).</b> The style is one optional column in the Result Parameter block,
+  <code>abnormal flag logic</code>, right after <code>result rounding type</code> — one of the 16 labels
+  (9 basic: Red, Bold, Italic, Bold Italic, Bold and Red, Italic and Red, Bold Italic and Red, Underline, Colour Highlight;
+  plus <code>… with High and Low</code> for the first 7, Quantitative only), any letter case, or the enum name. A blank cell
+  keeps an existing parameter's style (a new parameter with a blank cell is saved with no style; a style can only be
+  cleared on the Master Data screen). A word the system does not have, or a
+  High/Low style on a Semi-Quantitative / Qualitative parameter, skips the test; the messages name the typed word or
+  <code>Parameter "X" (CODE)</code>, and every such parameter of the test is listed. A file exported before the change has
+  <code>ABNORMAL FLAG LOGIC</code> columns in the Reference Range / Reference Value blocks: they are not read, and
+  <code>ignoredColumnNotices</code> (array of plain sentences, <code>[]</code> for a current file) says so.</p>
 </div>
 
 <div class="ep" id="lt-get">
@@ -2392,18 +2791,20 @@ config (Order/Quotation/Appointment/Patient-UMID external ids) is a separate sib
 
 <div class="ep" id="registration-settings-get">
   <div><span class="m get">GET</span><span class="path">/api/v1/registration-settings</span></div>
-  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:settings</code></span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:registration_settings__view_registration_settings</code></span></div>
   <p>The active branch's Registration settings (tenant from JWT, branch from the caller's active profile) —
   one row per branch, created with schema defaults on first access. Never 404s. ~50 fields grouped by
   heading: <code>General_*</code>, <code>Quotation_*</code>, <code>ChargesAndDeductions_*</code>,
   <code>CancellationAndRefund_*</code>, <code>ReferralAndStaffPermissions_*</code>, <code>BillingMenu_*</code>,
-  <code>Appointment_*</code>, <code>Patients_*</code>, <code>EmergencyPricing_*</code>. Gated by the <code>registration:settings</code>
-  permission (<code>PermissionGuard</code>); <code>business_admin</code>/<code>administrator</code> bypass.</p>
+  <code>Appointment_*</code>, <code>Patients_*</code>, <code>EmergencyPricing_*</code>. Read by the Registration
+  Settings page; gated by the view-registration-settings permission (<code>PermissionGuard</code>);
+  <code>business_admin</code>/<code>administrator</code> bypass. Operational screens read the same row via the
+  login-only <a href="#registration-settings-effective">effective settings</a> instead.</p>
 </div>
 
 <div class="ep" id="registration-settings-save">
   <div><span class="m put">PUT</span><span class="path">/api/v1/registration-settings</span></div>
-  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:settings</code></span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:registration_settings__update_registration_settings</code></span></div>
   <p>Upsert the active branch's Registration settings (partial patch — omitted fields keep their
   previously-saved value, or the schema default on first save). Cross-field rules: every
   <code>Minimum*Percent</code> must not exceed its paired <code>Maximum*Percent</code> (TDS, discount,
@@ -2433,9 +2834,23 @@ config (Order/Quotation/Appointment/Patient-UMID external ids) is a separate sib
   it from Create Order — no settings permission needed). No active branch → <code>active: false</code>.</p>
 </div>
 
+<div class="ep" id="registration-settings-effective">
+  <div><span class="m get">GET</span><span class="path">/api/v1/registration-settings/effective</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">login-only</span></div>
+  <p>The active branch's Registration settings <b>as they apply</b> — the read the operational screens use
+  (Create Order / Create Patient, Billings, Order Console, Quotations) to honour the saved toggles, e.g.
+  <code>Patients_AllowB2bPatientWithoutMobile</code> makes Mobile optional on B2B orders. Same row and shape as
+  <a href="#registration-settings-get">GET /registration-settings</a> — the row the backend enforces with
+  (<code>getForBranch</code>: the branch's own row, created with defaults on first access). Login-only: the
+  view/update-registration-settings permissions control who may open and change the settings page, never
+  whether the saved settings take effect, so a user without them still gets the real saved values (not the
+  defaults). Tenant + branch from the JWT / active profile; no active branch →
+  <span class="pill">404 BRANCH_NOT_FOUND</span>.</p>
+</div>
+
 <div class="ep" id="registration-settings-business-get">
   <div><span class="m get">GET</span><span class="path">/api/v1/registration-settings/business</span></div>
-  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:settings</code></span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:registration_settings__view_registration_settings</code></span></div>
   <p>The tenant-level ("business") Registration settings — the single <code>branchId = null</code> row,
   created with defaults on first access. Branches that have not customised their own row fall back to
   this. Same field set as the branch row. Business Admins (no active branch) edit this tier.</p>
@@ -2443,7 +2858,7 @@ config (Order/Quotation/Appointment/Patient-UMID external ids) is a separate sib
 
 <div class="ep" id="registration-settings-business-save">
   <div><span class="m put">PUT</span><span class="path">/api/v1/registration-settings/business</span></div>
-  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:settings</code></span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:registration_settings__update_registration_settings</code></span></div>
   <p>Save (partial patch) the tenant-level ("business") Registration settings (<code>branchId = null</code>).
   Same cross-field validation as the branch PUT. Audited under <code>AuditModule.REGISTRATION_SETTINGS</code>.</p>
 </div>
@@ -2489,6 +2904,18 @@ QUOTE→ORDER, APPOINTMENT before check-in); once active it is frozen. Optional 
 the state the client priced with — a mismatch → <span class="pill">409 EMERGENCY_PRICING_CHANGED</span>.
 <code>POST /pricing/calculate</code> accepts the same optional <code>emergencyPricing</code> for the preview, and
 <code>GET /branch-lab-tests/options</code> returns each test's <code>emergencyPrice</code>.</div>
+
+<div class="note"><b>An active order keeps the prices it was billed at.</b> Master-data edits and syncs update branch
+tests/panels in place, so <code>PATCH /orders/:id</code> no longer re-prices <b>kept</b> lines (items sent with an existing
+<code>id</code>) once the order is active (ORDER, or a checked-in appointment): their <code>unitPrice</code> and
+<code>catalogSnapshot</code> are left untouched, and the discount/TDS gates use the stored price. Only newly added lines
+(no <code>id</code>, or removed-then-re-added) are priced from the current list and snapshotted. DRAFT / QUOTE /
+not-yet-checked-in APPOINTMENT still follow the current list. <code>OrderItem.catalogSnapshot</code> (returned on each item of
+<code>GET /orders/:id</code>; <code>null</code> on direct lines) records the test/panel as sold: <code>v</code>, <code>kind</code>,
+<code>name</code>, <code>code</code>, <code>departmentId</code>, <code>listId</code>, <code>listPrice</code>, <code>emergencyPrice</code>,
+<code>priceMsrp</code>, <code>isAllowDiscounts</code>, <code>tat</code>, <code>schedule</code>, <code>capturedAt</code>
+(<code>backfilled: true</code> on rows migrated from before the column existed). <code>POST /pricing/calculate</code> accepts optional
+<code>orderId</code> + <code>keptItemIds</code> so the Update Order preview prices kept lines at their sold price.</div>
 
 <div class="note"><b>Lab test Age Restriction is enforced on orders.</b> <code>POST /orders</code> (every status except
 QUOTE) rejects a test line whose branch test is age-restricted — and a panel line containing such a member — when the
@@ -2992,7 +3419,7 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   defaults <code>ACTIVE</code>). <code>content</code> is rich-text HTML (Tiptap editor on the
   frontend), sanitized on render, not on write. <span class="pill">409
   OVERALL_RESULT_TEMPLATE_NAME_CONFLICT</span> if <code>name</code> already exists (active rows,
-  this tenant). Requires the Technician/Laboratory module's write permission — a technician-only
+  this tenant). Requires the Reporting (lab_operations) module's write permission — a technician-only
   token is rejected with <span class="pill">403</span>.</p>
 </div>
 
@@ -3041,6 +3468,38 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <p>Soft delete (<code>deletedAt</code>). A report that already applied this template keeps its
   snapshotted <code>overallResultContent</code> — deleting the template does not retroactively
   blank existing reports, it only removes the template from future pickers.</p>
+</div>
+
+<div class="ep" id="lr-results">
+  <div><span class="m patch">PATCH</span><span class="path">/api/v1/lab-reports/:id/results</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Save a report's observed values. Body <code>{ "values": [ { resultParamId, observed1?, observed2?, unit?, methodology?,
+  referenceRangeId?, referenceDisplay?, flagOption?, highlightLogic? } ] }</code>.</p>
+  <p><b>Abnormal Flag Logic (v1.3).</b> <code>flagOption</code> is the technician's choice for the row —
+  <code>DEFAULT</code> (the system decides: a Quantitative value outside its range prints in the parameter's style;
+  everything else prints Normal, as does a parameter that has no style set), <code>HIGHLIGHT</code> (always prints in the chosen style) or <code>NOT_HIGHLIGHT</code> (always
+  Normal). <code>highlightLogic</code> is the Highlight style and is kept only under <code>HIGHLIGHT</code>; omitted/null
+  means "the parameter's own style" (Bold and Red when the parameter has none). It may be one of the 9 basic styles only — a <code>… with High and Low</code> style is
+  <span class="pill">422 VALIDATION_ERROR</span>. Omitting <code>flagOption</code> leaves the stored choice as it is (a new row
+  starts on <code>DEFAULT</code>). The old <code>highlightInReport</code> field is no longer accepted (400).</p>
+  <p><b>Finished reports do not change.</b> <code>POST /lab-reports/:id/validate</code> freezes how each reading prints
+  (Observed 1 and Observed 2 style, the High/Low word, the abnormal tag) plus the parameter's name, group, order, result type
+  and configured Note, in the same transaction as the status change. While the report is Result Done / Approved / Published
+  every print (single, Print All, shared and public) reads that frozen copy, so a later Master Data edit or branch sync cannot
+  change it; the technician's own parameter Note stays live. The Overall Result is locked from Validation Pending onwards
+  (<code>PATCH /lab-reports/:id/overall-result/:resultParamId</code> → <span class="pill">409 LAB_REPORT_OVERALL_RESULT_NOT_EDITABLE</span>),
+  like the values and the Notes. Edit Report, Re-run, a sample return and Error Reported drop the
+  frozen copy, and the next validate freezes it again under that day's rules. A finished report with no frozen copy (finished
+  before this feature and not yet backfilled) prints with the live rules and logs a warning;
+  <code>pnpm backfill:print-snapshots</code> (dry run by default, <code>-- --apply</code> to write) freezes those once, with
+  the rules they printed with before.</p>
+  <p>Picking a Highlight style other than the parameter's own (Bold and Red when the parameter has no style) needs the
+  <b>Change abnormal style</b> permission (<code>lab_operations:reporting__change_abnormal_style</code>, granted by default
+  to every role that has the Reporting (lab_operations) module); re-saving a style already saved on that row does not. Without the permission →
+  <span class="pill">403 ABNORMAL_STYLE_CHANGE_NOT_ALLOWED</span> and nothing is written. A Re-run or a return resets the
+  choice to <code>DEFAULT</code>. A value is a comparable number when it is an optional <code>+</code>/<code>-</code>, digits and
+  at most one decimal point (<code>135</code>, <code>-2.1</code>, <code>.5</code>); <code>&lt;5</code>, <code>1,200</code>,
+  <code>1e3</code> and text are not, and print Normal under Default.</p>
 </div>
 
 <div class="ep" id="ort-apply">
@@ -3188,6 +3647,72 @@ length of the matching notes list.</p>
   test of an order shows the same counts. Drives the Sample / Technician Notes icons beside Report Status.</p>
 </div>
 
+<h2 id="accession-settings">Accession — Module Settings</h2>
+<div class="note">Per-branch Accession Module Settings (Master Data lists, Sample/Order Barcode settings, acceptance
+rules). Business-authenticated; tenant from the JWT, branch from the active profile. Bruno:
+<code>bruno/50 Accession</code>, requests 34, 35 and 54.</div>
+
+<div class="ep" id="accession-settings-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/accession/settings</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>accession:accession_settings__view_accession_settings</code></span></div>
+  <p>The active branch's effective settings for the Accession Settings page: the stored row merged over the module
+  defaults, plus the tenant-wide barcode counters and previews. Gated by the view-accession-settings permission
+  (<code>PermissionGuard</code>); <code>business_admin</code>/<code>administrator</code> bypass. Operational screens read
+  the same object via the login-only <a href="#accession-settings-effective">effective settings</a> instead.
+  No active branch → <span class="pill">404 BRANCH_NOT_FOUND</span>.</p>
+</div>
+
+<div class="ep" id="accession-settings-save">
+  <div><span class="m put">PUT</span><span class="path">/api/v1/accession/settings</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>accession:accession_settings__update_accession_settings</code></span></div>
+  <p>Save a partial patch of the active branch's settings and return the effective settings. An omitted Master
+  Data list keeps its last-saved value; min/max accept-time and warning/critical thresholds are cross-validated
+  (<span class="pill">422 VALIDATION_ERROR</span>). Audited under <code>AuditModule.ACCESSION</code>.</p>
+</div>
+
+<div class="ep" id="accession-settings-effective">
+  <div><span class="m get">GET</span><span class="path">/api/v1/accession/settings/effective</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">login-only</span></div>
+  <p>The active branch's settings <b>as they apply</b> — the read the operational screens use (In-House / Internal
+  Referral / External Referral / Outsource worklists, Sample Search, Order Overview) for the Master Data lists
+  (tube types, sample conditions, repeat / rejection reasons, discard methods, logistics types) and acceptance
+  rules. Same object as <a href="#accession-settings-get">GET /accession/settings</a>. Login-only: the
+  view/update-accession-settings permissions control who may open and change the settings page, never whether the
+  saved settings take effect, so a user without them still gets the real saved values (not the defaults).
+  Read-only. No active branch → <span class="pill">404 BRANCH_NOT_FOUND</span>.</p>
+</div>
+
+<h2 id="technician-settings">Technician — Laboratory Settings</h2>
+<div class="note">Per-branch Technician (Laboratory) settings: Analytical TAT thresholds, worklist icon toggles, signatory
+authorities, Notes / Overall Result editability and the Adjust TAT reasons. Business-authenticated; tenant from the JWT,
+branch from the active profile. Bruno: <code>bruno/63 Technician Settings</code>, requests 01-03.</div>
+
+<div class="ep" id="technician-settings-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/technician-settings</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>lab_operations:laboratory_settings__view_laboratory_settings</code></span></div>
+  <p>The active branch's settings for the Laboratory Settings page (<code>/technician/settings</code>); a branch that
+  never saved gets its row created with the module defaults. Gated by the view-laboratory-settings permission
+  (<code>PermissionGuard</code>); <code>business_admin</code>/<code>administrator</code> bypass. The technician screens read
+  the same object via the login-only <a href="#technician-settings-effective">effective settings</a> instead.</p>
+</div>
+
+<div class="ep" id="technician-settings-save">
+  <div><span class="m put">PUT</span><span class="path">/api/v1/technician-settings</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>lab_operations:laboratory_settings__update_laboratory_settings</code></span></div>
+  <p>Upsert the active branch's settings and return them. Audited under <code>AuditModule.TECHNICIAN_SETTINGS</code>.</p>
+</div>
+
+<div class="ep" id="technician-settings-effective">
+  <div><span class="m get">GET</span><span class="path">/api/v1/technician-settings/effective</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">login-only</span></div>
+  <p>The active branch's settings <b>as they apply</b> — the read the technician screens use: result entry (Useful For /
+  Interpretation / Limitations / Remarks / References / Overall Result editability), the worklist's Approve dialog
+  (number of signatory authorities) and TAT Details (Adjust TAT reasons). Same object as
+  <a href="#technician-settings-get">GET /technician-settings</a>. Login-only: the view/update-laboratory-settings
+  permissions control who may open and change the settings page, never whether the saved settings take effect, so a
+  user without them still gets the real saved values (not the defaults). Never changes saved values.</p>
+</div>
+
 <h2 id="accession-sample-search">Accession — Sample Search &amp; Discard / Return flags</h2>
 <div class="note">Added for the Sample Search popup (In-House, Internal Referral and External Referral Orders). Business-authenticated;
 tenant from the JWT, branch from the active profile. Full field notes are in the Bruno collection
@@ -3261,6 +3786,67 @@ tenant from the JWT, branch from the active profile. Full field notes are in the
   <p>The receiving branch can no longer Retrieve an INTERNAL transfer it sent back as a Repeat or a Reject once the SENDING branch has
   acted on it (confirmed the Repeat, or flagged the rejected sample as Error: its sample left Sent): 422 <code>TRANSFER_RETRIEVE_AFTER_SENDER_CONFIRMED</code> (skipped, with that reason, when
   <code>skipInvalid</code> is set). Before the sender confirms, Retrieve (Repeat &rarr; Received) still works.</p>
+</div>
+
+<h2>Messaging Reports</h2>
+<p>Business Admin › REPORT › <b>WhatsApp Report</b> / <b>SMS Report</b>: every WhatsApp/SMS the tenant sent, with the
+provider's delivery status. The data is read live from the external <b>Exchange</b> gateway, the same source as the legacy
+<code>subscription/business/whatsAppReport</code> / <code>smsReport</code> screens:</p>
+<ul>
+  <li>The backend calls <code>GET {EXCHANGE_API_URL}/notifications/items</code> and <code>/notifications/itemDetail</code>
+  with a JSON body on the GET, scoped to the tenant's <code>exchangeTenantId</code>.</li>
+  <li>Nothing is stored. Local <code>communication_logs</code> rows, matched on <code>exchange_id</code>, only fill in a
+  missing recipient or template name.</li>
+</ul>
+<p>Bruno: <code>bruno/78 Messaging Reports</code>.</p>
+
+<div class="ep" id="messaging-report-list">
+  <div><span class="m get">GET</span><span class="path">/api/v1/messaging-reports/whatsapp</span> · <span class="path">/api/v1/messaging-reports/sms</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">perm: business_admin:reports__view_whatsapp_report / …view_sms_report</span></div>
+  <p>One page of messages, newest first.</p>
+  <p class="lbl">Query</p>
+  <ul>
+    <li><code>dateFrom</code>, <code>dateTo</code>: required <code>YYYY-MM-DD</code>. Whole days in Indian local time,
+    inclusive (00:00:00–23:59:59).</li>
+    <li><code>page</code>: default 1.</li>
+    <li><code>status</code>: optional, case-insensitive, empty means All.
+      <ul>
+        <li>WhatsApp: <code>delivered|failed|pending|read|sent</code></li>
+        <li>SMS: <code>sent|undelivered|not-sent|failed|pending</code></li>
+      </ul>
+    </li>
+  </ul>
+  <p>There is no <code>limit</code>: the gateway fixes the page size (<code>meta.limit</code>, usually 50).</p>
+  <p class="lbl">200 response</p>
+  <pre>{ "success": true,
+  "data": [ { "id": 51234, "to": "919800000001", "template": "Lab create order, Inform Patient",
+              "notificationStatus": "Success", "deliveryStatus": "Pending", "smsParts": null,
+              "createdAt": "2026-11-21T15:25:00.000Z", "updatedAt": "2026-11-21T15:25:00.000Z" } ],
+  "meta": { "total": 1563, "page": 1, "limit": 50, "totalPages": 32, "timestamp": "…" } }</pre>
+  <p>On SMS:</p>
+  <ul>
+    <li><code>template</code> is null.</li>
+    <li><code>smsParts</code> is the parts billed for that message.</li>
+    <li><code>meta.smsPartsCount</code> is the parts summed over the whole filtered set (null if the gateway did not report it).</li>
+  </ul>
+  <p class="lbl">Errors</p>
+  <ul>
+    <li>400: validation, or <code>MESSAGING_REPORT_INVALID_DATE_RANGE</code> when <code>dateFrom &gt; dateTo</code>.</li>
+    <li>403: missing permission.</li>
+    <li>409: <code>EXCHANGE_TENANT_ID_MISSING</code>, or <code>MESSAGING_TENANT_NOT_REGISTERED</code> when the gateway answers
+    "client not found!" (the business was never registered with the Exchange: SiteAdmin → register-exchange).</li>
+    <li>502: <code>MESSAGING_GATEWAY_UNAVAILABLE</code>.</li>
+    <li>503: <code>MESSAGING_GATEWAY_NOT_CONFIGURED</code>, meaning no <code>EXCHANGE_API_*</code> env.</li>
+  </ul>
+</div>
+
+<div class="ep" id="messaging-report-detail">
+  <div><span class="m get">GET</span><span class="path">/api/v1/messaging-reports/whatsapp/:id</span> · <span class="path">/api/v1/messaging-reports/sms/:id</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">perm: same as the list</span></div>
+  <p>The "Message Detail" pop-up. <code>:id</code> is the Exchange id from the list.</p>
+  <pre>{ "success": true, "data": { "id": 51234, "to": "919800000001", "createdAt": "2026-11-21T15:25:00.000Z", "message": "Dear …" } }</pre>
+  <p>404 <code>MESSAGE_NOT_FOUND</code> when the gateway has no such message for this tenant. That includes a message the gateway reports as
+  belonging to another tenant or to the other channel. Other errors are the same as the list.</p>
 </div>
 
 <p style="margin:40px 0 10px;color:var(--muted);font-size:13px">

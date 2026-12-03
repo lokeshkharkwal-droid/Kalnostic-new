@@ -12,6 +12,7 @@ import { NotificationEventListener } from './notification-event.listener';
 import { ClinicalEventListener } from './clinical-event.listener';
 import { BusinessEventListener } from './business-event.listener';
 import { ExchangeModule } from './exchange/exchange.module';
+import { MessagingReportModule } from '../messaging-report/messaging-report.module';
 import { ShareService } from './services/share.service';
 import { AutoNotificationService } from './services/auto-notification.service';
 import { NotificationEnablementService } from './services/notification-enablement.service';
@@ -36,6 +37,7 @@ import { AppointmentReminderWorkerService } from './appointment-reminder-worker.
     TemplateModule,
     ExchangeModule,
     TenantTimeZoneModule,
+    MessagingReportModule,
   ],
   controllers: [
     CommunicationController,

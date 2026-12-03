@@ -28,6 +28,7 @@ import {
   RepeatIntervalUnit,
   SampleSource,
   SettlementStatus,
+  TransactionType,
   TransferKind,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -59,6 +60,8 @@ import { PatientService } from '../patient/patient.service';
 import { UserDepartmentScopeService } from '../department/user-department-scope.service';
 import type { GeneratePdfDto } from '../pdf-report-template/dto/generate-pdf.dto';
 import { PaginatedResult } from '../../common/dto/response.dto';
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
+import type { OrderNotificationView } from '../communication/entities/communication-log.entity';
 import {
   addInterval,
   subtractInterval,
@@ -314,6 +317,12 @@ import {
   isDisallowedOverpayment,
   type IncomingOrderItem,
 } from './utils/order-item-diff';
+import {
+  buildPanelSnapshot,
+  buildTestSnapshot,
+  shouldFreezeKeptLines,
+  type CatalogSnapshot,
+} from './utils/catalog-snapshot';
 import { assertQuoteTakesNoNewMoney } from './utils/quote-payment';
 
 /**
@@ -744,6 +753,11 @@ export class OrderService {
       dto.items ?? [],
       isEmergencyPricing,
     );
+    const itemSnapshots = await this.loadCatalogSnapshots(
+      tenantId,
+      branchId,
+      dto.items ?? [],
+    );
 
     // B2B orders bypass ONLY the branch Previous-Dues + Partial-Billing rules:
     // when a referral panel is attached the order follows that panel's own credit/
@@ -1020,6 +1034,11 @@ export class OrderService {
                 : (itemPrices.get(
                     i.branchLabTestId ?? i.branchLabPanelId ?? '',
                   ) ?? 0),
+              catalogSnapshot: this.snapshotJson(
+                itemSnapshots.get(
+                  i.branchLabTestId ?? i.branchLabPanelId ?? '',
+                ),
+              ),
               discount: i.discount ?? 0,
               discountMode: i.discountMode ?? null,
               discountValue: i.discountValue ?? null,
@@ -1108,6 +1127,14 @@ export class OrderService {
                   }
                 : {}),
               paymentDate: p.paymentDate ? new Date(p.paymentDate) : null,
+              // What this payment was collected FOR (patient transaction page):
+              // an APPOINTMENT booking, else a normal lab ORDER. A later
+              // Make-Payment against the same order is stamped BILL instead (see
+              // PaymentDetailsService.create).
+              transactionType:
+                dto.status === OrderStatus.APPOINTMENT
+                  ? TransactionType.APPOINTMENT
+                  : TransactionType.ORDER,
               // Who actually collected/recorded this payment — the logged-in
               // actor, never client-submitted (no `collectedBy` field exists on
               // `OrderPaymentDto`).
@@ -1235,6 +1262,14 @@ export class OrderService {
       patientId: created.patientId,
       orderCode: created.orderCode,
     });
+    // A real order (status ORDER) completes a patient who is still a DRAFT (decided 2026-12-02):
+    // she now gets her portal login. Never throws and never blocks the order.
+    if (dto.status === OrderStatus.ORDER) {
+      await this.patientService.completeDraft(tenantId, created.patientId, {
+        branchId,
+        actorId: personId,
+      });
+    }
     return created;
   }
 
@@ -1492,6 +1527,54 @@ export class OrderService {
       prices.set(p.id, p.listPrice);
     }
     return prices;
+  }
+
+  /** Prisma JSON value for a snapshot (`undefined` = leave the column NULL). */
+  private snapshotJson(
+    snap: CatalogSnapshot | undefined,
+  ): Prisma.InputJsonValue | undefined {
+    return snap ? (snap as unknown as Prisma.InputJsonValue) : undefined;
+  }
+
+  /**
+   * Snapshot the catalogue test/panel behind each non-direct line as it is right
+   * now (see {@link CatalogSnapshot}). Keyed by test/panel id. Direct lines and
+   * ids that no longer resolve are simply absent (their column stays NULL).
+   */
+  private async loadCatalogSnapshots(
+    tenantId: string,
+    branchId: string | null,
+    items: Array<{ branchLabTestId?: string; branchLabPanelId?: string }>,
+  ): Promise<Map<string, CatalogSnapshot>> {
+    const out = new Map<string, CatalogSnapshot>();
+    if (!branchId || !items.length) return out;
+    const testIds = items
+      .map((i) => i.branchLabTestId)
+      .filter((v): v is string => Boolean(v));
+    const panelIds = items
+      .map((i) => i.branchLabPanelId)
+      .filter((v): v is string => Boolean(v));
+    const [tests, panels] = await Promise.all([
+      testIds.length
+        ? this.prisma.branchLabTest.findMany({
+            where: { id: { in: testIds }, tenantId, branchId, deletedAt: null },
+          })
+        : Promise.resolve([]),
+      panelIds.length
+        ? this.prisma.branchLabPanel.findMany({
+            where: {
+              id: { in: panelIds },
+              tenantId,
+              branchId,
+              deletedAt: null,
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+    const now = new Date();
+    for (const t of tests) out.set(t.id, buildTestSnapshot(t, now));
+    for (const p of panels) out.set(p.id, buildPanelSnapshot(p, now));
+    return out;
   }
 
   /**
@@ -2111,6 +2194,9 @@ export class OrderService {
           collectedBy: personId,
           reference: newOrderCode,
           notes: `Previous dues settled via order ${newOrderCode}`,
+          // Settling an already-finalized order's outstanding balance is a later
+          // bill payment (the settled order is status ORDER, never an appointment).
+          transactionType: TransactionType.BILL,
         },
       });
       await tx.order.update({
@@ -2221,6 +2307,35 @@ export class OrderService {
       source: 'ORDER',
       readonly: false,
     };
+  }
+
+  /**
+   * The order's notification history — the Share & Inform popup's "Past
+   * Notifications": every Email / SMS / WhatsApp sent about this order (manual
+   * shares of the report / bill / TRF / quote / appointment and the automatic
+   * order notifications), newest first, without attachment payloads.
+   * @param id order id
+   * @param tenantId tenant scope (from JWT)
+   * @param query offset pagination
+   * @throws OrderNotFoundException if the order is missing/soft-deleted/other tenant
+   * @throws ReferralPanelAccessDeniedException if a B2B panel session asks for
+   *   another panel's order
+   */
+  async findNotifications(
+    id: string,
+    tenantId: string,
+    query: PaginationQueryDto,
+  ): Promise<PaginatedResult<OrderNotificationView>> {
+    const order = await this.prisma.order.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: { id: true, referralPanelId: true },
+    });
+    if (!order) {
+      throw new OrderNotFoundException(id);
+    }
+    // B2B Referral Panel isolation: same rule as reading the order itself.
+    assertOrderPanelOwnership(order, getReferralPanelId());
+    return this.shareService.listOrderNotifications(tenantId, id, query);
   }
 
   /**
@@ -2792,11 +2907,12 @@ export class OrderService {
   }
 
   /**
-   * Each panel's member tests (id + name, in the panel's own order), for the Order Console's panel hover.
-   * `BranchLabPanelTest` carries raw FKs (no Prisma relation), so the names are batch-resolved with two
-   * queries for the whole page — the same pattern as {@link panelMemberCounts}.
+   * Each panel's member tests (id + name, in the panel's own order), for the Order Console's panel hover
+   * and the public order page's per-test Report Status. `BranchLabPanelTest` carries raw FKs (no Prisma
+   * relation), so the names are batch-resolved with two queries for the whole page — the same pattern as
+   * {@link panelMemberCounts}. Must run inside the tenant's RLS context.
    */
-  private async panelMemberTests(
+  async panelMemberTests(
     tenantId: string,
     panelIds: string[],
   ): Promise<Map<string, { id: string; name: string }[]>> {
@@ -5006,6 +5122,51 @@ export class OrderService {
   }
 
   /**
+   * Load a set of orders with their billing figures for the Referral Invoice
+   * print — the single sanctioned reuse point for the Invoice module (rule #3,
+   * injected via DI). The figures come from the SAME `orderLevelFigures(o,
+   * 'outstanding')` the Outstanding report and invoice creation use, so the
+   * printed numbers reconcile with those screens by construction.
+   * @param tenantId tenant scope
+   * @param orderIds the invoice's source order ids
+   * @returns one entry per order found (patient, items, payments included) with
+   *   its gross / discount / net / paid / due; ids that do not resolve are omitted
+   */
+  async getOrdersForInvoicePrint(
+    tenantId: string,
+    orderIds: string[],
+  ): Promise<
+    Array<{
+      order: BillingOrder;
+      figures: {
+        gross: number;
+        discount: number;
+        net: number;
+        paid: number;
+        due: number;
+      };
+    }>
+  > {
+    const orders = await this.prisma.order.findMany({
+      where: { id: { in: orderIds }, tenantId, deletedAt: null },
+      include: BILLING_ORDER_INCLUDE,
+    });
+    return orders.map((order) => {
+      const f = this.orderLevelFigures(order, 'outstanding');
+      return {
+        order,
+        figures: {
+          gross: f.gross,
+          discount: f.discount,
+          net: f.net,
+          paid: f.paid,
+          due: f.due,
+        },
+      };
+    });
+  }
+
+  /**
    * Resolve, for a set of PAYMENTS (collected receipts), each payment's collected
    * amount + its order's four referral-party FKs + the payment date + the order's
    * COLLECTION money figures prorated to that payment (order figure × payment.paid ÷
@@ -6912,6 +7073,40 @@ export class OrderService {
       }
     }
 
+    // Billed orders: stored price of every kept (id-matched) catalogue line,
+    // keyed by test/panel id — see shouldFreezeKeptLines. Also drives the
+    // kept-line write below, which then leaves price + snapshot untouched.
+    const freezeKept = shouldFreezeKeptLines(wasActiveOrder);
+    const keptFrozenPrices = new Map<string, number>();
+    const keptFrozenItemIds = new Set<string>();
+    if (freezeKept && dto.items !== undefined) {
+      const incomingIds = dto.items
+        .map((i) => (i as { id?: string }).id)
+        .filter((v): v is string => Boolean(v));
+      if (incomingIds.length) {
+        const stored = await this.prisma.orderItem.findMany({
+          where: {
+            id: { in: incomingIds },
+            orderId: id,
+            tenantId,
+            deletedAt: null,
+            direct: null,
+          },
+          select: {
+            id: true,
+            unitPrice: true,
+            branchLabTestId: true,
+            branchLabPanelId: true,
+          },
+        });
+        for (const row of stored) {
+          keptFrozenItemIds.add(row.id);
+          const key = row.branchLabTestId ?? row.branchLabPanelId;
+          if (key) keptFrozenPrices.set(key, row.unitPrice);
+        }
+      }
+    }
+
     // Enforce the branch's Previous-Dues + Partial-Billing + TDS/Discount rules
     // when a draft is finalized (or an order re-saved) to `status = ORDER`, OR when
     // an appointment is checked in (`isActiveOrder`). Uses the incoming ledger/items
@@ -6954,6 +7149,12 @@ export class OrderService {
           dto.items,
           isEmergencyPricing,
         );
+        // An already-billed order keeps its kept lines at the price they were
+        // sold at: gate/discount maths must see the stored price, not today's
+        // master price.
+        for (const [catalogId, price] of keptFrozenPrices) {
+          itemPrices.set(catalogId, price);
+        }
       } else {
         const stored = await this.prisma.orderItem.findMany({
           where: { orderId: id, tenantId, deletedAt: null },
@@ -7244,23 +7445,41 @@ export class OrderService {
             data: { deletedAt: now },
           });
         }
-        // Update kept items (price may have changed if the list was re-priced).
+        // Update kept items. On an already-billed order the line keeps the price
+        // and catalogue snapshot it was sold with (master-data edits/syncs must
+        // never alter it); before billing (DRAFT/APPOINTMENT/QUOTE) it still
+        // follows the current list.
+        const repriceKept = itemDiff.keep.filter(
+          (k) => !keptFrozenItemIds.has(k.id),
+        );
         const keepPrices = await this.loadItemUnitPrices(
           tenantId,
           branchId,
-          itemDiff.keep.map((k) => k.incoming as OrderItemDto),
+          repriceKept.map((k) => k.incoming as OrderItemDto),
           isEmergencyPricing,
+        );
+        const keepSnapshots = await this.loadCatalogSnapshots(
+          tenantId,
+          branchId,
+          repriceKept.map((k) => k.incoming as OrderItemDto),
         );
         for (const { id: itemId, incoming } of itemDiff.keep) {
           const i = incoming as OrderItemDto;
+          const frozen = keptFrozenItemIds.has(itemId);
+          const catalogKey = i.branchLabTestId ?? i.branchLabPanelId ?? '';
           await tx.orderItem.update({
             where: { id: itemId },
             data: {
-              unitPrice: i.direct
-                ? (i.unitPrice ?? 0)
-                : (keepPrices.get(
-                    i.branchLabTestId ?? i.branchLabPanelId ?? '',
-                  ) ?? 0),
+              ...(frozen
+                ? {}
+                : {
+                    unitPrice: i.direct
+                      ? (i.unitPrice ?? 0)
+                      : (keepPrices.get(catalogKey) ?? 0),
+                    catalogSnapshot: this.snapshotJson(
+                      keepSnapshots.get(catalogKey),
+                    ),
+                  }),
               discount: i.discount ?? 0,
               discountMode: i.discountMode ?? null,
               discountValue: i.discountValue ?? null,
@@ -7275,6 +7494,11 @@ export class OrderService {
             branchId,
             itemDiff.add,
             isEmergencyPricing,
+          );
+          const addSnapshots = await this.loadCatalogSnapshots(
+            tenantId,
+            branchId,
+            itemDiff.add,
           );
           for (const raw of itemDiff.add) {
             const i = raw as OrderItemDto;
@@ -7298,6 +7522,11 @@ export class OrderService {
                   : (addPrices.get(
                       i.branchLabTestId ?? i.branchLabPanelId ?? '',
                     ) ?? 0),
+                catalogSnapshot: this.snapshotJson(
+                  addSnapshots.get(
+                    i.branchLabTestId ?? i.branchLabPanelId ?? '',
+                  ),
+                ),
                 discount: i.discount ?? 0,
                 discountMode: i.discountMode ?? null,
                 discountValue: i.discountValue ?? null,
@@ -7716,6 +7945,18 @@ export class OrderService {
           newAppointmentAt: newAt,
         });
       }
+    }
+
+    // A draft order finalized as a real order (draft to ORDER) completes a patient who is still a
+    // DRAFT (decided 2026-12-02), exactly like creating an order directly. Never throws.
+    if (
+      dto.status === OrderStatus.ORDER &&
+      current.status !== OrderStatus.ORDER
+    ) {
+      await this.patientService.completeDraft(tenantId, current.patientId, {
+        branchId: current.branchId ?? null,
+        actorId: personId,
+      });
     }
 
     return this.findById(id, tenantId);
@@ -9099,6 +9340,16 @@ export class OrderService {
       Boolean(dto.opd?.appointmentAt) ||
       Boolean(dto.radiology?.appointmentAt);
     if (!hasScheduledSection) {
+      throw new AppointmentSectionRequiredException();
+    }
+    // The time is mandatory too: a date-only value (e.g. "2026-12-05") carries no
+    // time component, so reject it rather than silently booking midnight.
+    const hasTime = (v?: string): boolean => !v || /[T ]\d{2}:\d{2}/.test(v);
+    if (
+      !hasTime(dto.diagnostics?.appointmentAt) ||
+      !hasTime(dto.opd?.appointmentAt) ||
+      !hasTime(dto.radiology?.appointmentAt)
+    ) {
       throw new AppointmentSectionRequiredException();
     }
   }

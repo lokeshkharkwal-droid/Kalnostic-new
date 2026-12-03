@@ -1,0 +1,117 @@
+meta {
+  name: 08 Generate Business Feature Report
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{subscriptionBaseUrl}}/subscription/api/generateBusinessFeatureReport?business_id={{subscriptionBusinessId}}&report_context=monthly
+  body: none
+  auth: none
+}
+
+params:query {
+  business_id: {{subscriptionBusinessId}}
+  report_context: monthly
+}
+
+headers {
+  key: {{subscriptionApiKey}}
+  secret: {{subscriptionApiSecret}}
+}
+
+tests {
+  test("HTTP 200", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("EZHT envelope s=200|500", function () {
+    expect(String(res.getBody().s)).to.be.oneOf(["200", "500"]);
+  });
+}
+
+docs {
+  # Generate Business Feature Report  (INBOUND — called by the subscription scheduler)
+
+  Scheduled daily/monthly per-tenant usage report, ported 1:1 from EzHealthTrack
+  `subscription/api/generateBusinessFeatureReport`.
+
+  ## How to run it
+  - Set the env (Local): `subscriptionApiKey` (= `SUBSCRIPTION_API_KEY`, default
+    `kalnostic_com`), the **secret** var `subscriptionApiSecret` (= your
+    `SUBSCRIPTION_API_SECRET` — paste it once in Bruno → Environment → secret vars),
+    and `subscriptionBusinessId` (an integer business id that resolves to a tenant,
+    i.e. a tenant whose `legacyTenantId`/`exchangeTenantId` = this value).
+  - The server must be running the **updated build** (these routes are new). Base is
+    `subscriptionBaseUrl` = bare host (`http://localhost:3000`) — these routes are
+    served **outside** `/api/v1`.
+
+  ## Request
+  - Method/URL: `GET /subscription/api/generateBusinessFeatureReport`
+  - Auth: `key` + `secret` headers (NOT a JWT). Wrong/absent → `401`.
+  - Query:
+    - `business_id` (required, integer)
+    - `report_context` (optional, default `yesterday`): `yesterday` / `today` →
+      the **daily** feature set for that day; `monthly` → the **monthly** feature
+      set for the current calendar month.
+
+  ## Response format
+  Raw EzHealthTrack envelope (NOT the `{ success, data, meta }` wrapper):
+
+  ```json
+  {
+    "s": "200",
+    "m": "Business feature report",
+    "data": {
+      "business_id": 805,
+      "report_type": "monthly",
+      "report_context": "monthly",
+      "date_from": "2026-11-01 00:00:00",
+      "date_to": "2026-11-30 23:59:59",
+      "features": {
+        "branch": { "count": 22 },
+        "diagnostic": { "count": 20 },
+        "radiology": { "count": 1 },
+        "collection_center": { "count": 1 },
+        "inventory": { "count": 0 },
+        "branch-inventory": { "count": 22 },
+        "users": { "count": 11 },
+        "user-doctor": { "count": 5 },
+        "user-assistant": { "count": 1 },
+        "user-web-b2b": { "count": 2 },
+        "user-sales": { "count": 1 },
+        "user-phlebo": { "count": 1 },
+        "user-web": { "count": 3 },
+        "machine-interface": { "count": 10 },
+        "adapter": { "count": 10 },
+        "opd": { "count": 0 }, "ipd": { "count": 0 }, "cms": { "count": 0 },
+        "user-app-sales": { "count": 0 }, "user-app-phlebo": { "count": 0 }
+      }
+    }
+  }
+  ```
+
+  With `report_context=yesterday` the `features` map instead holds the daily set
+  (orders / payments / messaging):
+
+  ```json
+  "features": {
+    "order_count": { "count": 12 }, "order_amount": { "value": 48200 },
+    "discount_amount": { "value": 1500 }, "billed_amount": { "value": 46700 },
+    "transaction_successful": { "count": 9 }, "transaction_successful_amount": { "value": 46700 },
+    "transaction_refunded": { "count": 1 }, "transaction_refunded_amount": { "value": 500 },
+    "sms": { "count": 30 }, "email": { "count": 12 }, "whatsapp": { "count": 30 },
+    "adapter_filled": { "count": 0 }, "transaction_failed": { "count": 0 },
+    "whatsapp_marketing": { "count": 0 },
+    "transaction_commission_ez": { "value": 0 }, "transaction_commission_pg": { "value": 0 }
+  }
+  ```
+
+  ## Format rules
+  - Every feature is `{ "count": <int> }` OR `{ "value": <number> }` — counts are
+    whole numbers; `*_amount` / commission are monetary `value`s (rupees; may carry
+    decimals from the payment ledger).
+  - A business id that doesn't resolve to a tenant → HTTP 200 + `{ "s": "500", "m":
+    "Business not found!" }`.
+  - See the folder docs for the full feature-code reference (what each code measures
+    and which ones are currently 0-stubbed).
+}

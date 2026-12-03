@@ -24,6 +24,18 @@ export interface ExchangeBulkRegistrationResult {
   failures: Array<{ tenantId: string; error: string }>;
 }
 
+/**
+ * Per-period communication usage counts as the Exchange reports them (the source
+ * of truth for the subscription `sms` / `email` / `whatsapp` / `whatsapp_marketing`
+ * feature metrics). All default to 0 when the Exchange is unavailable.
+ */
+export interface ExchangeUsageCounts {
+  sms: number;
+  email: number;
+  whatsapp: number;
+  whatsappMarketing: number;
+}
+
 /** The `Tenant` fields the registration flow needs. */
 const TENANT_SELECT = {
   id: true,
@@ -189,10 +201,80 @@ export class ExchangeRegistrationService {
   }
 
   /**
-   * Load a tenant and build the Exchange peer context from its `exchangeTenantId`.
+   * Fetch a tenant's **communication usage for a billing period** from the
+   * Exchange — the single source of truth for SMS / Email / WhatsApp /
+   * WhatsApp-marketing counts (the Kalnostics equivalent of the legacy
+   * `Exchange::getExchangeUsages($business_id, $from, $to)`). Resolves the peer,
+   * formats the bounds as the gateway's `YYYY-MM-DD HH:mm:ss`, calls
+   * `GET /clientsbilling/show` with the period, and reads the `sms` / `email` /
+   * `whatsapp` / `whatsapp_marketing` keys off the response.
+   *
+   * Degrades gracefully to all-zero (mirroring EzHealthTrack, where a failed
+   * Exchange call yields `false` and every `isset()` lookup falls back to 0): a
+   * missing `exchangeTenantId`, an unconfigured/unreachable Exchange, or an
+   * unexpected response shape all return zeros rather than throwing, so the
+   * subscription usage report never fails on a messaging-gateway hiccup.
    * @param tenantId the tenant's UUID
+   * @param from inclusive period start
+   * @param to inclusive period end
    */
-  private async resolvePeer(
+  async getUsageForPeriod(
+    tenantId: string,
+    from: Date,
+    to: Date,
+  ): Promise<ExchangeUsageCounts> {
+    let exchangeTenantId: number;
+    let peer: ExchangePeer;
+    try {
+      ({ exchangeTenantId, peer } = await this.resolvePeer(tenantId));
+    } catch {
+      // No exchangeTenantId (never registered) → no usage attributable. Zero,
+      // don't throw — keeps the subscription usage report resilient.
+      return { sms: 0, email: 0, whatsapp: 0, whatsappMarketing: 0 };
+    }
+
+    const response = await this.exchange.getClientBillingForPeriod(
+      peer,
+      exchangeTenantId,
+      this.formatGatewayDateTime(from),
+      this.formatGatewayDateTime(to),
+    );
+    // The usage counts live on `data` (legacy reads `$response['data'][...]`);
+    // some gateway builds nest the payload under `data.original`.
+    const raw = response?.data;
+    const bag: Record<string, unknown> = raw?.original ?? raw ?? {};
+    return {
+      sms: this.toCount(bag.sms),
+      email: this.toCount(bag.email),
+      whatsapp: this.toCount(bag.whatsapp),
+      whatsappMarketing: this.toCount(bag.whatsapp_marketing),
+    };
+  }
+
+  /** Coerce a gateway usage value (number or numeric string) to a non-negative integer. */
+  private toCount(value: unknown): number {
+    const n = typeof value === 'number' ? value : Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+  }
+
+  /** Format a Date as the Exchange gateway's `YYYY-MM-DD HH:mm:ss` (legacy contract). */
+  private formatGatewayDateTime(d: Date): string {
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    return (
+      `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+      `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    );
+  }
+
+  /**
+   * Load a tenant and build the Exchange peer context from its `exchangeTenantId`.
+   * Public so the messaging reports scope their Exchange queries to the caller's
+   * own tenant the same way registration does.
+   * @param tenantId the tenant's UUID
+   * @throws NotFoundException when the tenant does not exist
+   * @throws ExchangeTenantIdMissingException when it has no `exchangeTenantId`
+   */
+  async resolvePeer(
     tenantId: string,
   ): Promise<{ exchangeTenantId: number; peer: ExchangePeer }> {
     const tenant = await this.prisma.tenant.findFirst({

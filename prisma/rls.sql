@@ -480,6 +480,17 @@ ALTER TABLE lab_test_result_params ADD CONSTRAINT chk_lab_test_param_decimals
 ALTER TABLE lab_test_result_params DROP CONSTRAINT IF EXISTS chk_lab_test_param_critical_minmax;
 ALTER TABLE lab_test_result_params ADD CONSTRAINT chk_lab_test_param_critical_minmax
   CHECK (critical_min IS NULL OR critical_max IS NULL OR critical_min <= critical_max);
+-- Abnormal Flag Logic v1.3: a "...and High Low" style is Quantitative-only (defence in
+-- depth; the API rejects it first). Mirrors migration 20261119120100.
+ALTER TABLE lab_test_result_params DROP CONSTRAINT IF EXISTS chk_lab_test_param_high_low_quantitative;
+ALTER TABLE lab_test_result_params ADD CONSTRAINT chk_lab_test_param_high_low_quantitative
+  CHECK (
+    abnormal_flag_logic NOT IN (
+      'RED_HIGH_LOW', 'BOLD_HIGH_LOW', 'ITALIC_HIGH_LOW', 'BOLD_AND_ITALIC_HIGH_LOW',
+      'BOLD_AND_RED_HIGH_LOW', 'ITALIC_AND_RED_HIGH_LOW', 'BOLD_ITALIC_AND_RED_HIGH_LOW'
+    )
+    OR result_type = 'QUANTITATIVE'
+  );
 
 -- ── lab_test_reference_ranges ─────────────────────────────────────────────────────
 ALTER TABLE lab_test_reference_ranges ENABLE ROW LEVEL SECURITY;
@@ -1853,6 +1864,32 @@ CREATE POLICY qr_code_scan_settings_tenant_isolation ON qr_code_scan_settings
 -- they sit above the tenant boundary. (The test_groups / equipment /
 -- support_infos partial unique indexes above are added for correctness, not RLS.)
 --
+-- Phone and email are unique PER ACCOUNT TYPE, not globally: no two staff accounts share
+-- one, no two patient accounts share one, but a staff account and a patient account may
+-- (migration 20261203120000_split_phone_email_uniqueness_by_account_kind). Prisma can't
+-- express partial unique indexes, so they live here. Same-named plain `@@index([phone])` /
+-- `@@index([email])` in schema.prisma serve the unfiltered lookups.
+--   persons:            staff side = is_staff OR NOT is_patient, patient side = is_patient
+--                       (a legacy person with both flags blocks the number for both types)
+--   person_credentials: `account_kind` (one login row per person; both flags => STAFF)
+-- Soft-deleted rows deliberately keep holding their number (no `deleted_at` condition).
+CREATE UNIQUE INDEX IF NOT EXISTS persons_phone_staff_key
+  ON persons (phone) WHERE (is_staff OR NOT is_patient);
+CREATE UNIQUE INDEX IF NOT EXISTS persons_phone_patient_key
+  ON persons (phone) WHERE is_patient;
+CREATE UNIQUE INDEX IF NOT EXISTS persons_email_staff_key
+  ON persons (email) WHERE (is_staff OR NOT is_patient);
+CREATE UNIQUE INDEX IF NOT EXISTS persons_email_patient_key
+  ON persons (email) WHERE is_patient;
+CREATE UNIQUE INDEX IF NOT EXISTS person_credentials_phone_staff_key
+  ON person_credentials (phone) WHERE account_kind = 'STAFF';
+CREATE UNIQUE INDEX IF NOT EXISTS person_credentials_phone_patient_key
+  ON person_credentials (phone) WHERE account_kind = 'PATIENT';
+CREATE UNIQUE INDEX IF NOT EXISTS person_credentials_email_staff_key
+  ON person_credentials (email) WHERE account_kind = 'STAFF';
+CREATE UNIQUE INDEX IF NOT EXISTS person_credentials_email_patient_key
+  ON person_credentials (email) WHERE account_kind = 'PATIENT';
+--
 -- NOTE on Person.aadhaar_number / pan_number: no unique index. Aadhaar is stored
 -- encrypted (AES-256-GCM with a random IV → identical inputs yield different
 -- ciphertext), so a uniqueness index would be meaningless; the v2.0 spec requires
@@ -2233,3 +2270,58 @@ CREATE POLICY branch_list_sync_jobs_tenant_isolation ON branch_list_sync_jobs
 -- sync may run together; two of the same kind on one branch may not).
 CREATE UNIQUE INDEX IF NOT EXISTS branch_list_sync_jobs_one_running_per_branch_kind
   ON branch_list_sync_jobs (tenant_id, branch_id, kind) WHERE status = 'RUNNING';
+
+-- ── business_inventory_settings ───────────────────────────────────────────────
+-- Business Settings › Inventory Settings. Tenant-scoped + tenant-level: one row
+-- per tenant. Plain tenant isolation. (Named `business_inventory_settings`, not
+-- `inventory_settings`, because the inventory app shares this DB + public schema
+-- and already owns `inventory_settings`.)
+ALTER TABLE business_inventory_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE business_inventory_settings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS business_inventory_settings_tenant_isolation ON business_inventory_settings;
+CREATE POLICY business_inventory_settings_tenant_isolation ON business_inventory_settings
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── Business subscription report (monthly usage snapshot store) ──────────────
+ALTER TABLE "business_subscription_report" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "business_subscription_report" FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "business_subscription_report_tenant_isolation" ON "business_subscription_report";
+CREATE POLICY "business_subscription_report_tenant_isolation" ON "business_subscription_report"
+    USING (tenant_id = current_tenant_id())
+    WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── referral_edit_logs + junctions ────────────────────────────────────────────
+-- Edit History Log of the referral registries: append-only entries plus one
+-- junction table per referral kind (panel / doctor / external / internal). Never
+-- global, so plain tenant isolation on all five.
+ALTER TABLE referral_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE referral_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS referral_edit_logs_tenant_isolation ON referral_edit_logs;
+CREATE POLICY referral_edit_logs_tenant_isolation ON referral_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+ALTER TABLE referral_panel_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE referral_panel_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS referral_panel_edit_logs_tenant_isolation ON referral_panel_edit_logs;
+CREATE POLICY referral_panel_edit_logs_tenant_isolation ON referral_panel_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+ALTER TABLE referral_doctor_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE referral_doctor_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS referral_doctor_edit_logs_tenant_isolation ON referral_doctor_edit_logs;
+CREATE POLICY referral_doctor_edit_logs_tenant_isolation ON referral_doctor_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+ALTER TABLE external_referral_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE external_referral_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS external_referral_edit_logs_tenant_isolation ON external_referral_edit_logs;
+CREATE POLICY external_referral_edit_logs_tenant_isolation ON external_referral_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+ALTER TABLE internal_referral_edit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE internal_referral_edit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS internal_referral_edit_logs_tenant_isolation ON internal_referral_edit_logs;
+CREATE POLICY internal_referral_edit_logs_tenant_isolation ON internal_referral_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
