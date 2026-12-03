@@ -189,8 +189,13 @@ export function fromBranchLocalInstant(
 ): Date {
   if (!timeZone) return localAsUtc;
   const ms = localAsUtc.getTime();
-  const projected = toBranchLocalInstant(new Date(ms), timeZone);
-  const offset = projected.getTime() - ms;
+  // `toBranchLocalInstant` works to whole seconds (Intl has no ms field), so
+  // measure the zone offset on the second-aligned value; otherwise the dropped
+  // milliseconds leak into the offset and shift the result (a `23:59:59.999`
+  // day-end would land ~1s late and pull in next-day midnight records).
+  const base = Math.floor(ms / 1000) * 1000;
+  const projected = toBranchLocalInstant(new Date(base), timeZone);
+  const offset = projected.getTime() - base;
   return new Date(ms - offset);
 }
 
