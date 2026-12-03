@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import {
   InvoiceDueStatus,
   InvoicePartyType,
@@ -11,6 +11,9 @@ import { ReferralPanelAccessDeniedException } from '../../common/exceptions/refe
 import { getReferralPanelId } from '../../prisma/tenant-context';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { OrderService } from '../order/order.service';
+import { PdfReportTemplateService } from '../pdf-report-template/pdf-report-template.service';
+import { PdfTemplateConfigService } from '../pdf-report-template/pdf-template-config.service';
+import { TenantService } from '../tenant/tenant.service';
 import { CreateInvoiceDto } from './dto/create-invoice.dto';
 import { ReceiveInvoicePaymentDto } from './dto/receive-invoice-payment.dto';
 import { RevertInvoicePaymentDto } from './dto/revert-invoice-payment.dto';
@@ -37,9 +40,32 @@ import {
   InvoicePartyMismatchException,
   InvoicePartyResolutionException,
   InvoicePaymentExceedsOutstandingException,
+  InvoicePrintCancelledException,
+  InvoicePrintOrdersMissingException,
+  InvoicePrintPartyNotSupportedException,
+  InvoicePrintTemplateEmptyException,
+  InvoicePrintTemplateInactiveException,
+  InvoicePrintTemplateTypeException,
   InvoiceSourceOrdersEmptyException,
   InvoiceZeroAmountException,
 } from './exceptions/invoice.exceptions';
+import {
+  buildReferralInvoicePrintContext,
+  isReferralTemplateEmpty,
+  joinDoctorWithQualifications,
+  type ReferralInvoicePrintBill,
+} from './utils/referral-invoice-print.util';
+import { loadLogoDataUri } from './utils/logo-data-uri.util';
+
+/** The template `type` key the Referral Invoice print renders with. */
+const REFERRAL_INVOICE_TEMPLATE_TYPE = 'referral_invoice';
+
+/**
+ * Transaction limits for creating an invoice. The default 5 s timeout is too
+ * tight when the database is busy or many orders are selected (a create was seen
+ * failing with "Transaction already closed ... 5112 ms").
+ */
+const INVOICE_CREATE_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 
 /** Per-order info returned by OrderService for invoice creation. */
 interface OrderPartyInfo {
@@ -101,9 +127,14 @@ export function assertInvoicePanelOwnership(
 
 @Injectable()
 export class InvoiceService {
+  private readonly logger = new Logger(InvoiceService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly orderService: OrderService,
+    private readonly pdfReportTemplateService: PdfReportTemplateService,
+    private readonly pdfTemplateConfigService: PdfTemplateConfigService,
+    private readonly tenantService: TenantService,
   ) {}
 
   /**
@@ -138,129 +169,138 @@ export class InvoiceService {
     const orderIds = [...new Set(dto.sourceOrderIds)];
 
     const id = await this.prisma
-      .withTenant(tenantId, async (tx) => {
-        // Double-invoice guard: reject any order already carrying an ACTIVE invoice
-        // link (a cancelled invoice soft-deletes its links, freeing the order).
-        const alreadyLinked = await tx.invoiceSourceOrder.findMany({
-          where: { tenantId, orderId: { in: orderIds }, deletedAt: null },
-          select: { orderId: true },
-        });
-        if (alreadyLinked.length > 0) {
-          throw new InvoiceOrderAlreadyInvoicedException(
-            alreadyLinked.map((r) => r.orderId),
-          );
-        }
-
-        // Per-order outstanding due + party FKs — reuse the Outstanding report logic.
-        const info = await this.orderService.getOutstandingInfoForOrders(
-          tx,
-          tenantId,
-          orderIds,
-        );
-        const missing = orderIds.filter((oid) => !info.has(oid));
-        if (missing.length > 0) {
-          throw new InvoiceOrderNotFoundException(missing);
-        }
-
-        // Same-party validation against the chosen party type.
-        const partyIds = new Set<string>();
-        const missingParty: string[] = [];
-        const noDue: string[] = [];
-        // Invoices are deliberately whole-rupee (Invoice.grossAmount is an `Int`
-        // column) — an order's due can now carry paise (PaymentDetails supports
-        // decimals), so it's rounded to the nearest rupee here, at the point it
-        // enters the invoice, as an intentional business rule rather than a
-        // silent truncation.
-        const dueByOrder = new Map<string, number>();
-        let gross = 0;
-        for (const oid of orderIds) {
-          const row = info.get(oid) as OrderPartyInfo;
-          const fk = this.partyFk(row, dto.partyType);
-          if (!fk) {
-            missingParty.push(oid);
-            continue;
+      .withTenant(
+        tenantId,
+        async (tx) => {
+          // Double-invoice guard: reject any order already carrying an ACTIVE invoice
+          // link (a cancelled invoice soft-deletes its links, freeing the order).
+          const alreadyLinked = await tx.invoiceSourceOrder.findMany({
+            where: { tenantId, orderId: { in: orderIds }, deletedAt: null },
+            select: { orderId: true },
+          });
+          if (alreadyLinked.length > 0) {
+            throw new InvoiceOrderAlreadyInvoicedException(
+              alreadyLinked.map((r) => r.orderId),
+            );
           }
-          partyIds.add(fk);
-          const due = Math.round(row.due);
-          dueByOrder.set(oid, due);
-          if (due <= 0) {
-            noDue.push(oid);
-            continue;
-          }
-          gross += due;
-        }
-        if (missingParty.length > 0) {
-          throw new InvoicePartyMismatchException(dto.partyType, missingParty);
-        }
-        if (partyIds.size > 1) {
-          throw new InvoiceMixedPartyException({ partyIds: [...partyIds] });
-        }
-        if (noDue.length > 0) {
-          throw new InvoiceOrderNotOutstandingException(noDue);
-        }
-        if (gross <= 0) {
-          throw new InvoiceZeroAmountException();
-        }
-        const partyId = [...partyIds][0] as string;
 
-        // Party snapshot + TDS defaults.
-        const party = await this.resolveParty(
-          tx,
-          dto.partyType,
-          partyId,
-          tenantId,
-        );
-        const isTdsApplicable = dto.isTdsApplicable ?? party.isTdsApplicable;
-        const tdsPercent = isTdsApplicable ? (dto.tdsPercent ?? party.tds) : 0;
-        const tdsAmount = isTdsApplicable
-          ? Math.round((gross * tdsPercent) / 100)
-          : 0;
-        const netAmount = gross - tdsAmount;
-
-        // Invoice number — atomic bump of the tenant's billing settings counter.
-        const invoiceNo = await this.nextInvoiceNo(tx, tenantId);
-
-        const invoiceDueDate = new Date(dto.invoiceDueDate);
-        const dueStatus = this.deriveDueStatus(invoiceDueDate, netAmount);
-
-        const created = await tx.invoice.create({
-          data: {
+          // Per-order outstanding due + party FKs — reuse the Outstanding report logic.
+          const info = await this.orderService.getOutstandingInfoForOrders(
+            tx,
             tenantId,
-            branchId,
-            invoiceNo,
-            invoiceDueDate,
-            tdsDueDate: dto.tdsDueDate ? new Date(dto.tdsDueDate) : null,
-            partyType: dto.partyType,
+            orderIds,
+          );
+          const missing = orderIds.filter((oid) => !info.has(oid));
+          if (missing.length > 0) {
+            throw new InvoiceOrderNotFoundException(missing);
+          }
+
+          // Same-party validation against the chosen party type.
+          const partyIds = new Set<string>();
+          const missingParty: string[] = [];
+          const noDue: string[] = [];
+          // Invoices are deliberately whole-rupee (Invoice.grossAmount is an `Int`
+          // column) — an order's due can now carry paise (PaymentDetails supports
+          // decimals), so it's rounded to the nearest rupee here, at the point it
+          // enters the invoice, as an intentional business rule rather than a
+          // silent truncation.
+          const dueByOrder = new Map<string, number>();
+          let gross = 0;
+          for (const oid of orderIds) {
+            const row = info.get(oid) as OrderPartyInfo;
+            const fk = this.partyFk(row, dto.partyType);
+            if (!fk) {
+              missingParty.push(oid);
+              continue;
+            }
+            partyIds.add(fk);
+            const due = Math.round(row.due);
+            dueByOrder.set(oid, due);
+            if (due <= 0) {
+              noDue.push(oid);
+              continue;
+            }
+            gross += due;
+          }
+          if (missingParty.length > 0) {
+            throw new InvoicePartyMismatchException(
+              dto.partyType,
+              missingParty,
+            );
+          }
+          if (partyIds.size > 1) {
+            throw new InvoiceMixedPartyException({ partyIds: [...partyIds] });
+          }
+          if (noDue.length > 0) {
+            throw new InvoiceOrderNotOutstandingException(noDue);
+          }
+          if (gross <= 0) {
+            throw new InvoiceZeroAmountException();
+          }
+          const partyId = [...partyIds][0] as string;
+
+          // Party snapshot + TDS defaults.
+          const party = await this.resolveParty(
+            tx,
+            dto.partyType,
             partyId,
-            partyName: party.name,
-            partyMobile: party.mobile,
-            grossAmount: gross,
-            isTdsApplicable,
-            tdsPercent,
-            tdsAmount,
-            netAmount,
-            paidInvoice: 0,
-            paidTds: 0,
-            outstandingInvoice: netAmount,
-            outstandingTds: tdsAmount,
-            paymentStatus: InvoicePaymentStatus.PENDING,
-            dueStatus,
-            notes: dto.notes ?? null,
-            attachmentUrl: dto.attachmentUrl ?? null,
-            createdBy: actorId,
-            sourceOrders: {
-              create: orderIds.map((oid) => ({
-                tenantId,
-                branchId,
-                orderId: oid,
-                invoicedAmount: dueByOrder.get(oid) ?? 0,
-              })),
+            tenantId,
+          );
+          const isTdsApplicable = dto.isTdsApplicable ?? party.isTdsApplicable;
+          const tdsPercent = isTdsApplicable
+            ? (dto.tdsPercent ?? party.tds)
+            : 0;
+          const tdsAmount = isTdsApplicable
+            ? Math.round((gross * tdsPercent) / 100)
+            : 0;
+          const netAmount = gross - tdsAmount;
+
+          // Invoice number — atomic bump of the tenant's billing settings counter.
+          const invoiceNo = await this.nextInvoiceNo(tx, tenantId);
+
+          const invoiceDueDate = new Date(dto.invoiceDueDate);
+          const dueStatus = this.deriveDueStatus(invoiceDueDate, netAmount);
+
+          const created = await tx.invoice.create({
+            data: {
+              tenantId,
+              branchId,
+              invoiceNo,
+              invoiceDueDate,
+              tdsDueDate: dto.tdsDueDate ? new Date(dto.tdsDueDate) : null,
+              partyType: dto.partyType,
+              partyId,
+              partyName: party.name,
+              partyMobile: party.mobile,
+              grossAmount: gross,
+              isTdsApplicable,
+              tdsPercent,
+              tdsAmount,
+              netAmount,
+              paidInvoice: 0,
+              paidTds: 0,
+              outstandingInvoice: netAmount,
+              outstandingTds: tdsAmount,
+              paymentStatus: InvoicePaymentStatus.PENDING,
+              dueStatus,
+              notes: dto.notes ?? null,
+              attachmentUrl: dto.attachmentUrl ?? null,
+              createdBy: actorId,
+              sourceOrders: {
+                create: orderIds.map((oid) => ({
+                  tenantId,
+                  branchId,
+                  orderId: oid,
+                  invoicedAmount: dueByOrder.get(oid) ?? 0,
+                })),
+              },
             },
-          },
-          select: { id: true },
-        });
-        return created.id;
-      })
+            select: { id: true },
+          });
+          return created.id;
+        },
+        INVOICE_CREATE_TX_OPTIONS,
+      )
       .catch((err: unknown) => {
         // A partial-unique-index race on the order link maps to already-invoiced.
         if (
@@ -408,6 +448,215 @@ export class InvoiceService {
     // B2B Referral Panel isolation: block reading another panel's invoice by id.
     assertInvoicePanelOwnership(invoice, getReferralPanelId());
     return invoice;
+  }
+
+  /**
+   * Render a B2B invoice as a Referral Invoice PDF with the chosen (or default)
+   * `referral_invoice` template. The template is rendered by the Latte engine
+   * (bills, and inside each bill its tests), so the data is handed over as the
+   * object-shaped `latteData`; the flat context is passed too for a flat-bodied
+   * template (bill rows only).
+   * @param id invoice id
+   * @param tenantId tenant scope (from JWT)
+   * @param branchId active branch (from the JWT profile), used to find the
+   *   Configuration default template
+   * @param templateId explicit template (the picker always sends one); omit to
+   *   use the Configuration default, else the first active `referral_invoice`
+   * @returns the PDF bytes and the invoice number (used for the file name)
+   * @throws InvoiceNotFoundException if the invoice is missing / not visible
+   * @throws InvoicePrintCancelledException for a cancelled invoice
+   * @throws InvoicePrintPartyNotSupportedException for a non-B2B invoice
+   * @throws InvoicePrintTemplateTypeException if `templateId` is not a
+   *   `referral_invoice` template
+   * @throws InvoicePrintTemplateEmptyException if the template has no header, body or footer
+   * @throws InvoicePrintTemplateInactiveException if the template is switched off
+   * @throws InvoicePrintOrdersMissingException if a source order can no longer be found
+   * @throws NoPdfReportTemplateForTypeException if no template can be resolved
+   */
+  async print(
+    id: string,
+    tenantId: string,
+    branchId: string | null,
+    templateId?: string,
+  ): Promise<{ pdf: Buffer; invoiceNo: string }> {
+    const invoice = await this.getOne(id, tenantId);
+    if (
+      invoice.paymentStatus === InvoicePaymentStatus.CANCELLED ||
+      invoice.cancelledAt
+    ) {
+      throw new InvoicePrintCancelledException(id);
+    }
+    if (invoice.partyType !== InvoicePartyType.B2B) {
+      throw new InvoicePrintPartyNotSupportedException(id, invoice.partyType);
+    }
+
+    // Resolve + validate the template before doing the heavier data loading.
+    const resolvedTemplateId =
+      templateId ??
+      (await this.pdfTemplateConfigService.resolveTemplateIdForType(
+        tenantId,
+        branchId,
+        REFERRAL_INVOICE_TEMPLATE_TYPE,
+      ));
+    const template = await this.pdfReportTemplateService.findById(
+      resolvedTemplateId,
+      tenantId,
+    );
+    if (template.type !== REFERRAL_INVOICE_TEMPLATE_TYPE) {
+      throw new InvoicePrintTemplateTypeException(
+        resolvedTemplateId,
+        template.type,
+      );
+    }
+    // A switched-off template must not print (the picker never lists it and the
+    // default resolver skips it; this closes the stale-screen / direct-call gap).
+    if (!template.isActive) {
+      throw new InvoicePrintTemplateInactiveException(resolvedTemplateId);
+    }
+    // A template with no header, body or footer would return a blank PDF as success.
+    if (isReferralTemplateEmpty(template.meta)) {
+      throw new InvoicePrintTemplateEmptyException(resolvedTemplateId);
+    }
+
+    const orderIds = invoice.sourceOrders.map((s) => s.orderId);
+    const orderRows = await this.orderService.getOrdersForInvoicePrint(
+      tenantId,
+      orderIds,
+    );
+    // Never print a partial invoice: every order the invoice was made from must
+    // still resolve, or the bills and the Total row would silently disagree with
+    // the invoice.
+    const foundIds = new Set(orderRows.map((r) => r.order.id));
+    const missing = orderIds.filter((oid) => !foundIds.has(oid));
+    if (missing.length > 0) {
+      throw new InvoicePrintOrdersMissingException(id, missing);
+    }
+
+    // Referring doctors (name parts + qualifications) in ONE query.
+    const doctorIds = [
+      ...new Set(
+        orderRows
+          .map((r) => r.order.referredByDoctorId)
+          .filter((d): d is string => !!d),
+      ),
+    ];
+    const doctors =
+      doctorIds.length > 0
+        ? await this.prisma.referralDoctor.findMany({
+            where: { id: { in: doctorIds }, tenantId },
+            select: {
+              id: true,
+              firstName: true,
+              middleName: true,
+              lastName: true,
+              qualifications: {
+                where: { deletedAt: null },
+                orderBy: { createdAt: 'asc' },
+                select: { degreeName: true },
+              },
+            },
+          })
+        : [];
+    const doctorTextById = new Map(
+      doctors.map((d) => [
+        d.id,
+        joinDoctorWithQualifications(
+          [d.firstName, d.middleName, d.lastName],
+          d.qualifications.map((q) => q.degreeName),
+        ),
+      ]),
+    );
+
+    const [panel, locale, tenant] = await Promise.all([
+      this.prisma.referralPanel.findFirst({
+        // Not filtered on `deletedAt`: a panel deleted after invoicing still has
+        // its address, and the invoice should keep printing it.
+        where: { id: invoice.partyId, tenantId },
+        select: {
+          addressLine1: true,
+          addressLine2: true,
+          city: true,
+          state: true,
+          pincode: true,
+        },
+      }),
+      this.tenantService.getLocale(tenantId),
+      this.prisma.tenant.findUnique({
+        where: { id: tenantId },
+        select: { logoUrl: true, name: true, email: true, phone: true },
+      }),
+    ]);
+
+    const bills: ReferralInvoicePrintBill[] = orderRows.map(
+      ({ order, figures }) => ({
+        billId: order.billId || order.orderCode,
+        createdAt: order.createdAt,
+        patientName: [
+          order.patient.firstName,
+          order.patient.middleName,
+          order.patient.lastName,
+        ]
+          .filter(Boolean)
+          .join(' '),
+        patientUmId: order.patient.umId ?? '',
+        patientMobile: order.patient.mobile ?? '',
+        b2bClient: order.b2bClient,
+        referredByName: order.referredByDoctorId
+          ? (doctorTextById.get(order.referredByDoctorId) ?? '')
+          : '',
+        gross: figures.gross,
+        discount: figures.discount,
+        net: figures.net,
+        paid: figures.paid,
+        due: figures.due,
+        tests: order.items.map((it) => ({
+          name:
+            it.branchLabTest?.testName ??
+            it.branchLabPanel?.panelName ??
+            it.direct ??
+            '',
+          code:
+            it.branchLabTest?.testCode ?? it.branchLabPanel?.panelCode ?? '',
+          price: Number(it.unitPrice),
+          discount: Number(it.discount),
+        })),
+      }),
+    );
+
+    // The logo is fetched here, bounded and checked, and embedded as a data URI so
+    // the renderer never waits on (or reads) an arbitrary URL.
+    const logoUrl = await loadLogoDataUri(tenant?.logoUrl, {
+      onWarn: (m) => this.logger.warn(`Invoice ${id}: ${m}`),
+    });
+
+    const built = buildReferralInvoicePrintContext({
+      invoice,
+      panel,
+      bills,
+      locale,
+      now: new Date(),
+      logoUrl,
+      company: {
+        name: tenant?.name ?? '',
+        email: tenant?.email ?? '',
+        phone: tenant?.phone ?? '',
+      },
+    });
+
+    const pdf = await this.pdfReportTemplateService.generatePdf(
+      resolvedTemplateId,
+      tenantId,
+      {
+        variables: built.variables,
+        images: built.images,
+        sections: built.sections,
+      },
+      built.latteData,
+      // Measure the header/footer at their real height (no 57 mm floor), so the
+      // invoice does not waste a page. Opt-in: other print types are unchanged.
+      { exactHeaderFooterMeasure: true },
+    );
+    return { pdf, invoiceNo: invoice.invoiceNo };
   }
 
   /**
@@ -844,17 +1093,21 @@ export class InvoiceService {
   ): Promise<string> {
     const existing = await tx.billingSetting.findUnique({
       where: { tenantId },
-      select: { invoicePrefix: true, nextInvoiceNumber: true },
+      select: { id: true },
     });
     let prefix: string;
     let num: number;
     if (existing) {
-      prefix = existing.invoicePrefix;
-      num = existing.nextInvoiceNumber;
-      await tx.billingSetting.update({
+      // One UPDATE ... RETURNING: the row lock makes concurrent creates take
+      // different numbers (a read followed by an increment handed two requests
+      // the same number).
+      const bumped = await tx.billingSetting.update({
         where: { tenantId },
         data: { nextInvoiceNumber: { increment: 1 } },
+        select: { invoicePrefix: true, nextInvoiceNumber: true },
       });
+      prefix = bumped.invoicePrefix;
+      num = bumped.nextInvoiceNumber - 1;
     } else {
       prefix = 'INV-';
       num = 1;
