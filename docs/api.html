@@ -3848,6 +3848,36 @@ provider's delivery status. The data is read live from the external <b>Exchange<
   belonging to another tenant or to the other channel. Other errors are the same as the list.</p>
 </div>
 
+<h2 id="order-envelope-print">Order Envelope Print <span style="font-size:13px;color:var(--muted)">(Order Console → Envelope Print)</span></h2>
+<p>Template type <code>order_envelope_print</code> ("Order Envelope Print", managed under Old Templates → Print). The
+popup lists the order's tests, the user ticks the ones the envelope is for and picks a template; only the ticked tests
+print.</p>
+
+<div class="ep" id="order-envelope-tests">
+  <div><span class="m get">GET</span><span class="path">/api/v1/orders/:id/envelope-tests</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The order's tests in item order: <code>{ key, orderItemId, branchLabTestId, testName, displayName, akaName, panelName }</code>.
+  A lab panel is expanded into the member tests it was ordered with (a partially-ordered panel lists only its selected
+  members), each carrying the panel's name; bill-only tests/panels are left out; a direct line is listed by its text.
+  Missing display / AKA / panel names are <code>""</code>. <code>key</code> = the order item id, or
+  <code>&lt;orderItemId&gt;:&lt;branchLabTestId&gt;</code> for a panel member. <span class="pill">404 ORDER_NOT_FOUND</span>.</p>
+</div>
+
+<div class="ep" id="order-envelope-print-render">
+  <div><span class="m post">POST</span><span class="path">/api/v1/orders/:id/print</span> <code>{ "type": "order_envelope_print", "templateId": "…", "testKeys": ["…"] }</code></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Renders the envelope PDF (<code>application/pdf</code>). <code>testKeys</code> (optional, 1–500 unique strings, envelope
+  only — ignored by every other type) are keys from the list above; omit to print every test. Unknown keys are ignored;
+  if none match, or the order has no test → <span class="pill">400 ORDER_ENVELOPE_NO_TESTS</span>.</p>
+  <p>Tags: <code>patient_name</code>, <code>patient_salutation</code>, <code>patient_age</code>, <code>patient_gender</code>,
+  <code>patient_mobile</code>, <code>patient_um_id</code>, <code>patient_address</code> (line 1, line 2, area, city, state,
+  pincode joined with ", "), <code>order_code</code> (Order ID), <code>order_date</code>, <code>order_date_time</code>,
+  <code>referred_by</code> (blank when no referring doctor). Inside <code>{{#each tests}}</code> each row has
+  <code>sr_no</code>, <code>lab_test_name</code>, <code>lab_test_display_name</code>, <code>lab_test_aka_name</code>,
+  <code>lab_panel_name</code>; outside the loop the same four tags print the selected tests' values comma-joined
+  without repeats or blanks (e.g. <code>{lab_panel_name}</code> → <code>Panel A, Panel B</code>). Missing values print blank.</p>
+</div>
+
 <p style="margin:40px 0 10px;color:var(--muted);font-size:13px">
 Generated for Kalnostics New · reflects the implemented controllers under <code>src/modules</code>.
 Token TTLs, lockout, and password/MRN formats are defined in <code>CLAUDE.md §5</code>.

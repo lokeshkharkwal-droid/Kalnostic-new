@@ -1,4 +1,14 @@
-import { IsIn, IsOptional, IsUUID } from 'class-validator';
+import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  ArrayUnique,
+  IsArray,
+  IsIn,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MaxLength,
+} from 'class-validator';
 
 /**
  * The order-scoped PDF template `type`s that `POST /orders/:id/print` can render.
@@ -9,7 +19,8 @@ import { IsIn, IsOptional, IsUUID } from 'class-validator';
  * endpoints. `order_barcode_print` renders a barcode for the ORDER's own
  * identifier (`orderCode`) — distinct from `order_label_print`, which is the
  * per-`OrderSample` specimen barcode printed via
- * `POST /accession/samples/print-label(s)`.
+ * `POST /accession/samples/print-label(s)`. `order_envelope_print` renders the
+ * report envelope for the tests the user selected (`testKeys`).
  */
 export const ORDER_PRINT_TYPES = [
   'order_print',
@@ -19,6 +30,7 @@ export const ORDER_PRINT_TYPES = [
   'trf_print',
   'lab_quotation_print',
   'order_barcode_print',
+  'order_envelope_print',
 ] as const;
 
 /** Union of the order-scoped print type keys. */
@@ -31,8 +43,9 @@ export class PrintOrderDto {
    * `bill_print` (the patient bill), `accounts_biling` (the accounts/B2B billing
    * document), `referral_patient_bill_print` (the patient bill for an order
    * billed to a referral panel), `trf_print` (Test Requisition Form),
-   * `lab_quotation_print` (the quotation), or `order_barcode_print` (the
-   * order's own identifier barcode).
+   * `lab_quotation_print` (the quotation), `order_barcode_print` (the
+   * order's own identifier barcode), or `order_envelope_print` (the report
+   * envelope).
    */
   @IsIn(ORDER_PRINT_TYPES)
   type: OrderPrintType;
@@ -45,4 +58,19 @@ export class PrintOrderDto {
   @IsOptional()
   @IsUUID()
   templateId?: string;
+
+  /**
+   * `order_envelope_print` only (ignored by every other type): the `key`s of the
+   * tests to print, as returned by `GET /orders/:id/envelope-tests`. Omit to
+   * print every test of the order. Keys that don't belong to the order are
+   * ignored; if none match, the request fails with `ORDER_ENVELOPE_NO_TESTS`.
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(500)
+  @ArrayUnique()
+  @IsString({ each: true })
+  @MaxLength(100, { each: true })
+  testKeys?: string[];
 }

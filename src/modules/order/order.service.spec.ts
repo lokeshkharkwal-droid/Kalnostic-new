@@ -9,6 +9,7 @@ import {
   LineItemDiscountOutOfRangeException,
   TdsNotApplicableException,
   TdsOutOfRangeException,
+  OrderEnvelopeNoTestsException,
 } from './exceptions/order.exceptions';
 
 /**
@@ -617,6 +618,240 @@ describe('OrderService — TRF print context (Diagnostics tags)', () => {
       expect(variables).not.toHaveProperty('sample_charge');
     },
   );
+});
+
+/**
+ * Unit coverage for the `order_envelope_print` context: panels expand into their
+ * ordered member tests, `testKeys` narrows the tests, order-level test tags are
+ * distinct comma-joined values, the full patient address resolves, and missing
+ * values (incl. Ref By) print blank. Prisma is stubbed for the panel-member,
+ * test-detail and patient-address lookups.
+ */
+describe('OrderService — order envelope print context', () => {
+  const prisma = {
+    person: { findMany: jest.fn().mockResolvedValue([]) },
+    branchLabPanelTest: {
+      findMany: jest.fn().mockResolvedValue([
+        { branchLabPanelId: 'p-anemia', branchLabTestId: 't-cbc' },
+        { branchLabPanelId: 'p-anemia', branchLabTestId: 't-hb' },
+        { branchLabPanelId: 'p-thyroid', branchLabTestId: 't-tsh' },
+        { branchLabPanelId: 'p-thyroid', branchLabTestId: 't-hb' },
+      ]),
+    },
+    branchLabTest: {
+      findMany: jest.fn().mockResolvedValue([
+        {
+          id: 't-cbc',
+          testName: 'CBC',
+          testDisplayName: 'Complete Blood Count',
+          aka: 'Haemogram',
+        },
+        {
+          id: 't-hb',
+          testName: 'Haemoglobin',
+          testDisplayName: null,
+          aka: 'Hb',
+        },
+        { id: 't-tsh', testName: 'TSH', testDisplayName: null, aka: null },
+        {
+          id: 't-ra',
+          testName: 'RA Factor',
+          testDisplayName: 'Rheumatoid Factor',
+          aka: null,
+        },
+      ]),
+    },
+    patient: {
+      findFirst: jest.fn().mockResolvedValue({
+        addressLine1: '12 MG Road',
+        addressLine2: null,
+        area: 'Indiranagar',
+        city: 'Bengaluru',
+        state: 'Karnataka',
+        pincode: '560038',
+      }),
+    },
+  };
+  const tenantService = {
+    getLocale: jest.fn().mockResolvedValue({
+      timezone: 'Asia/Kolkata',
+      dateFormat: 'DD/MM/YYYY',
+      timeFormat: '12h',
+    }),
+  };
+  const deps = Array(13).fill(undefined) as unknown[];
+  deps[0] = prisma;
+  deps[11] = tenantService;
+  const service = new OrderService(
+    ...(deps as ConstructorParameters<typeof OrderService>),
+  );
+
+  const order = {
+    id: 'order-1',
+    orderCode: 'ORD-00042',
+    billId: 'DIG-042',
+    status: OrderStatus.ORDER,
+    orderDate: new Date('2026-12-04T00:00:00.000Z'),
+    orderTime: '13:30',
+    orderNotes: null,
+    items: [
+      {
+        id: 'oi-1',
+        direct: null,
+        selectedMemberBranchLabTestIds: [],
+        branchLabTest: null,
+        branchLabPanel: { id: 'p-anemia', panelName: 'Anemia Panel' },
+      },
+      {
+        id: 'oi-2',
+        direct: null,
+        selectedMemberBranchLabTestIds: ['t-hb'],
+        branchLabTest: null,
+        branchLabPanel: { id: 'p-thyroid', panelName: 'Thyroid Profile' },
+      },
+      {
+        id: 'oi-3',
+        direct: null,
+        selectedMemberBranchLabTestIds: [],
+        branchLabTest: { id: 't-ra' },
+        branchLabPanel: null,
+      },
+    ],
+    payments: [],
+    diagnostics: null,
+    branch: { name: 'Main Branch' },
+    referredByDoctor: { firstName: 'Rohit', lastName: 'Sharma' },
+    referralPanel: null,
+    patient: {
+      id: 'pat-1',
+      firstName: 'Asha',
+      middleName: null,
+      lastName: 'Verma',
+      salutation: null,
+      dateOfBirth: null,
+      age: 32,
+      ageType: 'YEARS',
+      gender: 'FEMALE',
+      umId: 'UM-1',
+      mobile: '9000000000',
+      email: null,
+      bloodGroup: null,
+      addressLine1: '12 MG Road',
+    },
+  };
+
+  type Ctx = {
+    variables?: Record<string, unknown>;
+    sections?: Record<string, Array<Record<string, unknown>>>;
+  };
+  const buildContext = (
+    overrides: Record<string, unknown> = {},
+    testKeys?: string[],
+  ) =>
+    (
+      service as unknown as {
+        buildPrintContext: (
+          o: unknown,
+          t: string,
+          tenantId: string,
+          options?: { testKeys?: string[] },
+        ) => Promise<Ctx>;
+      }
+    ).buildPrintContext(
+      { ...order, ...overrides },
+      'order_envelope_print',
+      'tenant-1',
+      { testKeys },
+    );
+
+  it('lists every ordered test (panels expanded, partial panel narrowed) by default', async () => {
+    const { variables = {}, sections = {} } = await buildContext();
+    expect(
+      sections.tests?.map((r) => [r.lab_test_name, r.lab_panel_name]),
+    ).toEqual([
+      ['CBC', 'Anemia Panel'],
+      ['Haemoglobin', 'Anemia Panel'],
+      ['Haemoglobin', 'Thyroid Profile'],
+      ['RA Factor', ''],
+    ]);
+    expect(variables.lab_panel_name).toBe('Anemia Panel, Thyroid Profile');
+    expect(variables.lab_test_name).toBe('CBC, Haemoglobin, RA Factor');
+    expect(variables.lab_test_display_name).toBe(
+      'Complete Blood Count, Rheumatoid Factor',
+    );
+    expect(variables.lab_test_aka_name).toBe('Haemogram, Hb');
+  });
+
+  it('prints only the selected tests', async () => {
+    const { variables = {}, sections = {} } = await buildContext({}, [
+      'oi-3',
+      'oi-2:t-hb',
+    ]);
+    expect(sections.tests).toEqual([
+      {
+        sr_no: 1,
+        lab_test_name: 'Haemoglobin',
+        lab_test_display_name: '',
+        lab_test_aka_name: 'Hb',
+        lab_panel_name: 'Thyroid Profile',
+      },
+      {
+        sr_no: 2,
+        lab_test_name: 'RA Factor',
+        lab_test_display_name: 'Rheumatoid Factor',
+        lab_test_aka_name: '',
+        lab_panel_name: '',
+      },
+    ]);
+    expect(variables.lab_panel_name).toBe('Thyroid Profile');
+  });
+
+  it('resolves the patient, order and Ref By tags', async () => {
+    const { variables = {} } = await buildContext();
+    expect(variables).toMatchObject({
+      patient_name: 'Asha Verma',
+      patient_gender: 'Female',
+      patient_mobile: '9000000000',
+      patient_um_id: 'UM-1',
+      patient_address: '12 MG Road, Indiranagar, Bengaluru, Karnataka, 560038',
+      order_code: 'ORD-00042',
+      order_date: '04/12/2026',
+      referred_by: 'Rohit Sharma',
+    });
+    expect(variables.patient_age).toBeTruthy();
+    expect(String(variables.order_date_time)).toContain('04/12/2026');
+  });
+
+  it('prints blank Ref By / gender / UMID / mobile / address when missing', async () => {
+    prisma.patient.findFirst.mockResolvedValueOnce(null);
+    const { variables = {} } = await buildContext({
+      referredByDoctor: null,
+      patient: {
+        ...order.patient,
+        umId: null,
+        mobile: null,
+        addressLine1: null,
+        gender: null,
+      },
+    });
+    expect(variables.referred_by).toBe('');
+    expect(variables.patient_gender).toBe('');
+    expect(variables.patient_um_id).toBe('');
+    expect(variables.patient_mobile).toBe('');
+    expect(variables.patient_address).toBe('');
+  });
+
+  it('throws ORDER_ENVELOPE_NO_TESTS when no selected key belongs to the order', async () => {
+    await expect(buildContext({}, ['other-order-item'])).rejects.toBeInstanceOf(
+      OrderEnvelopeNoTestsException,
+    );
+  });
+
+  it('throws ORDER_ENVELOPE_NO_TESTS when the order has no printable test', async () => {
+    await expect(buildContext({ items: [] })).rejects.toBeInstanceOf(
+      OrderEnvelopeNoTestsException,
+    );
+  });
 });
 
 /**
