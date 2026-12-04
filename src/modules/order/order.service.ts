@@ -61,7 +61,10 @@ import { UserDepartmentScopeService } from '../department/user-department-scope.
 import type { GeneratePdfDto } from '../pdf-report-template/dto/generate-pdf.dto';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
-import type { OrderNotificationView } from '../communication/entities/communication-log.entity';
+import {
+  ORDER_SHARE_IAM_VERBS,
+  type OrderNotificationView,
+} from '../communication/entities/communication-log.entity';
 import {
   addInterval,
   subtractInterval,
@@ -419,7 +422,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     attachmentName: (c) => `bill-${c.orderCode ?? c.billId ?? c.id}.pdf`,
     allowPanel: true,
     sendBothOnAll: false,
-    iamVerb: 'bill_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.bill,
     iamSubject: 'Bill shared',
     variables: (c) => ({
       order_code: c.orderCode ?? '',
@@ -435,7 +438,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     attachmentName: (c) => `quotation-${c.orderCode ?? c.id}.pdf`,
     allowPanel: true,
     sendBothOnAll: true, // Patient AND all applicable referring panels
-    iamVerb: 'quotation_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.quote,
     iamSubject: 'Quotation shared',
     variables: (c) => ({
       order_code: c.orderCode ?? '',
@@ -454,7 +457,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     // No PDF attachment — a confirmation message only.
     allowPanel: false,
     sendBothOnAll: false,
-    iamVerb: 'appointment_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.appointment,
     iamSubject: 'Appointment',
     dateIsAppointment: true,
     variables: (c) => ({
@@ -475,7 +478,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     attachmentName: (c) => `trf-${c.orderCode ?? c.id}.pdf`,
     allowPanel: true,
     sendBothOnAll: false,
-    iamVerb: 'trf_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.trf,
     iamSubject: 'Test requisition shared',
     variables: (c) => ({
       order_code: c.orderCode ?? '',

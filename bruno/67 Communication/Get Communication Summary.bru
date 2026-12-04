@@ -1,0 +1,39 @@
+meta {
+  name: Get Communication Summary
+  type: http
+  seq: 13
+}
+
+get {
+  url: {{baseUrl}}/communications/summary
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The Communication page's channel cards, counted in the database over EVERY
+  message of the caller's tenant (never over a page of rows, so the numbers stay
+  right past 100 / 1,000 / …):
+
+  ```json
+  {
+    "EMAIL":    { "total": 201, "sent": 180, "queued": 20, "failed": 1 },
+    "SMS":      { "total": 150, "sent": 0,   "queued": 147, "failed": 3 },
+    "WHATSAPP": { "total": 120, "sent": 100, "queued": 20, "failed": 0 },
+    "IN_APP":   { "total": 105, "sent": 105, "queued": 0,  "failed": 0 }
+  }
+  ```
+
+  - Email / SMS / WhatsApp: one GROUP BY (channel × status) over the live
+    `communication_logs` rows. `total` = every message (queued + sent + failed +
+    cancelled) — the card's number; `failed` = FAILED + CANCELLED — the card's
+    "N failed" line; `queued` = PENDING; `sent` = accepted by the Exchange gateway.
+  - In-App: the in-app shares made with "Send In-App" / "Send All" in any Share &
+    Inform popup (`notifications.verb` in lab_report_shared, bill_shared,
+    quotation_shared, appointment_shared, trf_shared) — the same rows
+    `GET /communications/in-app` lists. In-app shares never fail once created.
+}
