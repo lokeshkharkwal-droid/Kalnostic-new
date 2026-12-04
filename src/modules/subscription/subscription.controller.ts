@@ -4,6 +4,7 @@ import {
   Get,
   Param,
   Post,
+  Query,
   Res,
   UseFilters,
 } from '@nestjs/common';
@@ -63,6 +64,21 @@ export class SubscriptionController {
   @Get('bills/:billId')
   getBill(@CurrentTenant() tenantId: string, @Param('billId') billId: string) {
     return this.service.getBill(tenantId, billId);
+  }
+
+  /**
+   * The browser URL that starts a bill's PayU payment on the subscription server
+   * (the EzHealthTrack "Make Payment" link). The client navigates to the returned
+   * `url`; the subscription server owns the PayU flow and returns the browser to
+   * `redirect`.
+   */
+  @Get('bills/:billId/payment-url')
+  getBillPaymentUrl(
+    @CurrentTenant() tenantId: string,
+    @Param('billId') billId: string,
+    @Query('redirect') redirect?: string,
+  ) {
+    return this.service.getBillPaymentUrl(tenantId, billId, redirect ?? '');
   }
 
   /**

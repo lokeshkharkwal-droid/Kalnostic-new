@@ -27,6 +27,7 @@ export const PAYMENT_MODE_LABELS: Record<PaymentMode, string> = {
   CARD: 'Debit Card',
   CREDIT: 'Credit Card',
   WALLET: 'Wallet',
+  ONLINE: 'Online',
 };
 
 /** Human label for a {@link PaymentMode}. */

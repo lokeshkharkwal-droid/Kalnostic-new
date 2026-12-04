@@ -1,0 +1,46 @@
+meta {
+  name: 84 Payment Gateway
+  seq: 84
+}
+
+docs {
+  # Online Payment Gateway (PayU)
+
+  Centralised, provider-agnostic online payment gateway. The integration is a
+  faithful port of the legacy EzHealthTrack PayU flow (`PayuController`):
+
+      initiate  →  (payer at PayU)  →  verified callback  →  funnel into ledger
+
+  ## Lifecycle
+  1. A surface calls **initiate** (staff: authenticated `POST /payment-gateway/initiate`;
+     patient: public `POST /public/payments/:provider/initiate/...`). The server
+     creates a `PaymentGatewayTransaction` (`INITIATED`), builds the signed PayU
+     form fields (SHA-512 request hash) and returns them.
+  2. The frontend auto-submits that form to PayU (mirrors EZHT `PayUHandleICP`).
+  3. PayU POSTs the signed result back to **`POST /public/payments/:provider/callback`**.
+     The server VERIFIES the response hash; only then does it trust the echoed
+     `udf` context (tenant/branch/order), resolve the transaction, and — on
+     SUCCESS — funnel a real `PaymentDetails` ledger row via
+     `PaymentDetailsService.recordGatewayPayment` (reusing the overpayment guard,
+     status recompute and `payment.received` email). Idempotent on repeat callbacks.
+  4. The callback 303-redirects the browser to `${FRONTEND_URL}/payment/result`.
+
+  ## Configuration (all optional; OFF by default)
+  Set in the backend `.env`:
+  - `PAYMENT_GATEWAY_ENABLED=true`
+  - `PUBLIC_API_BASE_URL=` the backend's public origin incl. `/api/v1` (the
+    callback target)
+  - `PAYU_MERCHANT_KEY=`, `PAYU_MERCHANT_SALT=`, `PAYU_MODE=sandbox|production`
+
+  When disabled/unconfigured, initiate returns `503 PAYMENT_GATEWAY_DISABLED`
+  (or `PAYMENT_GATEWAY_NOT_CONFIGURED`), and the public order page's
+  `actions.isPayable` is `false`.
+
+  ## Security
+  - The public routes are `@Public()` + rate-limited (20 req / 60 s).
+  - The callback trusts NOTHING in the body until the SHA-512 response hash
+    verifies; tenant/branch/order come from the hash-protected `udf` fields, never
+    a raw request field. A bad hash → no ledger write, redirect to the failure page.
+  - The initiate amount is server-computed (full outstanding for public; validated
+    against the pending balance for staff). A tampered callback amount is rejected.
+}

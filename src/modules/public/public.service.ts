@@ -13,6 +13,7 @@ import { OrderService } from '../order/order.service';
 import { LabReportService } from '../lab-report/lab-report.service';
 import { PdfReportTemplateService } from '../pdf-report-template/pdf-report-template.service';
 import { PdfTemplateConfigService } from '../pdf-report-template/pdf-template-config.service';
+import { PaymentGatewayService } from '../payment-gateway/payment-gateway.service';
 import { PdfReportTemplateType } from '../pdf-report-template/constants/pdf-report-template-types.constant';
 import {
   OrderWithRelations,
@@ -98,6 +99,7 @@ export class PublicService {
     private readonly labReportService: LabReportService,
     private readonly pdfReportTemplateService: PdfReportTemplateService,
     private readonly pdfTemplateConfigService: PdfTemplateConfigService,
+    private readonly paymentGatewayService: PaymentGatewayService,
   ) {}
 
   /**
@@ -237,7 +239,14 @@ export class PublicService {
     // in UTC) and amounts in the business's own time zone / currency, not the
     // server's or the patient device's. `getLocale` is platform-level (no RLS).
     const locale = await this.tenantService.getLocale(tenantId);
-    return this.toView(order, branch, patientPhotoUrl, qr, locale);
+    return this.toView(
+      order,
+      branch,
+      patientPhotoUrl,
+      qr,
+      locale,
+      this.paymentGatewayService.isOnlinePaymentAvailable(),
+    );
   }
 
   /**
@@ -395,6 +404,7 @@ export class PublicService {
       dateFormat: string;
       timeFormat: string;
     },
+    isOnlinePaymentAvailable: boolean,
   ): PublicOrderView {
     const p = order.patient;
     const name = [p.firstName, p.middleName, p.lastName]
@@ -485,6 +495,7 @@ export class PublicService {
       actions: {
         isBillPrintable: qr.billPrintablePaymentStatuses.includes(status),
         isReportPrintable: hasPublishedReports,
+        isPayable: outstanding > 0 && isOnlinePaymentAvailable,
       },
     };
   }

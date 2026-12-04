@@ -2264,3 +2264,18 @@ DROP POLICY IF EXISTS "business_subscription_report_tenant_isolation" ON "busine
 CREATE POLICY "business_subscription_report_tenant_isolation" ON "business_subscription_report"
     USING (tenant_id = current_tenant_id())
     WITH CHECK (tenant_id = current_tenant_id());
+
+-- == payment_gateway_transactions ==============================================
+-- Async staging/audit records for ONLINE payment-gateway (PayU) transactions.
+-- Tenant-scoped + branch-level: plain tenant isolation. The merchant_txn_id is
+-- globally unique across ACTIVE rows (it is the gateway `txnid` + the callback
+-- idempotency key).
+ALTER TABLE "payment_gateway_transactions" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "payment_gateway_transactions" FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "payment_gateway_transactions_tenant_isolation" ON "payment_gateway_transactions";
+CREATE POLICY "payment_gateway_transactions_tenant_isolation" ON "payment_gateway_transactions"
+    USING (tenant_id = current_tenant_id())
+    WITH CHECK (tenant_id = current_tenant_id());
+
+CREATE UNIQUE INDEX IF NOT EXISTS "payment_gateway_transactions_merchant_txn_active_unique"
+    ON "payment_gateway_transactions" (merchant_txn_id) WHERE deleted_at IS NULL;

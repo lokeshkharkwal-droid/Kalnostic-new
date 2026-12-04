@@ -249,7 +249,70 @@ export class SubscriptionService {
   async downloadBill(tenantId: string, billId: string): Promise<Buffer> {
     this.ensureConfigured();
     const { businessId, peer } = await this.resolveBusiness(tenantId);
-    return this.client.downloadBill(peer, billId, businessId);
+    const pdf = await this.client.downloadBill(peer, billId, businessId);
+    return this.stripToPdf(pdf);
+  }
+
+  /**
+   * The subscription server can emit a stray CR/LF (or BOM) before the `%PDF`
+   * header; slice anything before it off so the bytes are a strictly-valid PDF
+   * for every viewer. Returns the buffer unchanged when it already starts clean
+   * (or has no `%PDF` marker at all).
+   * @param buf the raw bytes streamed back by the subscription server
+   */
+  private stripToPdf(buf: Buffer): Buffer {
+    const marker = buf.indexOf('%PDF');
+    return marker > 0 ? buf.subarray(marker) : buf;
+  }
+
+  /**
+   * Build the browser URL that starts a bill's PayU payment on the subscription
+   * server (ported from the EzHealthTrack "Make Payment" link). The subscription
+   * server owns the entire PayU flow — hosted checkout, request hash, callback
+   * verification, and recording the Payment + Transaction against the bill — then
+   * returns the browser to `redirect`. Kalnostics stores no payment data and never
+   * handles PayU for subscription bills; it only resolves the URL.
+   *
+   * The `redirect` is validated against the configured business frontend origin to
+   * prevent an open redirect; anything outside it falls back to the subscription
+   * screen.
+   * @param tenantId the caller's tenant (from the JWT)
+   * @param billId the bill to pay
+   * @param redirect the page to return to after payment
+   * @throws SubscriptionNotConfiguredException when the integration is unconfigured
+   * @throws SubscriptionBusinessIdMissingException when the tenant has no business id
+   */
+  async getBillPaymentUrl(
+    tenantId: string,
+    billId: string,
+    redirect: string,
+  ): Promise<{ url: string }> {
+    this.ensureConfigured();
+    // Consistency with the other bill calls: the tenant must map to a business id.
+    await this.resolveBusiness(tenantId);
+    const url = this.client.buildBillPaymentUrl(
+      billId,
+      this.sanitizeReturnUrl(redirect),
+    );
+    if (!url) {
+      throw new SubscriptionNotConfiguredException();
+    }
+    return { url };
+  }
+
+  /**
+   * Keep the post-payment return URL within the configured business frontend
+   * origin (defence against an open redirect through the subscription server);
+   * fall back to the subscription screen for anything else.
+   * @param redirect the client-supplied return URL
+   */
+  private sanitizeReturnUrl(redirect: string): string {
+    const fe = this.client.frontendUrl()?.replace(/\/+$/, '') ?? '';
+    const fallback = fe ? `${fe}/business-admin/subscription` : '';
+    if (fe && redirect && redirect.startsWith(fe)) {
+      return redirect;
+    }
+    return fallback;
   }
 
   /** Guard: the integration must be configured before any proxy call. */
