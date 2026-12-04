@@ -144,5 +144,11 @@ export interface PublicOrderView {
     isBillPrintable: boolean;
     /** At least one report is published (and printable). */
     isReportPrintable: boolean;
+    /**
+     * The "Pay Online" action is available: there is an outstanding balance AND
+     * the online payment gateway is enabled + configured. Resolved server-side so
+     * the frontend never hardcodes the gateway-availability rule.
+     */
+    isPayable: boolean;
   };
 }

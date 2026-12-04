@@ -13,9 +13,11 @@ import { BranchService } from '../branch/branch.service';
 import { TemplateService } from '../template/template.service';
 import { MESSAGING_FEATURE_LABELS } from '../template/constants/feature-types';
 import {
+  ChannelCount,
+  CommunicationSummary,
   InAppShareView,
-  LAB_REPORT_SHARED_IAM_VERB,
   OrderNotificationView,
+  SHARE_IAM_VERBS,
 } from './entities/communication-log.entity';
 import {
   ExchangeAttachment,
@@ -23,7 +25,10 @@ import {
   ExchangeResponse,
 } from './exchange/exchange.client';
 import { SendMessageDto } from './dto/send-message.dto';
-import { ListCommunicationQueryDto } from './dto/list-communication-query.dto';
+import {
+  CommunicationLogState,
+  ListCommunicationQueryDto,
+} from './dto/list-communication-query.dto';
 import {
   NotificationTagContext,
   NotificationTagsService,
@@ -41,6 +46,12 @@ const DELIVERABLE_CHANNELS: MessagingChannel[] = [
   MessagingChannel.EMAIL,
   MessagingChannel.SMS,
   MessagingChannel.WHATSAPP,
+];
+
+/** Statuses counted as "failed" on the Communication page (not delivered). */
+const UNDELIVERED_STATUSES: CommunicationStatus[] = [
+  CommunicationStatus.FAILED,
+  CommunicationStatus.CANCELLED,
 ];
 
 /** `createdBy` of rows queued by the system (automatic event notifications). */
@@ -257,11 +268,15 @@ export class CommunicationService {
   }
 
   /**
-   * List communication log/queue rows for a tenant (offset pagination), newest
-   * first, with optional channel/status/recipientType/feature/campaign, date
-   * range, and a free-text `search` over recipient name/address and subject.
+   * List communication log/queue rows for a tenant (offset pagination) with
+   * optional channel / status / displayed state / recipientType / feature /
+   * campaign filters, a sent-time range and a free-text `search` over recipient
+   * name / address, subject and body. Filtering, sorting and paging all run in
+   * the database, so `total` (and every page) covers ALL of the tenant's rows.
+   * Default order: newest first; ties always break on `id` so a page boundary
+   * never repeats or skips rows (one `enqueue` stamps the same `createdAt`).
    * @param tenantId tenant scope
-   * @param query validated filters + pagination
+   * @param query validated filters + sort + pagination
    */
   async findAllForTenant(
     tenantId: string,
@@ -274,8 +289,10 @@ export class CommunicationService {
       tenantId,
       deletedAt: null,
     };
+    const and: Prisma.CommunicationLogWhereInput[] = [];
     if (query.channel !== undefined) where.channel = query.channel;
     if (query.status !== undefined) where.status = query.status;
+    if (query.state !== undefined) and.push(this.stateWhere(query.state));
     if (query.recipientType !== undefined) {
       where.recipientType = query.recipientType;
     }
@@ -283,34 +300,111 @@ export class CommunicationService {
     if (query.campaign !== undefined) where.campaign = query.campaign;
     const search = query.search?.trim();
     if (search) {
-      where.OR = [
-        { recipientName: { contains: search, mode: 'insensitive' } },
-        { toAddress: { contains: search, mode: 'insensitive' } },
-        { subject: { contains: search, mode: 'insensitive' } },
-      ];
+      and.push({
+        OR: [
+          { recipientName: { contains: search, mode: 'insensitive' } },
+          { toAddress: { contains: search, mode: 'insensitive' } },
+          { subject: { contains: search, mode: 'insensitive' } },
+          { body: { contains: search, mode: 'insensitive' } },
+        ],
+      });
     }
     if (query.from !== undefined || query.to !== undefined) {
-      where.createdAt = {
+      // Sent time = sentAt (set by the worker), else createdAt (still queued).
+      const range: Prisma.DateTimeFilter = {
         ...(query.from !== undefined ? { gte: new Date(query.from) } : {}),
         ...(query.to !== undefined ? { lte: new Date(query.to) } : {}),
       };
+      and.push({
+        OR: [{ sentAt: range }, { sentAt: null, createdAt: range }],
+      });
     }
+    if (and.length) where.AND = and;
 
-    const data = await this.prisma.communicationLog.findMany({
-      where,
-      skip: (page - 1) * limit,
-      take: limit,
-      orderBy: { createdAt: 'desc' },
+    const dir: Prisma.SortOrder = query.sortOrder ?? 'desc';
+    const orderBy: Prisma.CommunicationLogOrderByWithRelationInput[] =
+      query.sortBy === 'channel'
+        ? [{ channel: dir }, { createdAt: 'desc' }]
+        : query.sortBy === 'recipientName'
+          ? [
+              { recipientName: { sort: dir, nulls: 'last' } },
+              { createdAt: 'desc' },
+            ]
+          : [{ createdAt: dir }];
+    // Tie-break on id in the same direction as the time order above.
+    orderBy.push({
+      id: query.sortBy && query.sortBy !== 'createdAt' ? 'desc' : dir,
     });
-    const total = await this.prisma.communicationLog.count({ where });
+
+    const [data, total] = await Promise.all([
+      this.prisma.communicationLog.findMany({
+        where,
+        skip: (page - 1) * limit,
+        take: limit,
+        orderBy,
+      }),
+      this.prisma.communicationLog.count({ where }),
+    ]);
     return { data, total, page, limit };
   }
 
   /**
+   * The Communication page's channel cards, counted in the database over ALL of
+   * the tenant's messages — never derived from a page of rows, so the numbers
+   * stay right at any volume. Email / SMS / WhatsApp come from one GROUP BY over
+   * `communication_logs` (channel × status); In-App is the count of in-app
+   * shares (`SHARE_IAM_VERBS`). Counts are read at request time, so concurrent
+   * sends can never lose or double an increment.
+   * @param tenantId tenant scope (from JWT)
+   */
+  async summarize(tenantId: string): Promise<CommunicationSummary> {
+    const [groups, inApp] = await Promise.all([
+      this.prisma.communicationLog.groupBy({
+        by: ['channel', 'status'],
+        where: { tenantId, deletedAt: null },
+        _count: { _all: true },
+      }),
+      this.prisma.notification.count({
+        where: this.inAppShareWhere(tenantId),
+      }),
+    ]);
+
+    const empty = (): ChannelCount => ({
+      total: 0,
+      sent: 0,
+      queued: 0,
+      failed: 0,
+    });
+    const summary: CommunicationSummary = {
+      EMAIL: empty(),
+      SMS: empty(),
+      WHATSAPP: empty(),
+      IN_APP: { total: inApp, sent: inApp, queued: 0, failed: 0 },
+    };
+    for (const g of groups) {
+      const key =
+        g.channel === MessagingChannel.EMAIL ||
+        g.channel === MessagingChannel.SMS ||
+        g.channel === MessagingChannel.WHATSAPP
+          ? g.channel
+          : null;
+      if (!key) continue; // only deliverable channels are ever queued
+      const n = g._count._all;
+      const c = summary[key];
+      c.total += n;
+      if (g.status === CommunicationStatus.SENT) c.sent += n;
+      else if (g.status === CommunicationStatus.PENDING) c.queued += n;
+      else if (UNDELIVERED_STATUSES.includes(g.status)) c.failed += n;
+    }
+    return summary;
+  }
+
+  /**
    * The tenant's in-app shares for the Communication page's In-App card + list:
-   * the notifications raised by "Send In-App" (or "Send All") in Share & Inform,
-   * newest first. In-app messages live in `notifications`, not the communication
-   * log, so they are listed here. Sender / recipient names come from `persons`
+   * the notifications raised by "Send In-App" (or "Send All") in any Share &
+   * Inform popup (lab report, bill, quotation, appointment, TRF), newest first.
+   * In-app messages live in `notifications`, not the communication log, so they
+   * are listed here. Sender / recipient names come from `persons`
    * (the share stores only their ids).
    * @param tenantId tenant scope (from JWT)
    * @param query offset pagination (default 20, max 100); `total` feeds the card
@@ -321,11 +415,7 @@ export class CommunicationService {
   ): Promise<PaginatedResult<InAppShareView>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
-    const where: Prisma.NotificationWhereInput = {
-      tenantId,
-      verb: LAB_REPORT_SHARED_IAM_VERB,
-      deletedAt: null,
-    };
+    const where = this.inAppShareWhere(tenantId);
 
     const [rows, total] = await Promise.all([
       this.prisma.notification.findMany({
@@ -591,6 +681,45 @@ export class CommunicationService {
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────────────
+
+  /**
+   * The tenant's live in-app shares — ONE definition for both the In-App card
+   * (`summarize`) and the In-App list (`listInAppShares`), so they always agree.
+   */
+  private inAppShareWhere(tenantId: string): Prisma.NotificationWhereInput {
+    return {
+      tenantId,
+      verb: { in: [...SHARE_IAM_VERBS] },
+      deletedAt: null,
+    };
+  }
+
+  /**
+   * The rows in a displayed state (the Communication page's Status filter),
+   * mirroring how the page labels a row: FAILED/CANCELLED → Failed; PENDING with
+   * a future `scheduledAt` → Scheduled; any other PENDING → Queued.
+   */
+  private stateWhere(
+    state: CommunicationLogState,
+  ): Prisma.CommunicationLogWhereInput {
+    const now = new Date();
+    switch (state) {
+      case 'SENT':
+        return { status: CommunicationStatus.SENT };
+      case 'FAILED':
+        return { status: { in: UNDELIVERED_STATUSES } };
+      case 'SCHEDULED':
+        return {
+          status: CommunicationStatus.PENDING,
+          scheduledAt: { gt: now },
+        };
+      case 'QUEUED':
+        return {
+          status: CommunicationStatus.PENDING,
+          OR: [{ scheduledAt: null }, { scheduledAt: { lte: now } }],
+        };
+    }
+  }
 
   /**
    * Resolve the raw (un-substituted) body + subject + channel metadata for a send.

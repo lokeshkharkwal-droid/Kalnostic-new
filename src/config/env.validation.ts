@@ -104,4 +104,17 @@ export const envValidationSchema = Joi.object({
   SUBSCRIPTION_API_SECRET: Joi.string().allow('').optional(),
   // Per-attempt HTTP timeout (ms) for subscription calls. Default 15s.
   SUBSCRIPTION_API_TIMEOUT_MS: Joi.number().integer().min(1000).default(15000),
+  // Online payment gateway (PayU). All optional: disabled by default so the app
+  // boots without it; an initiate call then returns PAYMENT_GATEWAY_DISABLED /
+  // PAYMENT_GATEWAY_NOT_CONFIGURED rather than failing opaquely.
+  PAYMENT_GATEWAY_ENABLED: Joi.boolean().default(false),
+  // The backend's own public origin incl. the /api/v1 prefix — the gateway posts
+  // its result back here, so it is required for the integration to be configured.
+  PUBLIC_API_BASE_URL: Joi.string().uri().allow('').optional(),
+  // Per-attempt HTTP timeout (ms) for gateway verify/refund calls. Default 15s.
+  PAYMENT_GATEWAY_TIMEOUT_MS: Joi.number().integer().min(1000).default(15000),
+  // PayU merchant credentials (platform-default account) + host selector.
+  PAYU_MERCHANT_KEY: Joi.string().allow('').optional(),
+  PAYU_MERCHANT_SALT: Joi.string().allow('').optional(),
+  PAYU_MODE: Joi.string().valid('sandbox', 'production').default('sandbox'),
 });

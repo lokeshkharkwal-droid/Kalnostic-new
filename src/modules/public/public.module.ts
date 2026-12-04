@@ -7,6 +7,7 @@ import { BranchModule } from '../branch/branch.module';
 import { OrderModule } from '../order/order.module';
 import { LabReportModule } from '../lab-report/lab-report.module';
 import { PdfReportTemplateModule } from '../pdf-report-template/pdf-report-template.module';
+import { PaymentGatewayModule } from '../payment-gateway/payment-gateway.module';
 
 /**
  * Public (no-login) patient-order access. Composes the existing tenant, branch,
@@ -23,6 +24,7 @@ import { PdfReportTemplateModule } from '../pdf-report-template/pdf-report-templ
     OrderModule,
     LabReportModule,
     PdfReportTemplateModule,
+    PaymentGatewayModule,
   ],
   controllers: [PublicController],
   providers: [PublicService],

@@ -3,6 +3,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   OrderStatus,
   PaymentEntryType,
+  PaymentMode,
   Prisma,
   TransactionType,
 } from '@prisma/client';
@@ -171,33 +172,11 @@ export class PaymentDetailsService {
     }
     const { paymentDate, ...rest } = dto;
     const result = await this.prisma.withTenant(tenantId, async (tx) => {
-      // Overpayment guard: never let the collected amount exceed the pending
-      // balance. Pending is derived off the order's EFFECTIVE paid amount
-      // (`paid − cancellationCharge − refunds − refund charges`) — the same
-      // figure the billing UI and stored `paymentStatus` use — so a refund
-      // (which returns money and re-opens balance) raises the acceptable amount
-      // instead of being ignored. Using raw summed paid here would reject a
-      // legitimate re-payment of refunded money.
-      const agg = await tx.paymentDetails.aggregate({
-        where: { orderId: dto.orderId, tenantId, deletedAt: null },
-        _sum: {
-          netAmount: true,
-          paidAmount: true,
-          refundAmount: true,
-          refundCharge: true,
-        },
-      });
-      const effectivePaid = computeEffectivePaid(
-        agg._sum.paidAmount?.toNumber() ?? 0,
+      const pending = await this.computePendingBalance(
+        tx,
+        tenantId,
+        dto.orderId,
         order.cancellationCharge.toNumber(),
-        agg._sum.refundAmount?.toNumber() ?? 0,
-        agg._sum.refundCharge?.toNumber() ?? 0,
-      );
-      // Round to 2dp before comparing: `netAmount − effectivePaid` in float can
-      // land at e.g. 666.5999999… and wrongly reject an exact 666.60 payment of a
-      // balance that contains paise. Whole-rupee balances are unaffected.
-      const pending = roundToTwoDecimalPlaces(
-        (agg._sum.netAmount?.toNumber() ?? 0) - effectivePaid,
       );
       const attempted = dto.paidAmount ?? 0;
       if (attempted > pending) {
@@ -230,6 +209,131 @@ export class PaymentDetailsService {
       orderId: dto.orderId,
       amount: dto.paidAmount ?? 0,
       paymentMode: dto.paymentMode ?? null,
+    });
+    return result;
+  }
+
+  /**
+   * The order's remaining payable balance from its ACTIVE ledger — the shared
+   * overpayment-guard basis for {@link create} and {@link recordGatewayPayment}.
+   *
+   * Pending is derived off the order's EFFECTIVE paid amount (`paid −
+   * cancellationCharge − refunds − refund charges`) — the same figure the billing
+   * UI and stored `paymentStatus` use — so a refund (which returns money and
+   * re-opens balance) raises the acceptable amount instead of being ignored. The
+   * result is rounded to 2dp before comparison: `netAmount − effectivePaid` in
+   * float can land at e.g. 666.5999999… and wrongly reject an exact 666.60
+   * payment of a balance that contains paise (whole-rupee balances are unaffected).
+   * @param tx active tenant-scoped transaction client
+   * @param tenantId tenant scope
+   * @param orderId the order whose ledger to total
+   * @param cancellationCharge the order's cancellation charge (rupees)
+   */
+  private async computePendingBalance(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+    cancellationCharge: number,
+  ): Promise<number> {
+    const agg = await tx.paymentDetails.aggregate({
+      where: { orderId, tenantId, deletedAt: null },
+      _sum: {
+        netAmount: true,
+        paidAmount: true,
+        refundAmount: true,
+        refundCharge: true,
+      },
+    });
+    const effectivePaid = computeEffectivePaid(
+      agg._sum.paidAmount?.toNumber() ?? 0,
+      cancellationCharge,
+      agg._sum.refundAmount?.toNumber() ?? 0,
+      agg._sum.refundCharge?.toNumber() ?? 0,
+    );
+    return roundToTwoDecimalPlaces(
+      (agg._sum.netAmount?.toNumber() ?? 0) - effectivePaid,
+    );
+  }
+
+  /**
+   * Record a payment that an online gateway has CONFIRMED (its callback was
+   * hash-verified upstream in `PaymentGatewayService`). This is the single funnel
+   * from the async gateway world into the clean money ledger.
+   *
+   * It keeps the same overpayment guard ({@link computePendingBalance}), parent-
+   * order status recompute, and `payment.received` acknowledgement as a normal
+   * collection, but deliberately BYPASSES the staff "collection by other user"
+   * gate: an online payment is the patient settling their own bill, so there is
+   * no acting staff user to check (`collectedBy` is left null). The row is tagged
+   * `paymentMode = ONLINE` and carries the gateway transaction id as its
+   * `reference`. Idempotency (not replaying a duplicate callback) is the caller's
+   * responsibility — it must not call this twice for one transaction.
+   * @param tenantId tenant scope
+   * @param input the confirmed payment: `orderId`, `amount` (rupees), and the
+   *   gateway transaction id to stamp as `reference`
+   * @returns the created ledger row
+   * @throws PaymentOrderNotFoundException if the order doesn't resolve
+   * @throws PaymentOrderCancelledException if the order is cancelled
+   * @throws PaymentOverpaymentException if `amount` exceeds the pending balance
+   */
+  async recordGatewayPayment(
+    tenantId: string,
+    input: { orderId: string; amount: number; reference: string },
+  ): Promise<PaymentDetailsEntity> {
+    const order = await this.prisma.order.findFirst({
+      where: { id: input.orderId, tenantId, deletedAt: null },
+      select: {
+        id: true,
+        branchId: true,
+        status: true,
+        cancellationCharge: true,
+      },
+    });
+    if (!order) {
+      throw new PaymentOrderNotFoundException(input.orderId);
+    }
+    if (order.status === OrderStatus.CANCELLED) {
+      throw new PaymentOrderCancelledException(input.orderId);
+    }
+    // A quotation is an estimate, not a bill — it cannot take a payment.
+    assertQuoteTakesNoNewMoney(order.status, input.amount);
+    const result = await this.prisma.withTenant(tenantId, async (tx) => {
+      const pending = await this.computePendingBalance(
+        tx,
+        tenantId,
+        input.orderId,
+        order.cancellationCharge.toNumber(),
+      );
+      if (input.amount > pending) {
+        throw new PaymentOverpaymentException(pending, input.amount);
+      }
+      const row = await tx.paymentDetails.create({
+        data: {
+          orderId: input.orderId,
+          tenantId,
+          branchId: order.branchId,
+          paidAmount: input.amount,
+          paymentMode: PaymentMode.ONLINE,
+          paymentDate: new Date(),
+          reference: input.reference,
+          // Same rule as a standalone Make Payment: an appointment order's online
+          // payment stays APPOINTMENT; any other order is a BILL collection.
+          transactionType:
+            order.status === OrderStatus.APPOINTMENT
+              ? TransactionType.APPOINTMENT
+              : TransactionType.BILL,
+        },
+      });
+      await this.recomputePaymentStatus(tx, tenantId, input.orderId);
+      return mapPaymentDetails(row);
+    });
+    // Fire-and-forget: acknowledge the payment to the patient (email + in-app).
+    void this.eventEmitter.emitAsync('payment.received', {
+      tenantId,
+      branchId: order.branchId,
+      orderId: input.orderId,
+      amount: input.amount,
+      paymentMode: PaymentMode.ONLINE,
     });
     return result;
   }

@@ -13,6 +13,7 @@ import { OrderService } from '../order/order.service';
 import { LabReportService } from '../lab-report/lab-report.service';
 import { PdfReportTemplateService } from '../pdf-report-template/pdf-report-template.service';
 import { PdfTemplateConfigService } from '../pdf-report-template/pdf-template-config.service';
+import { PaymentGatewayService } from '../payment-gateway/payment-gateway.service';
 import { PdfReportTemplateType } from '../pdf-report-template/constants/pdf-report-template-types.constant';
 import {
   OrderWithRelations,
@@ -108,6 +109,7 @@ export class PublicService {
     private readonly labReportService: LabReportService,
     private readonly pdfReportTemplateService: PdfReportTemplateService,
     private readonly pdfTemplateConfigService: PdfTemplateConfigService,
+    private readonly paymentGatewayService: PaymentGatewayService,
   ) {}
 
   /**
@@ -256,6 +258,7 @@ export class PublicService {
       patientPhotoUrl,
       qr,
       locale,
+      this.paymentGatewayService.isOnlinePaymentAvailable(),
       lineTestNames,
     );
   }
@@ -448,6 +451,7 @@ export class PublicService {
       dateFormat: string;
       timeFormat: string;
     },
+    isOnlinePaymentAvailable: boolean,
     lineTestNames: LineTestNames,
   ): PublicOrderView {
     const p = order.patient;
@@ -564,6 +568,7 @@ export class PublicService {
       actions: {
         isBillPrintable: qr.billPrintablePaymentStatuses.includes(status),
         isReportPrintable: hasPublishedReports,
+        isPayable: outstanding > 0 && isOnlinePaymentAvailable,
       },
     };
   }

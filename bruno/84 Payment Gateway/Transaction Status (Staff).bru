@@ -1,0 +1,27 @@
+meta {
+  name: Transaction Status (Staff)
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/payment-gateway/transactions/{{merchantTxnId}}/status
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Current status of one gateway transaction in the caller's tenant. Chains off the
+  `merchantTxnId` captured by **Initiate Payment (Staff)**.
+
+  ## Response `data`
+  - `merchantTxnId`, `provider`, `orderId`, `amount`
+  - `status` — `INITIATED | PENDING | SUCCESS | FAILED | CANCELLED`
+  - `providerPaymentId`, `providerReference`, `failureReason`
+
+  `404 GATEWAY_TRANSACTION_NOT_FOUND` when the id is unknown for this tenant.
+}

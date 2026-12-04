@@ -60,6 +60,16 @@ export class CommunicationController {
   }
 
   /**
+   * The Communication page's channel cards: per-channel totals (Email / SMS /
+   * WhatsApp from the log, In-App from the in-app shares) counted in the
+   * database over every message. Declared before `:id`.
+   */
+  @Get('summary')
+  summary(@CurrentTenant() tenantId: string) {
+    return this.communicationService.summarize(tenantId);
+  }
+
+  /**
    * Whether the caller's tenant is registered with the external Exchange gateway.
    * The frontend reads this to block manual sends (with a snackbar) when the
    * tenant can't deliver. Declared before `:id` so it isn't captured as an id.

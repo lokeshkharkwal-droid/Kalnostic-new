@@ -1,0 +1,47 @@
+meta {
+  name: Gateway Callback (PayU)
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/public/payments/PAYU/callback
+  body: formUrlEncoded
+  auth: none
+}
+
+headers {
+  Content-Type: application/x-www-form-urlencoded
+}
+
+body:form-urlencoded {
+  txnid: {{merchantTxnId}}
+  status: success
+  amount: 100.00
+  productinfo: Lab bill
+  firstname: Customer
+  email: payments@kalnostics.com
+  udf1: {{tenantId}}
+  udf2: {{branchId}}
+  udf3: {{orderId}}
+  udf4: PUBLIC
+  udf5:
+  mihpayid: TEST123
+  hash: deadbeef
+}
+
+docs {
+  **Called by PayU, not by hand.** PayU POSTs the signed result (form-urlencoded)
+  here after the payer finishes; both the success (`surl`) and failure (`furl`)
+  URLs point at this endpoint.
+
+  The server VERIFIES PayU's SHA-512 response hash before trusting anything in the
+  body. Only on a valid hash does it resolve the transaction (via the hash-protected
+  `udf1..udf4` = tenant/branch/order/context) and, on `status=success`, funnel a
+  `PaymentDetails` row. It then **303-redirects** the browser to
+  `${FRONTEND_URL}/payment/result?txn=...&status=...`.
+
+  The sample body above has a dummy `hash`, so it will FAIL verification and
+  redirect to the failure result (by design — a real signed callback only comes
+  from PayU). Idempotent: a repeat callback for an already-SUCCESS txn is a no-op.
+}
