@@ -66,6 +66,10 @@ export interface PublicOrderView {
      * order breakdown and the report download.
      */
     isReferralPanelOrder: boolean;
+    /** Names only (no ids/contacts); each null when the order has none. */
+    internalReferralName: string | null;
+    externalReferralName: string | null;
+    referringPanelName: string | null;
     /** One-line lab/branch address (nullable). */
     branchAddress: string | null;
   };

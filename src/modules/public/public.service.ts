@@ -463,6 +463,19 @@ export class PublicService {
           .trim() || null
       : null;
 
+    const clean = (v: string | null | undefined): string | null =>
+      v && v.trim().length > 0 ? v.trim() : null;
+    const internalReferralName = order.internalReferral
+      ? clean(order.internalReferral.fullName) ??
+        clean(
+          [order.internalReferral.firstName, order.internalReferral.lastName]
+            .filter((x) => x && x.trim().length > 0)
+            .join(' '),
+        )
+      : null;
+    const externalReferralName = clean(order.externalReferral?.name);
+    const referringPanelName = clean(order.referralPanel?.name);
+
     const items = order.items.map((it) => {
       // "TAT Maximum" comes from whichever catalogue entry backs the line (test
       // or panel); direct free-text items have no catalogue TAT.
@@ -517,6 +530,9 @@ export class PublicService {
         orderTime: order.orderTime ?? null,
         status: this.deriveOrderStatus(order),
         doctorName,
+        internalReferralName,
+        externalReferralName,
+        referringPanelName,
         branchName: branch.name,
         isReferralPanelOrder: Boolean(
           order.referralPanelId ?? order.referralPanel,
