@@ -549,10 +549,10 @@ describe('MessagingReportService', () => {
         }),
       );
       const [row] = await service.deliveryForLogs(TENANT, ['wa-2']);
-      expect(row.template).toBe('Lab Order Report Published — Inform Patient');
+      expect(row!.template).toBe('Lab Order Report Published — Inform Patient');
       // A gateway row without timestamps keeps the log's own.
-      expect(row.createdAt).toBe(CREATED.toISOString());
-      expect(row.updatedAt).toBe(UPDATED.toISOString());
+      expect(row!.createdAt).toBe(CREATED.toISOString());
+      expect(row!.updatedAt).toBe(UPDATED.toISOString());
     });
 
     it('rows the gateway has no record of carry the local queue status', async () => {
@@ -587,7 +587,7 @@ describe('MessagingReportService', () => {
         createdAt: CREATED.toISOString(),
         updatedAt: UPDATED.toISOString(),
       });
-      expect(rows[3].template).toBeNull();
+      expect(rows[3]!.template).toBeNull();
       // Nothing had an exchange id → the gateway is never asked.
       expect(resolvePeer).not.toHaveBeenCalled();
       expect(exchange.getNotificationItemDetail).not.toHaveBeenCalled();

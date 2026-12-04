@@ -85,7 +85,7 @@ describe('PricingService.calculate — Update Order keeps sold prices', () => {
       prisma.branchLabTest.findMany.mock.calls as Array<
         [{ where: { id: { in: string[] } } }]
       >
-    )[0][0];
+    )[0]![0];
     expect(liveLookup.where.id.in).toEqual(['C']);
   });
 
