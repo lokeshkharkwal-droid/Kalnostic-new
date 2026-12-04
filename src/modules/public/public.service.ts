@@ -518,6 +518,9 @@ export class PublicService {
         status: this.deriveOrderStatus(order),
         doctorName,
         branchName: branch.name,
+        isReferralPanelOrder: Boolean(
+          order.referralPanelId ?? order.referralPanel,
+        ),
         branchAddress: this.branchAddress(branch),
       },
       items,

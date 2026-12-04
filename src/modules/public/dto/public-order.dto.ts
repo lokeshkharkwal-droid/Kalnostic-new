@@ -60,6 +60,12 @@ export interface PublicOrderView {
     status: PublicOrderStatus;
     doctorName: string | null;
     branchName: string;
+    /**
+     * True when the order was placed under a Referral Panel. The public page
+     * then hides all billing UI and shows only order detail, a status-only
+     * order breakdown and the report download.
+     */
+    isReferralPanelOrder: boolean;
     /** One-line lab/branch address (nullable). */
     branchAddress: string | null;
   };
