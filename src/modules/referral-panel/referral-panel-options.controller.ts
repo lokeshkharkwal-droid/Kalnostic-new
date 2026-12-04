@@ -26,6 +26,7 @@ export class ReferralPanelOptionsController {
     return this.referralPanelService.findOptions(tenantId, {
       search: query.search,
       branchId: query.branchId,
+      includeInactive: query.includeInactive,
       page: query.page,
       limit: query.limit,
     });

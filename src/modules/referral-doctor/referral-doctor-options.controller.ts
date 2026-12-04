@@ -26,6 +26,7 @@ export class ReferralDoctorOptionsController {
     return this.referralDoctorService.findOptions(tenantId, {
       search: query.search,
       branchId: query.branchId,
+      includeInactive: query.includeInactive,
       page: query.page,
       limit: query.limit,
     });
