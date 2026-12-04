@@ -1,3 +1,4 @@
+import { AccountKind, PatientStatus, Prisma } from '@prisma/client';
 import { Injectable, Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import type { JwtSignOptions } from '@nestjs/jwt';
@@ -5,6 +6,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash, randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PasswordService } from '../security/password.service';
+import { normalizePhone } from '../../common/utils/phone.util';
 import { InvalidPasswordException } from '../auth/exceptions/auth.exceptions';
 import { PatientLoginDto } from './dto/patient-login.dto';
 import { SelectBusinessDto } from './dto/select-business.dto';
@@ -22,6 +24,7 @@ import {
 import {
   LOCK_DURATION_MINUTES,
   MAX_FAILED_ATTEMPTS,
+  PATIENT_TEMP_PASSWORD,
   PATIENT_ACCESS_TOKEN_TYPE,
   PATIENT_BOOTSTRAP_TOKEN_TYPE,
   PATIENT_TOKEN_TYPE,
@@ -91,7 +94,8 @@ export class PatientAuthService {
    * @returns `{ bootstrapToken, mustChangePassword, businesses }`
    * @throws PatientInvalidCredentialsException on unknown identifier / bad password
    * @throws PatientAccountLockedException when locked
-   * @throws PatientAccountInactiveException when the person is inactive
+   * (An inactive or removed person is reported as PatientInvalidCredentialsException, like a
+   * wrong password: F12, decided 2026-11-30.)
    * @throws PatientNoLoginAccessException when the identity has no patient enrolment
    */
   async login(
@@ -102,13 +106,16 @@ export class PatientAuthService {
     mustChangePassword: boolean;
     businesses: SelectableBusiness[];
   }> {
-    const credentials = await this.prisma.personCredentials.findFirst({
-      where: {
-        OR: [{ phone: dto.identifier }, { email: dto.identifier }],
-        deletedAt: null,
-      },
-    });
+    // Mobile, email, or the generated username (e.g. `PTL-K7H4M2`). Usernames are
+    // stored uppercase and typed in any case, so the match uses the uppercased
+    // value, exact (indexed). Staff usernames are lowercase and never match this.
+    const identifier = dto.identifier.trim();
+    const credentials = await this.findLoginCredentials(identifier);
     if (!credentials) {
+      // Nobody holds it (a STAFF login holding the same number is not looked at here): same
+      // password work and same answer as a wrong password, so neither time nor the reply
+      // tells whether an account exists.
+      await this.passwordService.verifyDummy(dto.password);
       throw new PatientInvalidCredentialsException();
     }
     if (credentials.lockedUntil && credentials.lockedUntil > new Date()) {
@@ -120,7 +127,12 @@ export class PatientAuthService {
       select: { id: true, isActive: true, isPatient: true, platformMrn: true },
     });
     if (!person || !person.isActive) {
-      throw new PatientAccountInactiveException(credentials.personId);
+      // Decided 2026-11-30 (F12): a removed or inactive account answers exactly like a wrong
+      // password, so nobody can learn an account's state without knowing its password. The same
+      // password work is done so the answer also takes the same time. (A LOCKED account still
+      // says so above: the patient needs to know to wait, and locking takes 10 failed tries.)
+      await this.passwordService.verify(dto.password, credentials.passwordHash);
+      throw new PatientInvalidCredentialsException();
     }
 
     const passwordMatch = await this.passwordService.verify(
@@ -395,6 +407,13 @@ export class PatientAuthService {
     if (policyError) {
       throw new InvalidPasswordException(policyError);
     }
+    // The shared temporary password is known to everyone at the lab: it cannot be the
+    // password she keeps (G3).
+    if (dto.newPassword === PATIENT_TEMP_PASSWORD) {
+      throw new InvalidPasswordException(
+        'Choose a password different from the temporary one you were given',
+      );
+    }
     const newHash = await this.passwordService.hash(dto.newPassword);
     await this.prisma.personCredentials.update({
       where: { personId },
@@ -415,6 +434,58 @@ export class PatientAuthService {
   }
 
   // ── Private helpers ────────────────────────────────────────────────────────
+
+  /**
+   * Find the login for what was typed. First an EXACT match on phone, email or
+   * upper-cased username (so a stored login always wins over a look-alike). Only when
+   * that finds nothing, the forgiving forms people really type (G1): a number written as
+   * `+91 98765 43210`, `98765-43210` or `098765 43210` is matched by its 10-digit key
+   * (the form logins are stored in), and an email is matched without regard to letter
+   * case. A typed value with letters in it is never read as a number.
+   *
+   * ONLY PATIENT logins are looked at (decided 2026-12-03). A staff login may share the same phone
+   * or email, and it is never read, counted against or answered here: so a wrong guess at the
+   * patient portal cannot lock a staff member out, a staff password cannot open the portal (not even
+   * for an old account flagged both staff and patient, whose one login is a STAFF one), and the
+   * reply cannot reveal that a staff password was right.
+   */
+  private async findLoginCredentials(identifier: string) {
+    const exact = await this.firstLogin({
+      OR: [
+        { phone: identifier },
+        { email: identifier },
+        { systemUsername: identifier.toUpperCase() },
+      ],
+      deletedAt: null,
+    });
+    if (exact) {
+      return exact;
+    }
+    const looksLikeNumber = /^\+?[\d\s\-().]+$/.test(identifier);
+    const phoneKey = looksLikeNumber ? normalizePhone(identifier) : '';
+    const looksLikeEmail = identifier.includes('@');
+    const relaxed = [
+      ...(phoneKey && phoneKey !== identifier ? [{ phone: phoneKey }] : []),
+      ...(looksLikeEmail
+        ? [{ email: { equals: identifier, mode: 'insensitive' as const } }]
+        : []),
+    ];
+    if (relaxed.length === 0) {
+      return null;
+    }
+    return this.firstLogin({ OR: relaxed, deletedAt: null });
+  }
+
+  /**
+   * First PATIENT login row matching `where` (the filter on the account kind is added here, so
+   * no caller can forget it). One query, served by the partial unique indexes.
+   * @param where the match on phone / email / username
+   */
+  private firstLogin(where: Prisma.PersonCredentialsWhereInput) {
+    return this.prisma.personCredentials.findFirst({
+      where: { ...where, accountKind: AccountKind.PATIENT },
+    });
+  }
 
   /**
    * Increment the failed-attempt counter and lock the account once the ceiling
@@ -464,18 +535,40 @@ export class PatientAuthService {
       },
       orderBy: { name: 'asc' },
     });
-    return tenants.map((t) => ({
-      tenantId: t.id,
-      tenantName: t.name,
-      tenantSlug: t.slug,
-      shortName: t.shortName,
-      logoUrl: t.logoUrl,
-    }));
+    // The enrolment index outlives a deleted patient record. List only the labs where she
+    // still has an ACTIVE patient row, or the portal (which enters the first listed lab)
+    // would send her into a lab that refuses her while another lab still holds her (G6).
+    // `patients` is row-level-secured, so each lab is read inside its own tenant scope.
+    const active = await Promise.all(
+      tenants.map((t) =>
+        this.prisma.withTenant(
+          t.id,
+          async (tx) =>
+            (await tx.patient.count({
+              where: {
+                tenantId: t.id,
+                personId,
+                deletedAt: null,
+                status: { not: PatientStatus.DRAFT },
+              },
+            })) > 0,
+        ),
+      ),
+    );
+    return tenants
+      .filter((_t, i) => active[i])
+      .map((t) => ({
+        tenantId: t.id,
+        tenantName: t.name,
+        tenantSlug: t.slug,
+        shortName: t.shortName,
+        logoUrl: t.logoUrl,
+      }));
   }
 
   /**
    * Fetch the patient's row within a specific tenant under that tenant's RLS
-   * context (`runWithTenant`), so the scoped read resolves its row-level policy.
+   * context (`withTenant`), so the scoped read resolves its row-level policy.
    */
   private resolvePatientInTenant(
     tenantId: string,
@@ -488,9 +581,17 @@ export class PatientAuthService {
     middleName: string | null;
     lastName: string | null;
   } | null> {
+    // The read runs inside `withTenant`'s transaction, which sets the lab for RLS
+    // before the query starts. A bare lazy query would run outside the tenant scope,
+    // where RLS hides the row and a valid patient is refused ("not enrolled").
     return this.prisma.withTenant(tenantId, (tx) =>
       tx.patient.findFirst({
-        where: { tenantId, personId, deletedAt: null },
+        where: {
+          tenantId,
+          personId,
+          deletedAt: null,
+          status: { not: PatientStatus.DRAFT },
+        },
         select: {
           id: true,
           branchId: true,

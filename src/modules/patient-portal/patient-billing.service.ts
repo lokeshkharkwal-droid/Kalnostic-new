@@ -4,6 +4,7 @@ import {
   OrderStatus,
   PaymentEntryType,
   Prisma,
+  PatientStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotFoundException } from '../../common/exceptions/kaltros.exception';
@@ -54,7 +55,12 @@ export class PatientBillingService {
     personId: string,
   ): Promise<string[]> {
     const rows = await this.prisma.patient.findMany({
-      where: { tenantId, personId, deletedAt: null },
+      where: {
+        tenantId,
+        personId,
+        deletedAt: null,
+        status: { not: PatientStatus.DRAFT },
+      },
       select: { id: true },
     });
     return rows.map((r) => r.id);

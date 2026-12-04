@@ -61,7 +61,10 @@ import { UserDepartmentScopeService } from '../department/user-department-scope.
 import type { GeneratePdfDto } from '../pdf-report-template/dto/generate-pdf.dto';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
-import type { OrderNotificationView } from '../communication/entities/communication-log.entity';
+import {
+  ORDER_SHARE_IAM_VERBS,
+  type OrderNotificationView,
+} from '../communication/entities/communication-log.entity';
 import {
   addInterval,
   subtractInterval,
@@ -172,7 +175,11 @@ import {
  * both; only Collection displays it.
  */
 type BillingReport =
-  'billing' | 'collection' | 'outstanding' | 'refund' | 'cancel';
+  | 'billing'
+  | 'collection'
+  | 'outstanding'
+  | 'refund'
+  | 'cancel';
 
 /**
  * Order-level (or line-level) money figures, whole rupees. The payment-mode
@@ -270,6 +277,7 @@ import {
   OrderReferralPanelNotFoundException,
   NoActiveOrderPrintTemplateException,
   AmbiguousOrderPrintTemplateException,
+  OrderEnvelopeNoTestsException,
   NotAQuotationException,
   SourceQuotationInvalidException,
   QuotationAlreadyConvertedException,
@@ -320,6 +328,15 @@ import {
   type CatalogSnapshot,
 } from './utils/catalog-snapshot';
 import { assertQuoteTakesNoNewMoney } from './utils/quote-payment';
+import {
+  buildEnvelopeTestRows,
+  envelopeTestSectionRows,
+  envelopeTestVariables,
+  formatPatientAddress,
+  selectEnvelopeRows,
+  type EnvelopeTestInfo,
+  type EnvelopeTestRow,
+} from './utils/envelope-tests.util';
 
 /**
  * The minimal payment shape the discount/TDS + partial-billing validators read —
@@ -405,7 +422,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     attachmentName: (c) => `bill-${c.orderCode ?? c.billId ?? c.id}.pdf`,
     allowPanel: true,
     sendBothOnAll: false,
-    iamVerb: 'bill_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.bill,
     iamSubject: 'Bill shared',
     variables: (c) => ({
       order_code: c.orderCode ?? '',
@@ -421,7 +438,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     attachmentName: (c) => `quotation-${c.orderCode ?? c.id}.pdf`,
     allowPanel: true,
     sendBothOnAll: true, // Patient AND all applicable referring panels
-    iamVerb: 'quotation_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.quote,
     iamSubject: 'Quotation shared',
     variables: (c) => ({
       order_code: c.orderCode ?? '',
@@ -440,7 +457,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     // No PDF attachment — a confirmation message only.
     allowPanel: false,
     sendBothOnAll: false,
-    iamVerb: 'appointment_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.appointment,
     iamSubject: 'Appointment',
     dateIsAppointment: true,
     variables: (c) => ({
@@ -461,7 +478,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     attachmentName: (c) => `trf-${c.orderCode ?? c.id}.pdf`,
     allowPanel: true,
     sendBothOnAll: false,
-    iamVerb: 'trf_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.trf,
     iamSubject: 'Test requisition shared',
     variables: (c) => ({
       order_code: c.orderCode ?? '',
@@ -1258,6 +1275,14 @@ export class OrderService {
       patientId: created.patientId,
       orderCode: created.orderCode,
     });
+    // A real order (status ORDER) completes a patient who is still a DRAFT (decided 2026-12-02):
+    // she now gets her portal login. Never throws and never blocks the order.
+    if (dto.status === OrderStatus.ORDER) {
+      await this.patientService.completeDraft(tenantId, created.patientId, {
+        branchId,
+        actorId: personId,
+      });
+    }
     return created;
   }
 
@@ -2654,15 +2679,19 @@ export class OrderService {
    * @param tenantId tenant scope (from JWT)
    * @param type which order document to render
    * @param templateId explicit template to use (the picker always sends one)
+   * @param options per-type extras — `testKeys` narrows an `order_envelope_print`
+   * to the tests the user selected (ignored by every other type)
    * @returns the rendered PDF bytes
    * @throws NoActiveOrderPrintTemplateException if no active template of `type` exists
    * @throws AmbiguousOrderPrintTemplateException if several exist and no `templateId` was given
+   * @throws OrderEnvelopeNoTestsException if an envelope would list no tests
    */
   async print(
     id: string,
     tenantId: string,
     type: OrderPrintType,
     templateId?: string,
+    options?: { testKeys?: string[] },
   ): Promise<Buffer> {
     const order = await this.findById(id, tenantId);
     // Bill copies may be restricted to fully-paid orders (branch setting). Guards
@@ -2672,7 +2701,12 @@ export class OrderService {
     if (BILL_DOCUMENT_PRINT_TYPES.has(type)) {
       await this.assertBillPrintable(order, tenantId);
     }
-    const context = await this.buildPrintContext(order, type, tenantId);
+    const context = await this.buildPrintContext(
+      order,
+      type,
+      tenantId,
+      options,
+    );
     const resolvedTemplateId =
       templateId ?? (await this.resolvePrintTemplateId(tenantId, type));
     return this.pdfReportTemplateService.generatePdf(
@@ -2715,6 +2749,7 @@ export class OrderService {
     order: OrderWithRelations,
     type: OrderPrintType,
     tenantId: string,
+    options?: { testKeys?: string[] },
   ): Promise<GeneratePdfDto> {
     switch (type) {
       case 'order_print':
@@ -2731,6 +2766,12 @@ export class OrderService {
         return this.buildQuotationContext(order, tenantId);
       case 'order_barcode_print':
         return this.buildOrderBarcodeContext(order, tenantId);
+      case 'order_envelope_print':
+        return this.buildOrderEnvelopeContext(
+          order,
+          tenantId,
+          options?.testKeys,
+        );
     }
   }
 
@@ -2895,11 +2936,12 @@ export class OrderService {
   }
 
   /**
-   * Each panel's member tests (id + name, in the panel's own order), for the Order Console's panel hover.
-   * `BranchLabPanelTest` carries raw FKs (no Prisma relation), so the names are batch-resolved with two
-   * queries for the whole page — the same pattern as {@link panelMemberCounts}.
+   * Each panel's member tests (id + name, in the panel's own order), for the Order Console's panel hover
+   * and the public order page's per-test Report Status. `BranchLabPanelTest` carries raw FKs (no Prisma
+   * relation), so the names are batch-resolved with two queries for the whole page — the same pattern as
+   * {@link panelMemberCounts}. Must run inside the tenant's RLS context.
    */
-  private async panelMemberTests(
+  async panelMemberTests(
     tenantId: string,
     panelIds: string[],
   ): Promise<Map<string, { id: string; name: string }[]>> {
@@ -3391,6 +3433,144 @@ export class OrderService {
       sections: {
         tests: testRows.map((row) => ({ ...row, status: 'REQUESTED' })),
       },
+    };
+  }
+
+  /**
+   * The tests the Order Envelope Print popup lists for an order (a panel expanded
+   * into the member tests it was ordered with), each with its selection `key`.
+   * @param id order id
+   * @param tenantId tenant scope (from JWT)
+   * @returns the envelope rows, in order-item order
+   * @throws OrderNotFoundException / ReferralPanelAccessDeniedException via `findById`
+   */
+  async getEnvelopeTests(
+    id: string,
+    tenantId: string,
+  ): Promise<EnvelopeTestRow[]> {
+    const order = await this.findById(id, tenantId);
+    return this.loadEnvelopeTestRows(order, tenantId);
+  }
+
+  /**
+   * Build an order's envelope rows. `ORDER_INCLUDE` carries neither the display
+   * name nor the AKA, and panel members are raw FKs (no Prisma relation), so the
+   * panels' members and every involved test's name / display name / AKA are
+   * batch-loaded here — two queries per order, never one per item.
+   */
+  private async loadEnvelopeTestRows(
+    order: OrderWithRelations,
+    tenantId: string,
+  ): Promise<EnvelopeTestRow[]> {
+    const panelIds = [
+      ...new Set(
+        order.items
+          .map((it) => it.branchLabPanel?.id)
+          .filter((id): id is string => id != null),
+      ),
+    ];
+    const membersByPanel = new Map<string, string[]>();
+    if (panelIds.length > 0) {
+      const junctions = await this.prisma.branchLabPanelTest.findMany({
+        where: {
+          tenantId,
+          branchLabPanelId: { in: panelIds },
+          deletedAt: null,
+        },
+        select: { branchLabPanelId: true, branchLabTestId: true },
+        orderBy: { sortOrder: 'asc' },
+      });
+      for (const j of junctions) {
+        const list = membersByPanel.get(j.branchLabPanelId) ?? [];
+        if (!list.includes(j.branchLabTestId)) list.push(j.branchLabTestId);
+        membersByPanel.set(j.branchLabPanelId, list);
+      }
+    }
+    const testIds = [
+      ...new Set([
+        ...order.items
+          .map((it) => it.branchLabTest?.id)
+          .filter((id): id is string => id != null),
+        ...[...membersByPanel.values()].flat(),
+      ]),
+    ];
+    const tests =
+      testIds.length > 0
+        ? await this.prisma.branchLabTest.findMany({
+            where: { tenantId, id: { in: testIds } },
+            select: {
+              id: true,
+              testName: true,
+              testDisplayName: true,
+              aka: true,
+            },
+          })
+        : [];
+    const testInfoById = new Map<string, EnvelopeTestInfo>(
+      tests.map((t) => [t.id, t]),
+    );
+    return buildEnvelopeTestRows(order.items, membersByPanel, testInfoById);
+  }
+
+  /**
+   * `order_envelope_print` — the envelope a report is handed over in. Patient,
+   * order and Ref By tags, plus the selected tests: `sections.tests` for a
+   * `{{#each tests}}` loop (`sr_no`, `lab_test_name`, `lab_test_display_name`,
+   * `lab_test_aka_name`, `lab_panel_name`) and the same four tags at order level
+   * as comma-joined distinct values. Missing values print blank — including Ref
+   * By, unlike the TRF's `Self` default (user decision for the envelope).
+   * @param testKeys the selected rows' keys; omitted = every test of the order
+   * @throws OrderEnvelopeNoTestsException if no test is left to print
+   */
+  private async buildOrderEnvelopeContext(
+    order: OrderWithRelations,
+    tenantId: string,
+    testKeys?: string[],
+  ): Promise<GeneratePdfDto> {
+    const rows = selectEnvelopeRows(
+      await this.loadEnvelopeTestRows(order, tenantId),
+      testKeys,
+    );
+    if (rows.length === 0) {
+      throw new OrderEnvelopeNoTestsException(order.id, testKeys);
+    }
+    const [{ dateFormat, timeFormat }, address] = await Promise.all([
+      this.tenantService.getLocale(tenantId),
+      this.prisma.patient.findFirst({
+        where: { id: order.patient.id, tenantId },
+        select: {
+          addressLine1: true,
+          addressLine2: true,
+          area: true,
+          city: true,
+          state: true,
+          pincode: true,
+        },
+      }),
+    ]);
+    const doctor = order.referredByDoctor;
+    return {
+      variables: {
+        ...this.patientVariables(order, dateFormat),
+        // Blank, not the shared `genderLabel` '—', when the gender was never set.
+        patient_gender: order.patient.gender
+          ? genderLabel(order.patient.gender)
+          : '',
+        patient_address: address ? formatPatientAddress(address) : '',
+        order_code: order.orderCode,
+        order_date: formatTenantDate(order.orderDate, dateFormat),
+        order_date_time: formatOrderDateTime(
+          order.orderDate,
+          order.orderTime,
+          dateFormat,
+          timeFormat,
+        ),
+        referred_by: doctor
+          ? [doctor.firstName, doctor.lastName].filter(Boolean).join(' ').trim()
+          : '',
+        ...envelopeTestVariables(rows),
+      },
+      sections: { tests: envelopeTestSectionRows(rows) },
     };
   }
 
@@ -5106,6 +5286,51 @@ export class OrderService {
       });
     }
     return result;
+  }
+
+  /**
+   * Load a set of orders with their billing figures for the Referral Invoice
+   * print — the single sanctioned reuse point for the Invoice module (rule #3,
+   * injected via DI). The figures come from the SAME `orderLevelFigures(o,
+   * 'outstanding')` the Outstanding report and invoice creation use, so the
+   * printed numbers reconcile with those screens by construction.
+   * @param tenantId tenant scope
+   * @param orderIds the invoice's source order ids
+   * @returns one entry per order found (patient, items, payments included) with
+   *   its gross / discount / net / paid / due; ids that do not resolve are omitted
+   */
+  async getOrdersForInvoicePrint(
+    tenantId: string,
+    orderIds: string[],
+  ): Promise<
+    Array<{
+      order: BillingOrder;
+      figures: {
+        gross: number;
+        discount: number;
+        net: number;
+        paid: number;
+        due: number;
+      };
+    }>
+  > {
+    const orders = await this.prisma.order.findMany({
+      where: { id: { in: orderIds }, tenantId, deletedAt: null },
+      include: BILLING_ORDER_INCLUDE,
+    });
+    return orders.map((order) => {
+      const f = this.orderLevelFigures(order, 'outstanding');
+      return {
+        order,
+        figures: {
+          gross: f.gross,
+          discount: f.discount,
+          net: f.net,
+          paid: f.paid,
+          due: f.due,
+        },
+      };
+    });
   }
 
   /**
@@ -7889,6 +8114,18 @@ export class OrderService {
       }
     }
 
+    // A draft order finalized as a real order (draft to ORDER) completes a patient who is still a
+    // DRAFT (decided 2026-12-02), exactly like creating an order directly. Never throws.
+    if (
+      dto.status === OrderStatus.ORDER &&
+      current.status !== OrderStatus.ORDER
+    ) {
+      await this.patientService.completeDraft(tenantId, current.patientId, {
+        branchId: current.branchId ?? null,
+        actorId: personId,
+      });
+    }
+
     return this.findById(id, tenantId);
   }
 
@@ -9270,6 +9507,16 @@ export class OrderService {
       Boolean(dto.opd?.appointmentAt) ||
       Boolean(dto.radiology?.appointmentAt);
     if (!hasScheduledSection) {
+      throw new AppointmentSectionRequiredException();
+    }
+    // The time is mandatory too: a date-only value (e.g. "2026-12-05") carries no
+    // time component, so reject it rather than silently booking midnight.
+    const hasTime = (v?: string): boolean => !v || /[T ]\d{2}:\d{2}/.test(v);
+    if (
+      !hasTime(dto.diagnostics?.appointmentAt) ||
+      !hasTime(dto.opd?.appointmentAt) ||
+      !hasTime(dto.radiology?.appointmentAt)
+    ) {
       throw new AppointmentSectionRequiredException();
     }
   }

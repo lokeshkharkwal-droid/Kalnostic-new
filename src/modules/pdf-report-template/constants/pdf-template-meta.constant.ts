@@ -225,6 +225,13 @@ const PDF_TEMPLATE_META_STRING_DEFAULTS = {
   watermark_text: '',
   /** Uploaded watermark image URL (takes precedence over `watermark_text`). */
   watermark_image: '',
+  /**
+   * Uploaded header image URL — the legacy ezHealthTrack template field behind
+   * the `{header_image}` tag. A `{header_image}` tag in text prints it as a
+   * full-width `<img>`; inside an attribute (`<img src="{header_image}">`) it is
+   * the URL; with no image uploaded the tag prints nothing.
+   */
+  header_image: '',
   template_version: '',
   custom_css: '',
   // Header

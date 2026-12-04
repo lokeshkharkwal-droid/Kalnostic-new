@@ -636,6 +636,19 @@ export class OrderController {
     return this.orderService.findNotifications(id, tenantId, query);
   }
 
+  /**
+   * The tests the Envelope Print popup lists for an order — a panel expanded into
+   * the member tests it was ordered with — each with the `key` to send back as
+   * `testKeys` on `POST /orders/:id/print` (`type: order_envelope_print`).
+   */
+  @Get(':id/envelope-tests')
+  findEnvelopeTests(
+    @CurrentTenant() tenantId: string,
+    @Param('id') id: string,
+  ) {
+    return this.orderService.getEnvelopeTests(id, tenantId);
+  }
+
   /** Add a note to an order (append-only — never overwrites existing notes). */
   @Post(':id/notes')
   @Audit({
@@ -683,6 +696,7 @@ export class OrderController {
       tenantId,
       dto.type,
       dto.templateId,
+      { testKeys: dto.testKeys },
     );
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(

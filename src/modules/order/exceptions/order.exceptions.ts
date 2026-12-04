@@ -584,6 +584,23 @@ export class AmbiguousOrderPrintTemplateException extends KaltrosException {
   }
 }
 
+/**
+ * 400 — an Order Envelope Print would list no tests: the order has no printable
+ * (non-bill-only) test, or none of the requested `testKeys` belongs to it.
+ */
+export class OrderEnvelopeNoTestsException extends KaltrosException {
+  constructor(orderId: string, testKeys?: string[]) {
+    super(
+      'ORDER_ENVELOPE_NO_TESTS',
+      testKeys
+        ? 'None of the selected tests belong to this order'
+        : 'This order has no tests to print on an envelope',
+      { orderId, testKeys },
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
 /** 422 — the order being duplicated did not originate as a quotation. */
 export class NotAQuotationException extends KaltrosException {
   constructor(id: string) {

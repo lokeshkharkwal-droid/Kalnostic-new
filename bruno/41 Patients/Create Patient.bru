@@ -148,6 +148,13 @@ docs {
   `person_credentials` with the temporary password `Password@123` (bcrypt, forced
   change on first login), and enrols the patient's business.
 
+  - **A DRAFT gets no login yet (decided 2026-12-02).** With `status: "DRAFT"` the patient still
+    gets her account (identity, as before), but **no portal login and no lab enrolment**, and
+    `patient.created` is not raised. She is completed by **(a)** an edit that sets `status: "CREATED"`
+    (Register Patient) or **(b)** her first real order (`status: "ORDER"`, created or finalized from
+    a draft order); only then is the login created, on her **existing** account (a second account is
+    never created). Portal reads never list a DRAFT patient. If her mobile belongs to a staff member
+    the draft response still carries `loginNumber: { "status": "blocked", "reason": "STAFF_ACCOUNT" }`.
   - **Idempotent** — a person who already has a login (e.g. already a patient at
     another business) is only enrolled in this tenant; their password is never
     changed and NO email is sent.
@@ -159,6 +166,14 @@ docs {
     reason logged. A patient with neither phone nor email gets no login (logged).
   - Delivery requires the tenant to be registered with the Exchange and the
     communication worker enabled; otherwise the email is logged for later retry.
+
+  - **Mobile that belongs to a staff member (decided 2026-12-01; a DELETED staff identity and a
+    staff LOGIN whose identity has no phone count too):** the patient is
+    saved with that number on her record, but she gets her OWN account WITHOUT that
+    phone (a staff login must never open a patient's records); she signs in by her
+    email or a generated `PTL-` username. The response then also carries
+    `loginNumber: { "status": "blocked", "reason": "STAFF_ACCOUNT" }` so the screen can tell
+    staff why. The field is absent in every other case.
 
   Same behaviour applies to the quotation patient route and the Create-Order
   inline patient (all funnel through this creation path). Existing patients and

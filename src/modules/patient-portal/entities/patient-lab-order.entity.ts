@@ -32,6 +32,20 @@ export interface PatientViewablePatient {
   isSelf: boolean;
 }
 
+/**
+ * Which business (lab) a row belongs to. The portal is person-scoped across every
+ * business the person is enrolled in, so each row says where it came from and the
+ * detail / PDF routes take that `tenantId` back.
+ */
+export interface PatientBusinessTag {
+  tenantId: string;
+  tenantName: string;
+}
+
+/** A viewable patient together with the business the record lives in. */
+export interface PatientViewablePatientInBusiness
+  extends PatientViewablePatient, PatientBusinessTag {}
+
 /** One row of the lab-order list. */
 export interface PatientLabOrderListItem {
   orderId: string;

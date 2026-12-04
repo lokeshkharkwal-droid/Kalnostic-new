@@ -19,6 +19,7 @@ import {
 import {
   SubscriptionBusinessIdMissingException,
   SubscriptionNotConfiguredException,
+  SubscriptionRegistrationOutOfSyncException,
   SubscriptionPlanChangeFailedException,
   SubscriptionRegistrationFailedException,
 } from './exceptions/subscription.exceptions';
@@ -116,6 +117,8 @@ export class SubscriptionService {
    * @param tenantId the caller's tenant (from the JWT or SiteAdmin path)
    * @returns the created/current client record (`data.original`)
    * @throws SubscriptionRegistrationFailedException when the server rejects the call
+   * @throws SubscriptionRegistrationOutOfSyncException when flagged registered locally
+   *   but the server has no client for the business id
    */
   async register(tenantId: string): Promise<SubscriptionClientRecord> {
     this.ensureConfigured();
@@ -124,7 +127,19 @@ export class SubscriptionService {
     // Already registered → return the current record without re-POSTing.
     if (tenant.subscriptionRegisteredAt) {
       const existing = await this.client.getClient(peer, businessId);
-      return (existing?.data?.original as SubscriptionClientRecord) ?? {};
+      const record = this.client.isOk(existing)
+        ? (existing?.data?.original as SubscriptionClientRecord | undefined)
+        : undefined;
+      if (!record || Object.keys(record).length === 0) {
+        // Never report success with an empty body: the local flag says
+        // "registered" but the server cannot resolve the client by business id.
+        throw new SubscriptionRegistrationOutOfSyncException(tenantId, {
+          businessId,
+          subscriptionClientId: tenant.subscriptionClientId,
+          message: existing?.m ?? null,
+        });
+      }
+      return record;
     }
 
     const params = this.buildRegisterParams(tenant, businessId);

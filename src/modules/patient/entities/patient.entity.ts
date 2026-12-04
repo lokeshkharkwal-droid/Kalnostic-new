@@ -45,13 +45,33 @@ export interface FamilyMemberSummary {
     ageType: AgeType | null;
     mobile: string | null;
     umId: string | null;
+    /**
+     * The member's own patient-portal username (e.g. `PTL-K7H4M2`), or `null` when
+     * she has none. Present only on `GET /patients/:patientId/family-members` (the
+     * family card), never on the search or list responses.
+     */
+    portalUsername?: string | null;
   };
 }
 
-/** The created family link together with the newly created member patient. */
+/**
+ * The family member's own portal login created together with her (decided
+ * 2026-11-26). Only the username is returned; she signs in with it and the shared
+ * temporary password, and is made to change that at first login.
+ */
+export interface FamilyMemberPortalLogin {
+  username: string;
+}
+
+/**
+ * The created family link together with the newly created member patient and her
+ * own portal login. `portalLogin` is `null` when the login could not be created
+ * (the member and link are saved anyway; staff can enable it again).
+ */
 export interface FamilyMemberResult {
   link: PatientFamilyLink;
   member: Patient;
+  portalLogin: FamilyMemberPortalLogin | null;
 }
 
 /** A patient list row optionally carrying its active family members. */
@@ -91,8 +111,6 @@ export interface CrossTenantPatientMatch {
     phone: string | null;
     email: string | null;
     address: unknown;
-    aadhaarNumber: string | null;
-    panNumber: string | null;
     emergencyContactName: string | null;
     emergencyContactNumber: string | null;
   };
@@ -114,6 +132,67 @@ export interface CrossTenantPatientMatch {
 }
 
 /** Result of `GET /patients/cross-tenant-lookup`: a match, or `null` when none. */
+/**
+ * Why a patient's login number did NOT follow an edit of her mobile (the edit itself was saved).
+ * - `STAFF_ACCOUNT`: on an edit, the account belongs to a staff member; on registration, her
+ *   typed mobile belongs to a staff member, so her new account does not carry it.
+ * - `ACCOUNT_NOT_IN_SYNC`: her account does not hold her old number (it is already different).
+ * - `ANOTHER_RECORD_IN_THIS_LAB`: another record of this lab shares her account.
+ * - `NUMBER_IN_USE`: only for a FAMILY member (households may share one number): another account
+ *   holds the new number, so her login stays. For anyone else a held number, even one taken in
+ *   the very same instant, is refused with 409 and nothing is saved (see
+ *   `PatientMobileHeldByAnotherAccountException`).
+ * - `SYNC_FAILED`: it could not be done (see the server log).
+ * (A different first name on her other records is NOT a reason: decided 2026-11-30, the shared
+ * login moves and everyone on it signs in with the new number.)
+ */
+export type LoginNumberBlockReason =
+  | 'STAFF_ACCOUNT'
+  | 'ACCOUNT_NOT_IN_SYNC'
+  | 'ANOTHER_RECORD_IN_THIS_LAB'
+  | 'NUMBER_IN_USE'
+  | 'SYNC_FAILED';
+
+/**
+ * What happened to the patient's portal login number when her record was edited:
+ * `moved` (it now follows her new mobile), `not_applicable` (the mobile did not change, is not a
+ * valid mobile, she has no platform account, or her account already holds the new number), or
+ * `blocked` (see `reason`).
+ */
+export interface LoginNumberOutcome {
+  status: 'moved' | 'not_applicable' | 'blocked';
+  reason?: LoginNumberBlockReason;
+}
+
+/** The result of editing a patient: the saved patient plus what happened to her login number. */
+export type PatientUpdateResult = Patient & { loginNumber: LoginNumberOutcome };
+
+/** What kind of handle the patient signs in to the portal with. */
+export type PatientPortalLoginType = 'MOBILE' | 'EMAIL' | 'USERNAME';
+
+/**
+ * How a patient signs in to the portal, shown to staff on the patient overview ("Portal Login",
+ * decided 2026-12-02): the first of her login mobile, email or generated `PTL-` username (the same
+ * order the login uses). Never the password.
+ */
+export interface PatientPortalLogin {
+  identifier: string;
+  type: PatientPortalLoginType;
+}
+
+/** `GET /patients/:id`: the patient with her medical history plus how she signs in (or `null`). */
+export type PatientDetailResult = PatientWithHistory & {
+  portalLogin: PatientPortalLogin | null;
+};
+
+/**
+ * The result of registering a patient: the new patient, plus `loginNumber` ONLY when her typed
+ * mobile could not become her portal login number because a staff member holds it
+ * (`{ status: 'blocked', reason: 'STAFF_ACCOUNT' }`), so staff can be told why.
+ */
+export type PatientCreateResult = PatientWithHistory & {
+  loginNumber?: LoginNumberOutcome;
+};
 export interface CrossTenantLookupResult {
   match: CrossTenantPatientMatch | null;
 }

@@ -37,6 +37,7 @@ export interface PatientOnboardingOutcome {
   /** Why a step was skipped, or `null` when everything ran. */
   skippedReason:
     | 'login_not_possible'
+    | 'no_identity'
     | 'login_already_existed'
     | 'no_email'
     | 'email_enqueue_failed'
@@ -134,6 +135,35 @@ export class PatientOnboardingService {
   ): Promise<PatientOnboardingOutcome> {
     const enrolledBy = actorId ?? AUTO_ONBOARD_ACTOR;
 
+    // Decided 2026-11-26: the automatic step works only on a patient that already
+    // has a platform identity (registration set it). A patient WITHOUT one (no valid
+    // phone, a migrated or family row) gets no automatic login; staff create it with
+    // an explicit action, which makes a NEW separate identity. This step never
+    // looks up an existing person by phone or email.
+    let hasIdentity: boolean;
+    try {
+      hasIdentity = await this.patientHasIdentity(tenantId, patientId);
+    } catch (err) {
+      this.logger.warn(
+        `Could not read patient ${patientId} for onboarding: ${this.describe(err)}`,
+      );
+      return {
+        loginCreated: false,
+        emailQueued: false,
+        skippedReason: 'login_not_possible',
+      };
+    }
+    if (!hasIdentity) {
+      this.logger.log(
+        `Patient ${patientId} has no platform identity; no automatic portal login (staff can enable it explicitly).`,
+      );
+      return {
+        loginCreated: false,
+        emailQueued: false,
+        skippedReason: 'no_identity',
+      };
+    }
+
     let credential: PatientCredentialResult;
     try {
       credential = await this.patientCredentialService.ensureLoginCredentials(
@@ -143,8 +173,9 @@ export class PatientOnboardingService {
         { reset: false },
       );
     } catch (err) {
-      // Most commonly PatientHasNoLoginIdentifierException — no phone AND no
-      // email, so no login can exist. A login simply isn't provisioned.
+      // E.g. a phone, email or username taken at the very same moment
+      // (PatientLoginIdentityConflictException). A login simply isn't provisioned
+      // now; staff can enable it explicitly.
       this.logger.warn(
         `Patient-login generation skipped for patient ${patientId}: ${this.describe(err)}`,
       );
@@ -201,6 +232,24 @@ export class PatientOnboardingService {
       emailQueued,
       skippedReason: emailQueued ? null : 'email_enqueue_failed',
     };
+  }
+
+  /**
+   * Whether the patient row is already linked to a platform `Person`. A tenant
+   * scoped read under RLS (`runWithTenant`, `async` so the lazy query runs inside
+   * the tenant context).
+   */
+  private patientHasIdentity(
+    tenantId: string,
+    patientId: string,
+  ): Promise<boolean> {
+    return this.prisma.runWithTenant(tenantId, async () => {
+      const patient = await this.prisma.patient.findFirst({
+        where: { id: patientId, tenantId, deletedAt: null },
+        select: { personId: true },
+      });
+      return !!patient?.personId;
+    });
   }
 
   /**

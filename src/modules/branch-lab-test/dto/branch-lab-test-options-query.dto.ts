@@ -60,4 +60,14 @@ export class BranchLabTestOptionsQueryDto extends PaginationQueryDto {
   @ToBoolean()
   @IsBoolean()
   includeSampleInfo?: boolean;
+
+  /**
+   * Opt-in: include inactive (but never deleted) records. Omitted/false keeps
+   * the default of active-only, so other pickers sharing this endpoint are
+   * unchanged. Used by the Order Console filters.
+   */
+  @IsOptional()
+  @ToBoolean()
+  @IsBoolean()
+  includeInactive?: boolean;
 }

@@ -76,6 +76,13 @@ docs {
   - `aadhaarNumber` (optional) — 12 digits; `panNumber` (optional) — `AAAAA9999A`.
   - `address` (optional, ≤300).
   - `email` ✱ (valid email); `mobileNumber` ✱ — Indian 10-digit.
+    **If that number already belongs to a PATIENT** (a patient-only person), the staff
+    member is created as a SEPARATE person with **no phone** (a number can belong to one
+    person only): the patient's person, password and login are not touched, and the staff
+    member signs in with their email or username, never with that number. A patient's own
+    email cannot be used (409 `PERSON_EMAIL_TAKEN`). If the number belongs to a person who
+    is staff of another business (and not a patient), that person is reused as before.
+    The same rule applies to `POST /users/manage/quick-staff`.
   - `emergencyContactName` (optional, ≤100); `emergencyContactNumber` (optional) — Indian 10-digit.
   - `password` ✱ — ≥8 with upper/lower/digit/special.
   - `roleKey` (optional) — primary/default role. Any role **key**: a built-in

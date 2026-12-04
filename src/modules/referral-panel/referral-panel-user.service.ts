@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma, StaffStatus, UserType } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { staffSidePersons } from '../../common/utils/account-kind.util';
 import {
   ConflictException,
   NotFoundException,
@@ -344,13 +345,20 @@ export class ReferralPanelUserService {
     return { personId };
   }
 
-  /** Reject a phone already used by another person (global de-duplication key). */
+  /**
+   * Reject a phone already used by another STAFF-side person. A B2B panel user is a staff
+   * account, and phone is unique per account type, so a patient with the same number is fine.
+   */
   private async assertPhoneUnique(
     phone: string,
     exceptPersonId: string,
   ): Promise<void> {
     const clash = await this.prisma.person.findFirst({
-      where: { phone, id: { not: exceptPersonId }, deletedAt: null },
+      where: staffSidePersons({
+        phone,
+        id: { not: exceptPersonId },
+        deletedAt: null,
+      }),
       select: { id: true },
     });
     if (clash) {
@@ -362,13 +370,17 @@ export class ReferralPanelUserService {
     }
   }
 
-  /** Reject an email already used by another person (global de-duplication key). */
+  /** Reject an email already used by another STAFF-side person (unique per account type). */
   private async assertEmailUnique(
     email: string,
     exceptPersonId: string,
   ): Promise<void> {
     const clash = await this.prisma.person.findFirst({
-      where: { email, id: { not: exceptPersonId }, deletedAt: null },
+      where: staffSidePersons({
+        email,
+        id: { not: exceptPersonId },
+        deletedAt: null,
+      }),
       select: { id: true },
     });
     if (clash) {

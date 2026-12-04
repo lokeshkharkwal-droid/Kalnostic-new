@@ -3,6 +3,9 @@ import { AuditAction, AuditModule } from '@prisma/client';
 import { CommunicationService } from './communication.service';
 import { SendMessageDto } from './dto/send-message.dto';
 import { ListCommunicationQueryDto } from './dto/list-communication-query.dto';
+import { CommunicationDeliveryQueryDto } from './dto/communication-delivery-query.dto';
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
+import { MessagingReportService } from '../messaging-report/messaging-report.service';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
@@ -17,7 +20,10 @@ import { Audit } from '../../common/decorators/audit.decorator';
  */
 @Controller('communications')
 export class CommunicationController {
-  constructor(private readonly communicationService: CommunicationService) {}
+  constructor(
+    private readonly communicationService: CommunicationService,
+    private readonly messagingReportService: MessagingReportService,
+  ) {}
 
   /**
    * Compose + queue a message (Email / SMS / WhatsApp) to one or more recipients.
@@ -54,6 +60,16 @@ export class CommunicationController {
   }
 
   /**
+   * The Communication page's channel cards: per-channel totals (Email / SMS /
+   * WhatsApp from the log, In-App from the in-app shares) counted in the
+   * database over every message. Declared before `:id`.
+   */
+  @Get('summary')
+  summary(@CurrentTenant() tenantId: string) {
+    return this.communicationService.summarize(tenantId);
+  }
+
+  /**
    * Whether the caller's tenant is registered with the external Exchange gateway.
    * The frontend reads this to block manual sends (with a snackbar) when the
    * tenant can't deliver. Declared before `:id` so it isn't captured as an id.
@@ -61,6 +77,29 @@ export class CommunicationController {
   @Get('exchange-status')
   exchangeStatus(@CurrentTenant() tenantId: string) {
     return this.communicationService.getExchangeStatus(tenantId);
+  }
+
+  /**
+   * Report columns (Template, Notification / Delivery Status, SMS parts, Created /
+   * Updated At) for a page of the caller's communication log, read from the
+   * Exchange gateway exactly like the WhatsApp / SMS reports; rows the gateway
+   * has no record of carry the local queue's values. Declared before `:id`.
+   */
+  @Get('delivery')
+  delivery(
+    @CurrentTenant() tenantId: string,
+    @Query() query: CommunicationDeliveryQueryDto,
+  ) {
+    return this.messagingReportService.deliveryForLogs(tenantId, query.ids);
+  }
+
+  /**
+   * The tenant's in-app shares ("Send In-App" in Share & Inform), newest first —
+   * the Communication page's In-App card (`total`) and list. Declared before `:id`.
+   */
+  @Get('in-app')
+  inApp(@CurrentTenant() tenantId: string, @Query() query: PaginationQueryDto) {
+    return this.communicationService.listInAppShares(tenantId, query);
   }
 
   /**

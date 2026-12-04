@@ -1,0 +1,47 @@
+meta {
+  name: Communication Log Delivery
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{baseUrl}}/communications/delivery?ids={{communicationLogIds}}
+  body: none
+  auth: bearer
+}
+
+params:query {
+  ids: {{communicationLogIds}}
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+tests {
+  test("200 OK with one entry per known id", () => {
+    expect(res.getStatus()).to.equal(200);
+    const rows = res.getBody().data;
+    expect(rows).to.be.an("array");
+    rows.forEach((r) => {
+      expect(r).to.have.property("source");
+      expect(r).to.have.property("notificationStatus");
+      expect(r).to.have.property("deliveryStatus");
+      expect(r).to.have.property("smsParts");
+    });
+  });
+}
+
+docs {
+  Report columns for one page of the Business Admin › Communication log.
+
+  `communicationLogIds` = comma-separated `communication_logs` ids (1–50 UUIDs).
+  Each row the gateway accepted (WhatsApp / SMS / Email with an `exchange_id`) is
+  looked up on the Exchange like the WhatsApp / SMS reports:
+  `{ id, source: "gateway", template, notificationStatus, deliveryStatus, smsParts, createdAt, updatedAt }`.
+
+  A row the gateway has no record of (queued, failed before acceptance, gateway
+  down / not configured) comes back with `source: "local"`: the local queue status
+  (Pending / Retry / Success / Error / Cancelled), `deliveryStatus` and `smsParts`
+  null, and the log's own timestamps. Unknown or other-tenant ids are left out.
+}
