@@ -744,6 +744,7 @@ export class BranchLabTestService {
       preferredOnly?: boolean;
       includeAka?: boolean;
       includeSampleInfo?: boolean;
+      includeInactive?: boolean;
     } = {},
   ): Promise<
     Array<BranchLabTestOption> | PaginatedResult<BranchLabTestOption>
@@ -752,11 +753,14 @@ export class BranchLabTestService {
       tenantId,
       branchId,
       deletedAt: null,
-      isActive: true,
       isDefault: true,
       // Scope to the resolved pricing list (Create-Order) — omitted = Walk-in.
       listId: filters.listId ?? (await this.resolveListId(tenantId, branchId)),
     };
+    // Active-only by default; `includeInactive` (Order Console) keeps non-deleted inactive rows.
+    if (!filters.includeInactive) {
+      where.isActive = true;
+    }
     const term = filters.search?.trim();
     if (term) {
       // Match `testName`, and the `aka` name too when `includeAka` is set.

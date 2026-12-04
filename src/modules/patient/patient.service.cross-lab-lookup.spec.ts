@@ -76,11 +76,16 @@ describe('PatientService — cross-lab lookup and import', () => {
       });
     });
 
-    it("never offers a staff member's account: the search excludes staff", async () => {
+    it("never offers a staff member's account: the search is on the PATIENT side and excludes staff", async () => {
       await service.crossTenantLookup('t1', '9876543210');
 
       expect(prismaMock.person.findFirst).toHaveBeenCalledWith({
-        where: { phone: '9876543210', deletedAt: null, isStaff: false },
+        where: {
+          phone: '9876543210',
+          deletedAt: null,
+          isStaff: false,
+          isPatient: true,
+        },
       });
     });
 

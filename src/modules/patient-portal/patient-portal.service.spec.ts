@@ -44,7 +44,18 @@ function callFor(fn: jest.Mock, tenantId: string): number {
   );
 }
 
-const personRow = {
+/** The person columns the service reads; the name parts can be blank, so tests may override them with null. */
+interface PersonRow {
+  id: string;
+  salutation: string | null;
+  firstName: string;
+  middleName: string | null;
+  lastName: string | null;
+  platformMrn: string;
+  photoUrl: string | null;
+}
+
+const personRow: PersonRow = {
   id: PERSON,
   salutation: 'Mr',
   firstName: 'Amit',
@@ -59,7 +70,10 @@ function reportRow(over: Loose = {}, orderOver: Loose = {}) {
     id: 'report-1',
     publishedAt: new Date('2026-11-16T19:49:09.890Z'),
     orderItem: {
-      branchLabTest: { testDisplayName: null, testName: 'CBC' },
+      branchLabTest: {
+        testDisplayName: null as string | null,
+        testName: 'CBC',
+      },
       branchLabPanel: null,
       order: {
         id: 'order-1',
@@ -99,7 +113,7 @@ interface TenantData {
 
 function build(
   tenants: Record<string, TenantData>,
-  opts: { person?: typeof personRow | null } = {},
+  opts: { person?: PersonRow | null } = {},
 ) {
   const ids = Object.keys(tenants);
   const data = (tenantId: string): TenantData =>
@@ -273,7 +287,7 @@ describe('PatientPortalService.getHome', () => {
   });
 
   describe('across businesses', () => {
-    const two = (): Record<string, TenantData> => ({
+    const two = (): Record<typeof ALPHA | typeof BETA, TenantData> => ({
       [ALPHA]: {
         name: 'Alpha Lab',
         ownIds: [SELF_A],
@@ -590,7 +604,7 @@ describe('PatientPortalService.getHome', () => {
       const row = reportRow({}, { externalOrderId: 'EXT-77' });
       const { service } = build(single({ reports: [row] }));
       const home = await service.getHome(PERSON);
-      expect(home.reportsReady[0].orderNo).toBe('EXT-77');
+      expect(home.reportsReady[0]!.orderNo).toBe('EXT-77');
     });
 
     it('prefers the display name, then the test name, then the panel name', async () => {
@@ -615,7 +629,7 @@ describe('PatientPortalService.getHome', () => {
         single({ reports: [reportRow({ publishedAt: null })] }),
       );
       const home = await service.getHome(PERSON);
-      expect(home.reportsReady[0].publishedAt).toBeNull();
+      expect(home.reportsReady[0]!.publishedAt).toBeNull();
     });
   });
 
@@ -818,7 +832,7 @@ describe('PatientPortalService.getHome: edge cases', () => {
   });
   afterEach(() => jest.useRealTimers());
 
-  const two = (): Record<string, TenantData> => ({
+  const two = (): Record<typeof ALPHA | typeof BETA, TenantData> => ({
     [ALPHA]: { name: 'Alpha Lab', ownIds: [SELF_A], scopedIds: [SELF_A] },
     [BETA]: { name: 'Beta Lab', ownIds: [SELF_B], scopedIds: [SELF_B] },
   });

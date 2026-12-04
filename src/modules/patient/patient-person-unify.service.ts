@@ -1,7 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { PatientStatus, Prisma } from '@prisma/client';
+import { AccountKind, PatientStatus, Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { isValidPhone, normalizePhone } from '../../common/utils/phone.util';
+import { patientSidePersons } from '../../common/utils/account-kind.util';
 import { PrismaService } from '../../prisma/prisma.service';
 
 /** Why a patient was left alone by the unify step. */
@@ -256,8 +257,10 @@ export class PatientPersonUnifyService {
     apply: boolean,
     report: UnifyReport,
   ): Promise<void> {
-    const existing = await this.prisma.person.findUnique({
-      where: { phone },
+    // Patient side only (a staff-only account with the same number is not a holder: phone
+    // is unique per account type), so at most one row can match.
+    const existing = await this.prisma.person.findFirst({
+      where: patientSidePersons({ phone }),
       select: { id: true, deletedAt: true, isStaff: true },
     });
     if (existing?.deletedAt) {
@@ -403,8 +406,8 @@ export class PatientPersonUnifyService {
         }
         const target = JSON.stringify(e.meta?.target ?? '');
         if (target.includes('phone')) {
-          const winner = await this.prisma.person.findUnique({
-            where: { phone },
+          const winner = await this.prisma.person.findFirst({
+            where: patientSidePersons({ phone }),
             select: { id: true, deletedAt: true, isStaff: true },
           });
           if (winner && !winner.deletedAt && !winner.isStaff) {
@@ -422,7 +425,10 @@ export class PatientPersonUnifyService {
     throw new Error('person creation did not settle');
   }
 
-  /** The email when neither a Person nor a login holds it in any letter case, else null. */
+  /**
+   * The email when neither a PATIENT person nor a patient login holds it in any letter case,
+   * else null. A staff account with the same email is no holder (unique per account type).
+   */
   private async freeEmail(email: string | null): Promise<string | null> {
     const trimmed = email?.trim();
     if (!trimmed) {
@@ -431,11 +437,11 @@ export class PatientPersonUnifyService {
     const same = { equals: trimmed, mode: 'insensitive' as const };
     const [person, login] = await Promise.all([
       this.prisma.person.findFirst({
-        where: { email: same },
+        where: patientSidePersons({ email: same }),
         select: { id: true },
       }),
       this.prisma.personCredentials.findFirst({
-        where: { email: same },
+        where: { email: same, accountKind: AccountKind.PATIENT },
         select: { id: true },
       }),
     ]);

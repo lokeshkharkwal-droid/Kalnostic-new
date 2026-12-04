@@ -711,7 +711,7 @@ describe('PatientLabOrdersService: edge cases', () => {
       const { where } = firstCallArg<{
         where: { OR: { orderCode: unknown }[] };
       }>(prisma.order.findMany);
-      expect(where.OR[0].orderCode).toEqual({
+      expect(where.OR[0]!.orderCode).toEqual({
         contains: '50\\%\\_x',
         mode: 'insensitive',
       });
@@ -723,7 +723,7 @@ describe('PatientLabOrdersService: edge cases', () => {
       const { where } = firstCallArg<{
         where: { OR: { orderCode: unknown }[] };
       }>(prisma.order.findMany);
-      expect(where.OR[0].orderCode).toEqual({
+      expect(where.OR[0]!.orderCode).toEqual({
         contains: 'a\\\\b',
         mode: 'insensitive',
       });
@@ -822,7 +822,7 @@ describe('PatientLabOrdersService: edge cases', () => {
       expect(res.data).toEqual([]);
       expect(res.total).toBe(1);
       expect(res.page).toBe(1_000_000);
-      expect(spy.mock.calls[0][2]).toMatchObject({
+      expect(spy.mock.calls[0]![2]).toMatchObject({
         page: 1,
         limit: 100_000_000,
       });

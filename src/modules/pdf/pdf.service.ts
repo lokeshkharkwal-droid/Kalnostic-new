@@ -70,6 +70,16 @@ interface AppendAttachmentMarker {
  * `PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true` to use a system Chromium. In
  * development, Puppeteer uses its own bundled Chromium.
  */
+/** Opt-in behaviour switches for {@link PdfService.htmlToPdf}. */
+export interface PdfRenderOptions {
+  /**
+   * Measure the header/footer at their real height instead of the 200 px floor,
+   * so the page margins are only as large as the header/footer need. Off by
+   * default so existing print types keep exactly the layout they have today.
+   */
+  exactHeaderFooterMeasure?: boolean;
+}
+
 @Injectable()
 export class PdfService implements OnModuleDestroy {
   private readonly logger = new Logger(PdfService.name);
@@ -101,9 +111,15 @@ export class PdfService implements OnModuleDestroy {
    * @param html complete HTML document string
    * @param options Puppeteer PDF options (format, landscape, margins, …) merged
    *   over the defaults
+   * @param renderOptions opt-in behaviour switches (see {@link PdfRenderOptions});
+   *   omitted = the long-standing behaviour, unchanged
    * @returns the PDF bytes as a Buffer
    */
-  async htmlToPdf(html: string, options?: PDFOptions): Promise<Buffer> {
+  async htmlToPdf(
+    html: string,
+    options?: PDFOptions,
+    renderOptions?: PdfRenderOptions,
+  ): Promise<Buffer> {
     const browser = await this.getBrowser();
     const page = await browser.newPage();
     try {
@@ -123,7 +139,11 @@ export class PdfService implements OnModuleDestroy {
       // Then grow the top/bottom page margins to fit the (now fully rendered)
       // header/footer so their content is never crushed into — or overlapped by —
       // the body, regardless of template size (mPDF `setAutoTopMargin` analogue).
-      const pdfOptions = await this.fitHeaderFooterMargins(browser, inlined);
+      const pdfOptions = await this.fitHeaderFooterMargins(
+        browser,
+        inlined,
+        renderOptions?.exactHeaderFooterMeasure === true,
+      );
       const finalOptions: PDFOptions = {
         format: 'A4',
         printBackground: true, // render CSS background-color / background-image
@@ -211,6 +231,7 @@ export class PdfService implements OnModuleDestroy {
   private async fitHeaderFooterMargins(
     browser: Browser,
     options?: PDFOptions,
+    exactMeasure = false,
   ): Promise<PDFOptions | undefined> {
     if (!options?.displayHeaderFooter) {
       return options;
@@ -224,11 +245,13 @@ export class PdfService implements OnModuleDestroy {
           browser,
           options.headerTemplate,
           pageWidthMm,
+          exactMeasure,
         ),
         this.measureTemplateHeightMm(
           browser,
           options.footerTemplate,
           pageWidthMm,
+          exactMeasure,
         ),
       ]);
       const margin = { ...(options.margin ?? {}) };
@@ -267,11 +290,18 @@ export class PdfService implements OnModuleDestroy {
   /**
    * Measure the rendered height (mm) of a header/footer template at the page's
    * width, by laying it out in a throwaway page. Returns 0 for an empty template.
+   *
+   * The throwaway page is 200 px tall by default. In quirks mode `body.scrollHeight`
+   * is never below the viewport height, so that default makes every template
+   * measure at least about 53 mm (a roughly 57 mm minimum margin after the body
+   * gap). With `exact` the page is 1 px tall, so the real content height is
+   * measured. `exact` is opt-in so existing print types keep their layout.
    */
   private async measureTemplateHeightMm(
     browser: Browser,
     template: string | undefined,
     pageWidthMm: number,
+    exact = false,
   ): Promise<number> {
     if (!template || !template.includes('<')) {
       return 0;
@@ -281,7 +311,7 @@ export class PdfService implements OnModuleDestroy {
       const widthPx = Math.max(1, Math.round((pageWidthMm * 96) / 25.4));
       await page.setViewport({
         width: widthPx,
-        height: 200,
+        height: exact ? 1 : 200,
         deviceScaleFactor: 1,
       });
       await page.setContent(template, { waitUntil: 'load' });

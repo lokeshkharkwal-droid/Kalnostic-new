@@ -1,4 +1,4 @@
-import { PatientStatus } from '@prisma/client';
+import { AccountKind, PatientStatus, Prisma } from '@prisma/client';
 import { Injectable, Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import type { JwtSignOptions } from '@nestjs/jwt';
@@ -112,6 +112,10 @@ export class PatientAuthService {
     const identifier = dto.identifier.trim();
     const credentials = await this.findLoginCredentials(identifier);
     if (!credentials) {
+      // Nobody holds it (a STAFF login holding the same number is not looked at here): same
+      // password work and same answer as a wrong password, so neither time nor the reply
+      // tells whether an account exists.
+      await this.passwordService.verifyDummy(dto.password);
       throw new PatientInvalidCredentialsException();
     }
     if (credentials.lockedUntil && credentials.lockedUntil > new Date()) {
@@ -438,17 +442,21 @@ export class PatientAuthService {
    * `+91 98765 43210`, `98765-43210` or `098765 43210` is matched by its 10-digit key
    * (the form logins are stored in), and an email is matched without regard to letter
    * case. A typed value with letters in it is never read as a number.
+   *
+   * ONLY PATIENT logins are looked at (decided 2026-12-03). A staff login may share the same phone
+   * or email, and it is never read, counted against or answered here: so a wrong guess at the
+   * patient portal cannot lock a staff member out, a staff password cannot open the portal (not even
+   * for an old account flagged both staff and patient, whose one login is a STAFF one), and the
+   * reply cannot reveal that a staff password was right.
    */
   private async findLoginCredentials(identifier: string) {
-    const exact = await this.prisma.personCredentials.findFirst({
-      where: {
-        OR: [
-          { phone: identifier },
-          { email: identifier },
-          { systemUsername: identifier.toUpperCase() },
-        ],
-        deletedAt: null,
-      },
+    const exact = await this.firstLogin({
+      OR: [
+        { phone: identifier },
+        { email: identifier },
+        { systemUsername: identifier.toUpperCase() },
+      ],
+      deletedAt: null,
     });
     if (exact) {
       return exact;
@@ -465,8 +473,17 @@ export class PatientAuthService {
     if (relaxed.length === 0) {
       return null;
     }
+    return this.firstLogin({ OR: relaxed, deletedAt: null });
+  }
+
+  /**
+   * First PATIENT login row matching `where` (the filter on the account kind is added here, so
+   * no caller can forget it). One query, served by the partial unique indexes.
+   * @param where the match on phone / email / username
+   */
+  private firstLogin(where: Prisma.PersonCredentialsWhereInput) {
     return this.prisma.personCredentials.findFirst({
-      where: { OR: relaxed, deletedAt: null },
+      where: { ...where, accountKind: AccountKind.PATIENT },
     });
   }
 

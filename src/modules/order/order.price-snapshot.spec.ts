@@ -181,7 +181,7 @@ describe('OrderService.update — historical price snapshot', () => {
       ctx.txItem.updateMany.mock.calls as Array<
         [{ where: { id: { in: string[] } } }]
       >
-    )[0][0];
+    )[0]![0];
     expect(removal.where.id.in).toEqual(['iA']);
     expect(keptUpdate(ctx, 'iB')!.data).not.toHaveProperty('unitPrice');
     expect(ctx.txItem.create).toHaveBeenCalledTimes(1);

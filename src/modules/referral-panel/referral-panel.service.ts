@@ -310,6 +310,7 @@ export class ReferralPanelService {
     filters: {
       search?: string;
       branchId?: string;
+      includeInactive?: boolean;
       page?: number;
       limit?: number;
     } = {},
@@ -320,8 +321,11 @@ export class ReferralPanelService {
     const where: Prisma.ReferralPanelWhereInput = {
       tenantId,
       deletedAt: null,
-      isActive: true,
     };
+    // Active-only by default; `includeInactive` (Order Console) keeps non-deleted inactive rows.
+    if (!filters.includeInactive) {
+      where.isActive = true;
+    }
     if (filters.branchId) {
       where.branchId = filters.branchId;
     }

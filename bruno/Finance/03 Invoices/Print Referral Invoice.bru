@@ -1,0 +1,59 @@
+meta {
+  name: Print Referral Invoice
+  type: http
+  seq: 9
+}
+
+post {
+  url: {{baseUrl}}/invoices/{{invoiceId}}/print
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "templateId": "{{referralInvoiceTemplateId}}"
+  }
+}
+
+docs {
+  Render a **B2B** invoice as a Referral Invoice PDF (`application/pdf`, streamed
+  as binary - not wrapped in the JSON envelope). Body `templateId` (optional, a
+  `referral_invoice` PdfReportTemplate); omit it to use the Configuration default
+  for the Referral Invoice slot (else the first active one).
+
+  The template is rendered by the Latte engine: root tags (`{$referring_panel}`,
+  `{$invoice_number}`, `{$invoice_gross_amount_formatted}`, ...), a bill loop
+  `{foreach $bills as $bill}` and a nested `{foreach $bill->tests as $t}`.
+  Permission: `FIN_INVOICE_LIST`. A B2B Referral Panel session can only print its
+  own invoices.
+
+  Success is **200** with `Content-Disposition: inline; filename="invoice-<invoice number>.pdf"`
+  (characters other than letters, digits, `.`, `_`, `-` are replaced by `_`).
+
+  The tenant logo (`shop_logo`) is fetched by the server with a 5 s timeout and
+  a 2 MB limit, and embedded in the PDF. Only http(s) images are used; in
+  production a localhost / private-network host is skipped. A logo that cannot
+  be loaded is left out; the invoice still prints.
+
+  Errors (422): `INVOICE_PRINT_BLOCKED_CANCELLED` (cancelled invoice),
+  `INVOICE_PRINT_PARTY_NOT_SUPPORTED` (not a B2B invoice),
+  `INVOICE_PRINT_TEMPLATE_TYPE_MISMATCH` (templateId is not a referral_invoice
+  template), `INVOICE_PRINT_TEMPLATE_EMPTY` (template has no header, body or
+  footer), `INVOICE_PRINT_TEMPLATE_INACTIVE` (the template is switched off),
+  `INVOICE_PRINT_ORDERS_MISSING` (an order the invoice was made from was deleted,
+  so the invoice would be incomplete). 404 if the invoice is not found.
+
+  Totals: the bill rows keep paise; `{$invoice_round_off_formatted}` is the
+  difference to the whole-rupee invoice amount, `{$invoice_payable_amount_formatted}`
+  is the invoice's own payable (after TDS) and `{$invoice_has_tds}` is true when
+  there is TDS (use `{if $invoice_has_tds}`).
+}

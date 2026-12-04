@@ -4,7 +4,7 @@ import type { PDFOptions } from 'puppeteer';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { BranchService } from '../branch/branch.service';
-import { PdfService } from '../pdf/pdf.service';
+import { PdfService, type PdfRenderOptions } from '../pdf/pdf.service';
 import {
   TemplateRenderService,
   extractImageTokens,
@@ -309,11 +309,22 @@ export class PdfReportTemplateService {
     return template?.id ?? null;
   }
 
+  /**
+   * Render a saved template with the given data and return the PDF bytes.
+   * @param id template id
+   * @param tenantId tenant scope
+   * @param context flat-engine render data (variables, images, sections)
+   * @param latteData data for a Latte body (used only when the body is Latte)
+   * @param renderOptions opt-in PDF behaviour switches; omitted = unchanged
+   * @throws PdfReportTemplateNotFoundException if the template is missing
+   * @throws PdfGenerationFailedException if the PDF cannot be produced
+   */
   async generatePdf(
     id: string,
     tenantId: string,
     context: GeneratePdfDto,
     latteData?: Record<string, unknown>,
+    renderOptions?: PdfRenderOptions,
   ): Promise<Buffer> {
     const template = await this.findById(id, tenantId);
     const meta = this.readMeta(template.meta);
@@ -328,10 +339,14 @@ export class PdfReportTemplateService {
           await this.withRegistryImages(tenantId, meta, context),
         );
     try {
-      return await this.pdfService.htmlToPdf(
-        prepared.bodyHtml,
-        this.metaToPdfOptions(meta, prepared),
-      );
+      const pdfOptions = this.metaToPdfOptions(meta, prepared);
+      return renderOptions
+        ? await this.pdfService.htmlToPdf(
+            prepared.bodyHtml,
+            pdfOptions,
+            renderOptions,
+          )
+        : await this.pdfService.htmlToPdf(prepared.bodyHtml, pdfOptions);
     } catch (e) {
       throw new PdfGenerationFailedException(id, (e as Error).message);
     }

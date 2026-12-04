@@ -11,8 +11,10 @@
  *   2. create a `PersonCredentials` row with the fixed temp password (bcrypt cost 12,
  *      `isTempPassword` → forced change on first login). The login handle is the first
  *      free of: the patient's phone, their email, a generated `PTL-` username. A phone or
- *      email that another login already holds is left off (she signs in by her email or a
- *      `PTL-` name instead) — it is not an error (decided 2026-11-30);
+ *      email that another PATIENT login already holds is left off (she signs in by her email or a
+ *      `PTL-` name instead) — it is not an error (decided 2026-11-30). Phone and email are unique per
+ *      account type (decided 2026-12-03): a STAFF login with the same number or email is no holder, so a
+ *      patient whose number a staff member also uses still gets her phone as her login;
  *   3. record a `PersonTenantEnrollment` (person ↔ tenant) so login can list the
  *      patient's business(es).
  *
@@ -170,7 +172,7 @@ async function main(): Promise<void> {
       `Scanned ${scanned} patients (${leftOut} draft or inactive patients left out on purpose, ` +
       `${staffLinked} SKIPPED because their record is linked to a staff member's account: nothing was written for them): ` +
       `${newIdentities} get a NEW separate identity, ${newLogins} accounts get a new login ` +
-      `(${fallbackLogins} of them by email or a PTL- name because the phone or email is held by another login), ` +
+      `(${fallbackLogins} of them by email or a PTL- name because the phone or email is held by another patient login), ` +
       `${sharedLogins} more patients share a login created in this run, ` +
       `${alreadyHad} already had a login (password kept), ` +
       `${enrolmentsAdded} lab enrolments added, ${errors} errors.`;

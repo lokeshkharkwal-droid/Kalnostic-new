@@ -26,6 +26,7 @@ docs {
   - `GET /invoices/:id/payments` — payment history
   - `POST /invoices/:id/receive-payment` — record an INVOICE or TDS receipt
   - `POST /invoices/:id/cancel` — cancel with a reason (blocked once paid)
+  - `POST /invoices/:id/print` — B2B Referral Invoice PDF (template picker; blocked for cancelled / non-B2B)
 
   Run **Business Auth → Login** first so `businessAccessToken` is populated, and set
   `invoiceId` (from a create response) + `orderId` (an outstanding order of one
