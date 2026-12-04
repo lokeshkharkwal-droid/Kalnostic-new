@@ -47,9 +47,16 @@ docs {
       printed via `POST /accession/order-samples/print-label(s)` — this type is for
       the Order Console's per-row "Print Order Barcode" action, not specimen
       tracking.
+    - `order_envelope_print` — the report envelope (Order Console "Envelope
+      Print"). Lists the tests chosen via `testKeys` (see below).
   - `templateId` (optional) — the `PdfReportTemplate` to render with. The frontend
     picker always sends the selected id. Omit to fall back to the tenant's single
     active template of `type`.
+  - `testKeys` (optional, `order_envelope_print` only — ignored by every other
+    type) — the `key`s of the tests to print, as returned by
+    `GET /orders/:id/envelope-tests`. 1–500 unique strings (≤ 100 chars each).
+    Omit to print every test of the order. Keys that don't belong to the order
+    are ignored.
 
   ## Errors
   - 404 `ORDER_NOT_FOUND` — order missing / soft-deleted / other tenant.
@@ -65,7 +72,27 @@ docs {
     (cancellation + refunds folded in) — so Cancelled / Require-Refund / Partially-
     or Fully-Refunded / unpaid orders are all blocked, exactly matching the
     Billings "Paid" badge and the Share Bill gate. `trf_print`, `order_print`,
-    `lab_quotation_print`, and `order_barcode_print` are never gated.
+    `lab_quotation_print`, `order_barcode_print` and `order_envelope_print` are
+    never gated.
+  - 400 `ORDER_ENVELOPE_NO_TESTS` — `order_envelope_print` would list no test:
+    the order has no (non-bill-only) test, or none of `testKeys` belongs to it.
+  - 400 validation — `testKeys` empty, not unique, or not strings.
+
+  ## Envelope tags (order_envelope_print)
+
+  Order-level: `patient_name`, `patient_salutation`, `patient_age`,
+  `patient_gender`, `patient_mobile`, `patient_um_id`, `patient_address` (address
+  line 1, line 2, area, city, state, pincode joined with ", "), `order_code`
+  (Order ID), `order_date`, `order_date_time`, `referred_by` (blank when there is
+  no referring doctor).
+
+  Test tags — inside `{{#each tests}}…{{/each}}` each row has `sr_no`,
+  `lab_test_name`, `lab_test_display_name`, `lab_test_aka_name`, `lab_panel_name`
+  (the panel the test was ordered through; blank for a standalone test). Outside
+  the loop the same four tags print the selected tests' values comma-joined,
+  without repeats or blanks — e.g. `{lab_panel_name}` → `Panel A, Panel B`.
+  Panels are expanded into the member tests they were ordered with. Missing values
+  print blank.
 
   ## Bill amount tags (bill_print / accounts_biling / referral_patient_bill_print)
 
