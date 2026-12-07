@@ -94,6 +94,13 @@ docs {
   Panels are expanded into the member tests they were ordered with. Missing values
   print blank.
 
+  Panel tags — `{lab_panel_tests}` prints each selected panel with its selected
+  tests, `Panel Name : Test1, Test2`, panels joined with "; " (standalone tests are
+  left out; blank when no panel is selected). Inside `{{#each panels}}…{{/each}}`
+  each row (one per panel) has `sr_no`, `lab_panel_name`, `lab_panel_test_names`
+  (`Test1, Test2`) and `lab_panel_tests` (`Panel Name : Test1, Test2`).
+  Outside the loop `{lab_panel_test_names}` is every panel test, comma-joined.
+
   ## Bill amount tags (bill_print / accounts_biling / referral_patient_bill_print)
 
   The bill context exposes the authoritative rollups (the SAME values the Billings
