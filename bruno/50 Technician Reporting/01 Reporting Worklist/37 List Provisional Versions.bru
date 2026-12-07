@@ -1,0 +1,29 @@
+meta {
+  name: 37 List Provisional Versions
+  type: http
+  seq: 37
+}
+
+get {
+  url: {{baseUrl}}/lab-reports/{{labReportId}}/versions
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The released Provisional versions of a report, newest first (version history table). Needs
+  "Access to provisional".
+
+  Each row: `{ id, versionNo, note, nextUpdateText, releasedById, releasedByName, releasedAt,
+  endState, endedAt, endNote, isCurrent }`. `endState` is null for the current copy, otherwise
+  REPLACED (a newer update was released), SUPERSEDED_BY_FINAL (the report was approved),
+  WITHDRAWN_RERUN (Re-Run) or REJECTED (Reject).
+
+  Staff only: a B2B Referring Panel session gets 403 `REFERRAL_PANEL_ACCESS_DENIED`.
+
+  404 `LAB_REPORT_NOT_FOUND`.
+}

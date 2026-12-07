@@ -3504,6 +3504,49 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <code>1e3</code> and text are not, and print Normal under Default.</p>
 </div>
 
+<div class="ep" id="lr-provisional">
+  <div><span class="m post">POST</span><span class="path">/api/v1/lab-reports/:id/provisional</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Release provisional report + the access permission of the report's current status</span></div>
+  <p>Release a <b>Provisional Report</b> (CR-04): an early, clearly marked copy of the result while parts of the test are still awaited.
+  Body <code>{ "note": string (required, max 2000), "nextUpdateText"?: string (max 200) }</code>. Allowed from
+  <code>VALIDATION_PENDING</code> (the report is validated on the way: history shows <code>validate</code> then
+  <code>release_provisional</code>) and from <code>RESULT_DONE</code>; the status becomes <code>PROVISIONAL</code>.
+  The test's <b>Allow Provisional Report</b> switch (<code>allowProvisionalReport</code>, Master Data, default off) must be on; it is read from
+  the Master Data test itself (the price-list copy is only a fallback when that test cannot be found), so it holds for every price list and
+  branch at once, with no Sync step. A panel report with no member test never qualifies. Releasing also does the step of the status the report is
+  in, so the caller needs the matching access permission as well: "Access to validation pending" from Validation Pending, "Access to result done"
+  from Result Done (<span class="pill">403 PERMISSION_DENIED</span> otherwise, nothing written). A provisional paper never carries a signature.</p>
+  <p>Each release stores an immutable numbered version (<code>lab_report_versions</code>): the resolved header and content text, the
+  printed result rows (marks, colours, units, ranges, parameter notes, Overall Result) with <code>Result awaited</code> for blank or
+  missing parameters. A new release replaces the previous copy (marked <code>REPLACED</code>). Returns the report plus
+  <code>version: { id, versionNo }</code>. Errors: <span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span>,
+  <span class="pill">409 PROVISIONAL_RELEASE_CONFLICT</span> (the report was saved or submitted again while the copy was built),
+  <span class="pill">422 LAB_REPORT_NOTES_REQUIRED</span>, <span class="pill">422 PROVISIONAL_REPORT_NOT_ALLOWED</span>, <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span> (a B2B Referring Panel session is always refused). The release permission defaults to ON only for roles whose baseline already holds it and that hold both "Access to validation pending" and "Access to result done".</p>
+  <p><b>What happens next.</b> Registration and B2B print only the last released version (marked: red "PROVISIONAL, NOT FINAL" box with
+  the status line, "Next update expected", the note; page-wide banner, watermark and disclaimer when the document has no final test), never
+  the working copy; patients never see it (the public and patient-portal pages show Provisional as Result Done / not published). Edit Report
+  sends it back to Saved but keeps the released copy live. Approve (from Result Done or Provisional) marks the live copy
+  <code>SUPERSEDED_BY_FINAL</code> and the final print says "This final report supersedes provisional report(s) issued on …". Reject
+  (Validation Pending or Provisional) marks it <code>REJECTED</code>; Re-Run marks it <code>WITHDRAWN_RERUN</code>. A live released copy
+  still blocks order cancel, return to sender and test removal, and counts as done in the order status.</p>
+</div>
+
+<div class="ep" id="lr-versions">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id/versions</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Access to provisional</span></div>
+  <p>The released Provisional versions of a report, newest first: <code>{ id, versionNo, note, nextUpdateText, releasedById,
+  releasedByName, releasedAt, endState, endedAt, endNote, isCurrent }[]</code>. <code>endState</code> is null for the current copy, else
+  <code>REPLACED</code>, <code>SUPERSEDED_BY_FINAL</code>, <code>WITHDRAWN_RERUN</code> or <code>REJECTED</code>. Staff only: B2B sessions get <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>.</p>
+</div>
+
+<div class="ep" id="lr-version-print">
+  <div><span class="m post">POST</span><span class="path">/api/v1/lab-reports/:id/versions/:versionNo/print</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Access to provisional</span></div>
+  <p>Reprint one released version exactly as it was released (PDF). Always works, whatever happened to the version afterwards. Staff
+  only: B2B sessions get <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>. Uses the layout the copy was released with when it is still active; an optional body
+  <code>{ templateId }</code> (as on <code>POST /lab-reports/:id/print</code>) wins. <span class="pill">404 LAB_REPORT_VERSION_NOT_FOUND</span> for an unknown number, and also for 0, a negative number or one above 2147483647; 400 for a non-integer.</p>
+</div>
+
 <div class="ep" id="ort-apply">
   <div><span class="m patch">PATCH</span><span class="path">/api/v1/lab-reports/:id/overall-result/:resultParamId</span></div>
   <div class="tags"><span class="tag biz">business JWT</span></div>

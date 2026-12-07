@@ -134,8 +134,8 @@ describe('department flow - the status counts use the same department rule as th
     const m = build(['X']);
     await m.run();
     const all = m.wheres();
-    // 1 All + 9 status tabs + 2 source pills
-    expect(all.length).toBe(1 + 9 + 2);
+    // 1 All + 10 status tabs + 2 source pills
+    expect(all.length).toBe(1 + 10 + 2);
     for (const w of all) {
       expect(JSON.stringify(w)).toContain('"X"');
     }

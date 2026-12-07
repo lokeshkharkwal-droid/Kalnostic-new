@@ -1,0 +1,61 @@
+meta {
+  name: 36 Release Provisional
+  type: http
+  seq: 36
+}
+
+post {
+  url: {{baseUrl}}/lab-reports/{{labReportId}}/provisional
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "note": "Culture is still growing. The result below is preliminary.",
+    "nextUpdateText": "Final culture result expected in 48 hours"
+  }
+}
+
+docs {
+  Release a Provisional Report (CR-04). Needs the permission "Release provisional report"
+  (Laboratory > Reporting) AND the access permission of the status the report is in ("Access to
+  validation pending" from Validation Pending, "Access to result done" from Result Done), because
+  the release also does that step. Without it: 403 `PERMISSION_DENIED`, nothing is written.
+  The test's "Allow Provisional Report" switch must be ON in Master Data: it is read from the
+  Master Data test itself, so it holds for every price list and branch at once (no Sync needed).
+  If the Master Data test cannot be found, the price-list entry's own copy of the switch is used.
+
+  Allowed from VALIDATION_PENDING (the report is validated on the way, so the Validate step is
+  skipped: history shows `validate` then `release_provisional`) and from RESULT_DONE. The status
+  becomes PROVISIONAL.
+
+  Body: `note` is mandatory (prints on the report), `nextUpdateText` is optional ("Next update
+  expected" on the print).
+
+  Each release stores an immutable numbered version (`lab_report_versions`): the resolved header and
+  content text, the printed result rows (marks, colours, units, ranges, parameter notes, Overall
+  Result) and "Result awaited" for blank or missing parameters. A new release replaces the previous
+  one as the current copy (the old one is marked REPLACED). Registration and B2B print the last
+  released version, never the working copy.
+
+  Returns the updated report plus `version: { id, versionNo }`.
+
+  Staff only: a B2B Referring Panel session is refused with 403 `REFERRAL_PANEL_ACCESS_DENIED`, whatever
+  permissions it holds. The permission "Release provisional report" defaults to ON only for roles whose
+  baseline already holds it and both "Access to validation pending" and "Access to result done".
+
+  A provisional paper never carries a signature: signatory columns and approval stamps left from an
+  earlier approval are not printed on it.
+
+  404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409 `INVALID_LAB_REPORT_TRANSITION` from any
+  other status (message: "This report is now <Status>, so it cannot be released as provisional.
+  Someone else may have just changed it, please refresh the list."). 409 `PROVISIONAL_RELEASE_CONFLICT` when the report was saved or submitted again
+  while the copy was being built (nothing released; try again). 422 `LAB_REPORT_NOTES_REQUIRED` for
+  a blank note. 422 `PROVISIONAL_REPORT_NOT_ALLOWED` when the test's switch is off (or a panel
+  report has no member test).
+}

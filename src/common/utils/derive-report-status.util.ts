@@ -1,4 +1,5 @@
 import { LabReportStatus } from '@prisma/client';
+import { effectiveReportStatus } from './effective-report-status.util';
 
 /**
  * Order-level reporting progress, derived per-test from each item's `LabReport`.
@@ -12,9 +13,14 @@ export type OrderReportStatus =
   | 'APPROVED'
   | 'PUBLISHED';
 
-/** Report statuses that count a test as having reached "Result Done". */
+/**
+ * Report statuses that count a test as having reached "Result Done". PROVISIONAL counts as
+ * done (CR-04, decision B6): a test released from Result Done must not make the order fall
+ * back from Completed to Partially Completed.
+ */
 const REPORT_DONE_STATUSES: readonly LabReportStatus[] = [
   LabReportStatus.RESULT_DONE,
+  LabReportStatus.PROVISIONAL,
   LabReportStatus.APPROVED,
   LabReportStatus.PUBLISHED,
 ];
@@ -81,6 +87,8 @@ export function deriveReportStatus(
     labReports: {
       status: LabReportStatus;
       memberBranchLabTestId: string | null;
+      /** The live released Provisional version, when any (CR-04, decision B6-a). */
+      lastReleasedVersionId?: string | null;
     }[];
   }[],
   panelMemberCounts: Map<string, number>,
@@ -101,7 +109,11 @@ export function deriveReportStatus(
     return Math.max(item.labReports.length, 1);
   };
   const totalUnits = items.reduce((n, item) => n + expectedUnits(item), 0);
-  const reports = items.flatMap((item) => item.labReports);
+  // A report back in Saved / Validation Pending after Edit Report, with a released Provisional
+  // version still out, counts as Provisional (so as done), not as unfinished work.
+  const reports = items
+    .flatMap((item) => item.labReports)
+    .map((r) => ({ ...r, status: effectiveReportStatus(r) }));
   const doneCount = reports.filter((r) =>
     REPORT_DONE_STATUSES.includes(r.status),
   ).length;

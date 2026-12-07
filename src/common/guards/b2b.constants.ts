@@ -34,3 +34,36 @@ export function isB2bAllowedPath(path: string): boolean {
     (p) => path === p || path.startsWith(`${p}/`) || path.startsWith(`${p}?`),
   );
 }
+
+/**
+ * The only write (non-read) requests a B2B session may send under `/lab-reports`: print one
+ * report, print all reports of an order, and share them (message to the patient).
+ * Everything else under `/lab-reports` (approve, validate, publish, resubmit, release, save,
+ * notes, attachments, ...) is a lab action: the B2B panel is a read-and-print viewer. The
+ * matching permission keys are the Reporting tab view keys, which the B2B role holds, so the
+ * permission guard alone cannot keep B2B out of them.
+ */
+const B2B_LAB_REPORT_WRITE_ALLOW_LIST: readonly RegExp[] = [
+  /^\/lab-reports\/[^/]+\/print$/,
+  /^\/lab-reports\/order\/[^/]+\/(print-all|share|share-all)$/,
+];
+
+/** HTTP methods that never change data. */
+const READ_ONLY_METHODS: readonly string[] = ['GET', 'HEAD', 'OPTIONS'];
+
+/**
+ * Whether a B2B session may send this request to the lab-report area. Reads are always
+ * allowed (the path allow-list already ran); any other method is allowed only for the
+ * print and share routes in {@link B2B_LAB_REPORT_WRITE_ALLOW_LIST}. Default deny.
+ * @param method the HTTP method (case-insensitive); a missing method is treated as a write
+ * @param path the request path with the global api prefix and query string already stripped
+ * @returns true when the request may go on
+ */
+export function isB2bAllowedLabReportRequest(
+  method: string | undefined,
+  path: string,
+): boolean {
+  if (path !== '/lab-reports' && !path.startsWith('/lab-reports/')) return true;
+  if (READ_ONLY_METHODS.includes((method ?? '').toUpperCase())) return true;
+  return B2B_LAB_REPORT_WRITE_ALLOW_LIST.some((re) => re.test(path));
+}

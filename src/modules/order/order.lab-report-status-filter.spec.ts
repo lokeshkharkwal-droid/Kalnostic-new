@@ -5,6 +5,7 @@ import { validate } from 'class-validator';
 import { OrderService } from './order.service';
 import { ListOrdersDto } from './dto/list-orders.dto';
 import { COLLECTION_WORKFLOW_ITEM_WHERE } from '../../common/utils';
+import { effectiveReportStatusWhere } from '../../common/utils/effective-report-status.util';
 
 /**
  * Coverage for the Order Console's two independent status filters:
@@ -46,7 +47,11 @@ describe('OrderService — Order Console status filters', () => {
       some: {
         deletedAt: null,
         ...COLLECTION_WORKFLOW_ITEM_WHERE,
-        labReports: { some: { deletedAt: null, status } },
+        // the same rule as the column counts (CR-04): a report back in Saved / Validation Pending with a live
+        // provisional copy counts as PROVISIONAL, not under its stored status
+        labReports: {
+          some: { deletedAt: null, ...effectiveReportStatusWhere(status) },
+        },
       },
     },
   });

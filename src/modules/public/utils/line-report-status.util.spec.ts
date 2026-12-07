@@ -93,15 +93,22 @@ describe('lineReportStatus', () => {
     });
   });
 
-  it.each(Object.values(LabReportStatus))(
-    "passes a test line's own %s report status through",
-    (status) => {
-      expect(lineReportStatus(testLine([status]), MEMBERS, NO_NAMES)).toEqual({
-        reportStatus: status,
-        memberTests: [],
-      });
-    },
-  );
+  it.each(
+    Object.values(LabReportStatus).filter(
+      (s) => s !== LabReportStatus.PROVISIONAL,
+    ),
+  )("passes a test line's own %s report status through", (status) => {
+    expect(lineReportStatus(testLine([status]), MEMBERS, NO_NAMES)).toEqual({
+      reportStatus: status,
+      memberTests: [],
+    });
+  });
+
+  it('shows a PROVISIONAL report as RESULT_DONE: the public page never says Provisional (CR-04)', () => {
+    expect(
+      lineReportStatus(testLine([S.PROVISIONAL]), MEMBERS, NO_NAMES),
+    ).toEqual({ reportStatus: S.RESULT_DONE, memberTests: [] });
+  });
 
   it('lists each panel member with its own status, PENDING for one with no report, and reads the least-advanced on the panel row', () => {
     const line = panelLine([
