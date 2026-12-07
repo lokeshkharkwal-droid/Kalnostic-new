@@ -213,6 +213,7 @@
   <h3>Messaging Reports</h3>
   <a href="#messaging-report-list">GET /messaging-reports/whatsapp|sms</a>
   <a href="#messaging-report-detail">GET /messaging-reports/whatsapp|sms/:id</a>
+  <a href="#communication-log-delivery">GET /communications/delivery</a>
 </nav>
 <main>
 
@@ -3848,7 +3849,25 @@ provider's delivery status. The data is read live from the external <b>Exchange<
   <p>The "Message Detail" pop-up. <code>:id</code> is the Exchange id from the list.</p>
   <pre>{ "success": true, "data": { "id": 51234, "to": "919800000001", "createdAt": "2026-11-21T15:25:00.000Z", "message": "Dear …" } }</pre>
   <p>404 <code>MESSAGE_NOT_FOUND</code> when the gateway has no such message for this tenant. That includes a message the gateway reports as
-  belonging to another tenant or to the other channel. Other errors are the same as the list.</p>
+  belonging to another tenant or to the other channel, and the empty record (<code>s: 200</code>, <code>data: []</code> / <code>{}</code>)
+  the gateway answers an unknown id with. Other errors are the same as the list.</p>
+</div>
+
+<div class="ep" id="communication-log-delivery">
+  <div><span class="m get">GET</span><span class="path">/api/v1/communications/delivery?ids=&lt;uuid,…&gt;</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Report columns for one page of Business Admin › Communication (1–50 <code>communication_logs</code> ids). Each WhatsApp / SMS / Email
+  row the gateway accepted is matched to its message in the same Exchange list the reports read (<code>/notifications/items</code> for the
+  IST day of the send, <code>context_type</code> whatsapp / sms / email): same recipient (last 10 digits / email, case-blind), created within
+  2 minutes of <code>sent_at</code>; equal message text wins, then the closest time, one message per log. <code>exchange_id</code> is the
+  send-request id, not the message id, so it is never looked up directly.</p>
+  <pre>{ "success": true, "data": [ { "id": "bb478f10-…", "source": "gateway", "template": "Console — Lab Report as Attachment",
+  "notificationStatus": "Success", "deliveryStatus": "pending", "smsParts": 1,
+  "createdAt": "2026-12-02T10:55:02.000Z", "updatedAt": "2026-12-02T10:55:02.000Z" } ] }</pre>
+  <p><code>notificationStatus</code> = gateway <code>n_status</code> (Pending / Success / Retry / Error); <code>deliveryStatus</code> = the provider
+  status as held; <code>smsParts</code> SMS only; <code>template</code> = the log's event label (gateway name only when it has none). Rows with no
+  gateway message come back <code>source: "local"</code> with the queue status (Pending / Retry / Success / Error / Cancelled), null
+  delivery/parts and the log's timestamps. Unknown or other-tenant ids are left out. Read-only.</p>
 </div>
 
 <h2 id="payment-gateway">Payment Gateway <span style="font-size:13px;color:var(--muted)">(online payments — PayU, provider-agnostic)</span></h2>
