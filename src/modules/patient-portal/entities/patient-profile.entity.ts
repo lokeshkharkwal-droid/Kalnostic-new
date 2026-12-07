@@ -16,4 +16,6 @@ export interface PatientPortalProfile {
   gender: Gender | null;
   /** The login number, else the lab's record. */
   mobile: string | null;
+  /** The patient photo for the avatar circle: the lab's record, else the person's. */
+  photoUrl: string | null;
 }

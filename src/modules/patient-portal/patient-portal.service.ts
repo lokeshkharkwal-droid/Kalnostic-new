@@ -211,14 +211,14 @@ export class PatientPortalService {
    * recently updated one across the businesses they belong to) first, the
    * platform `Person` as the fallback. The mobile is the exception: the login
    * number (`Person.phone`) first, then the lab's record (user decision). Each
-   * value is `null` when nothing is known.
+   * value is `null` when nothing is known. `photoUrl` feeds the avatar circle.
    * @param personId the authenticated platform person (from the patient JWT)
    * @throws NotFoundException when the person no longer exists
    */
   async getProfile(personId: string): Promise<PatientPortalProfile> {
     const person = await this.prisma.person.findFirst({
       where: { id: personId, deletedAt: null },
-      select: { dateOfBirth: true, gender: true, phone: true },
+      select: { dateOfBirth: true, gender: true, phone: true, photoUrl: true },
     });
     if (!person) {
       throw new NotFoundException('Patient', personId);
@@ -242,6 +242,7 @@ export class PatientPortalService {
                 ageType: true,
                 gender: true,
                 mobile: true,
+                photoUrl: true,
                 updatedAt: true,
               },
             }),
@@ -265,6 +266,12 @@ export class PatientPortalService {
       mobile:
         firstNonBlank(person.phone, ...rows.map((r) => r.mobile))?.trim() ??
         null,
+      // Staff registration stores the photo on the lab's patient record.
+      photoUrl:
+        firstNonBlank(
+          ...rows.map((r) => r.photoUrl),
+          person.photoUrl,
+        )?.trim() ?? null,
     };
   }
 

@@ -1021,6 +1021,7 @@ describe('PatientPortalService.getProfile', () => {
     dateOfBirth: Date | null;
     gender: string | null;
     phone: string | null;
+    photoUrl?: string | null;
   }
   interface ProfileRow {
     dateOfBirth?: Date | null;
@@ -1028,6 +1029,7 @@ describe('PatientPortalService.getProfile', () => {
     ageType?: string | null;
     gender?: string | null;
     mobile?: string | null;
+    photoUrl?: string | null;
     updatedAt?: Date;
   }
 
@@ -1049,7 +1051,11 @@ describe('PatientPortalService.getProfile', () => {
         .mockImplementation((_t: string, work: () => Promise<unknown>) =>
           work(),
         ),
-      person: { findFirst: jest.fn().mockResolvedValue(person) },
+      person: {
+        findFirst: jest
+          .fn()
+          .mockResolvedValue(person ? { photoUrl: null, ...person } : null),
+      },
       personTenantEnrollment: {
         findMany: jest
           .fn()
@@ -1072,6 +1078,7 @@ describe('PatientPortalService.getProfile', () => {
               ageType: null,
               gender: null,
               mobile: null,
+              photoUrl: null,
               updatedAt: new Date('2026-11-01T00:00:00.000Z'),
               ...r,
             })),
@@ -1123,6 +1130,7 @@ describe('PatientPortalService.getProfile', () => {
       dateOfBirth: '2000-11-25',
       gender: 'MALE',
       mobile: '9887762662',
+      photoUrl: null,
     });
   });
 
@@ -1141,6 +1149,7 @@ describe('PatientPortalService.getProfile', () => {
       dateOfBirth: '1985-11-12',
       gender: 'FEMALE',
       mobile: '9876503333',
+      photoUrl: null,
     });
   });
 
@@ -1181,6 +1190,7 @@ describe('PatientPortalService.getProfile', () => {
       dateOfBirth: null,
       gender: 'FEMALE',
       mobile: '9000000002',
+      photoUrl: null,
     });
   });
 
@@ -1217,6 +1227,7 @@ describe('PatientPortalService.getProfile', () => {
       dateOfBirth: null,
       gender: null,
       mobile: null,
+      photoUrl: null,
     });
   });
 
@@ -1232,8 +1243,50 @@ describe('PatientPortalService.getProfile', () => {
       dateOfBirth: '2000-11-25',
       gender: 'PREFER_NOT_TO_SAY',
       mobile: '9000094005',
+      photoUrl: null,
     });
     expect(prisma.patient.findMany).not.toHaveBeenCalled();
+  });
+
+  describe('photoUrl (the avatar circle)', () => {
+    const PHOTO_A = 'https://cdn.example/a.jpg';
+    const PHOTO_B = 'https://cdn.example/b.jpg';
+
+    it("uses the lab record's photo before the person's", async () => {
+      const { service } = buildProfile(
+        { ...blankPerson, photoUrl: PHOTO_B },
+        { [ALPHA]: [{ photoUrl: PHOTO_A }] },
+      );
+      expect((await service.getProfile(PERSON)).photoUrl).toBe(PHOTO_A);
+    });
+
+    it("falls back to the person's photo when no record has one", async () => {
+      const { service } = buildProfile(
+        { ...blankPerson, photoUrl: PHOTO_B },
+        { [ALPHA]: [{}] },
+      );
+      expect((await service.getProfile(PERSON)).photoUrl).toBe(PHOTO_B);
+    });
+
+    it('takes the newest record that has a photo, and treats a blank one as missing', async () => {
+      const { service } = buildProfile(blankPerson, {
+        [ALPHA]: [
+          {
+            photoUrl: PHOTO_A,
+            updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+          },
+        ],
+        [BETA]: [
+          { photoUrl: '   ', updatedAt: new Date('2026-10-01T00:00:00.000Z') },
+        ],
+      });
+      expect((await service.getProfile(PERSON)).photoUrl).toBe(PHOTO_A);
+    });
+
+    it('is null when there is no photo anywhere', async () => {
+      const { service } = buildProfile(blankPerson, { [ALPHA]: [{}] });
+      expect((await service.getProfile(PERSON)).photoUrl).toBeNull();
+    });
   });
 
   it("reads each business's records inside that business's tenant context, own non-draft rows only", async () => {
