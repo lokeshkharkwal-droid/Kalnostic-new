@@ -36,12 +36,35 @@ docs {
   Report columns for one page of the Business Admin › Communication log.
 
   `communicationLogIds` = comma-separated `communication_logs` ids (1–50 UUIDs).
-  Each row the gateway accepted (WhatsApp / SMS / Email with an `exchange_id`) is
-  looked up on the Exchange like the WhatsApp / SMS reports:
-  `{ id, source: "gateway", template, notificationStatus, deliveryStatus, smsParts, createdAt, updatedAt }`.
 
-  A row the gateway has no record of (queued, failed before acceptance, gateway
-  down / not configured) comes back with `source: "local"`: the local queue status
-  (Pending / Retry / Success / Error / Cancelled), `deliveryStatus` and `smsParts`
-  null, and the log's own timestamps. Unknown or other-tenant ids are left out.
+  **Where the values come from.** Each row the gateway accepted (WhatsApp / SMS /
+  Email with an `exchange_id`) is matched to its message in the same Exchange
+  list the WhatsApp / SMS reports read (`GET /notifications/items`, `context_type`
+  `whatsapp` / `sms` / `email`, for the IST day of the send). `exchange_id` is the
+  id of the send request (`POST /notifications`), NOT the message id, so it is
+  never used to look a message up. A message matches when it went to the same
+  recipient (last 10 digits of the phone / the email address, case-blind) and was
+  created within 2 minutes of the log's `sent_at`; equal message text wins, then
+  the closest time, one message per log.
+
+  Matched row — mapped exactly like a report row:
+  `{ id, source: "gateway", template, notificationStatus, deliveryStatus, smsParts, createdAt, updatedAt }`
+  - `notificationStatus`: gateway `n_status` → Pending (100) / Success (200) / Retry (300) / Error (400).
+  - `deliveryStatus`: the provider status as the gateway holds it (pending, sent, delivered, read, failed, undelivered, NOT-SENT …).
+  - `smsParts`: SMS only (`response.response.part`), else null.
+  - `template`: the log's event label (e.g. "Console — Lab Report as Attachment"); the gateway template name only when the log has no event.
+  - `createdAt` / `updatedAt`: the gateway's times (IST → UTC), else the log's.
+
+  Example (staging 2026-12-02, log `exchange_id` 42588 → gateway message 28959):
+  ```json
+  { "id": "bb478f10-…", "source": "gateway", "template": "Console — Lab Report as Attachment",
+    "notificationStatus": "Success", "deliveryStatus": "pending", "smsParts": 1,
+    "createdAt": "2026-12-02T10:55:02.000Z", "updatedAt": "2026-12-02T10:55:02.000Z" }
+  ```
+
+  A row with no message on the gateway (still queued, failed before acceptance,
+  sent before the gateway kept messages, gateway down / not configured / tenant not
+  registered) comes back with `source: "local"`: the local queue status (Pending /
+  Retry / Success / Error / Cancelled), `deliveryStatus` and `smsParts` null, and
+  the log's own timestamps. Unknown or other-tenant ids are left out. Read-only.
 }

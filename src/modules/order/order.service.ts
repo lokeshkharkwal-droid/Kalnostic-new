@@ -334,6 +334,7 @@ import {
 import { assertQuoteTakesNoNewMoney } from './utils/quote-payment';
 import {
   buildEnvelopeTestRows,
+  envelopePanelSectionRows,
   envelopeTestSectionRows,
   envelopeTestVariables,
   formatPatientAddress,
@@ -3526,7 +3527,10 @@ export class OrderService {
    * order and Ref By tags, plus the selected tests: `sections.tests` for a
    * `{{#each tests}}` loop (`sr_no`, `lab_test_name`, `lab_test_display_name`,
    * `lab_test_aka_name`, `lab_panel_name`) and the same four tags at order level
-   * as comma-joined distinct values. Missing values print blank — including Ref
+   * as comma-joined distinct values; `sections.panels` for a `{{#each panels}}`
+   * loop (`sr_no`, `lab_panel_name`, `lab_panel_test_names`, `lab_panel_tests` =
+   * "Panel Name : Test1, Test2") and `{lab_panel_tests}` at order level (every
+   * selected panel's line, joined with "; "). Missing values print blank — including Ref
    * By, unlike the TRF's `Self` default (user decision for the envelope).
    * @param testKeys the selected rows' keys; omitted = every test of the order
    * @throws OrderEnvelopeNoTestsException if no test is left to print
@@ -3579,7 +3583,10 @@ export class OrderService {
           : '',
         ...envelopeTestVariables(rows),
       },
-      sections: { tests: envelopeTestSectionRows(rows) },
+      sections: {
+        tests: envelopeTestSectionRows(rows),
+        panels: envelopePanelSectionRows(rows),
+      },
     };
   }
 

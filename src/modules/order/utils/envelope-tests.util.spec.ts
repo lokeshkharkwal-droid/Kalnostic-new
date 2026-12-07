@@ -1,5 +1,6 @@
 import {
   buildEnvelopeTestRows,
+  envelopePanelSectionRows,
   envelopeTestSectionRows,
   envelopeTestVariables,
   formatPatientAddress,
@@ -217,6 +218,9 @@ describe('envelope-tests util', () => {
         lab_test_display_name: 'CBC (Haemogram), Thyroid Stimulating Hormone',
         lab_test_aka_name: 'Haemogram, Hb',
         lab_panel_name: 'Anemia Panel, Thyroid Profile',
+        lab_panel_tests:
+          'Anemia Panel : Complete Blood Count, Haemoglobin; Thyroid Profile : TSH, T3, Haemoglobin',
+        lab_panel_test_names: 'Complete Blood Count, Haemoglobin, TSH, T3',
       });
     });
 
@@ -227,6 +231,8 @@ describe('envelope-tests util', () => {
         lab_test_display_name: '',
         lab_test_aka_name: '',
         lab_panel_name: '',
+        lab_panel_tests: '',
+        lab_panel_test_names: '',
       });
     });
 
@@ -269,6 +275,82 @@ describe('envelope-tests util', () => {
 
     it('is empty when no part is set', () => {
       expect(formatPatientAddress({})).toBe('');
+    });
+  });
+  describe('panel tags ({lab_panel_tests} / {{#each panels}})', () => {
+    const rows = buildEnvelopeTestRows(
+      [
+        testItem('oi-1', 't-ra'),
+        panelItem('oi-2', 'p-anemia', 'Anemia Panel'),
+        panelItem('oi-3', 'p-thyroid', 'Thyroid Profile'),
+      ],
+      membersByPanel,
+      testInfoById,
+    );
+
+    it('lists each panel once with its tests; standalone tests are left out', () => {
+      expect(envelopePanelSectionRows(rows)).toEqual([
+        {
+          sr_no: 1,
+          lab_panel_name: 'Anemia Panel',
+          lab_panel_test_names: 'Complete Blood Count, Haemoglobin',
+          lab_panel_tests: 'Anemia Panel : Complete Blood Count, Haemoglobin',
+        },
+        {
+          sr_no: 2,
+          lab_panel_name: 'Thyroid Profile',
+          lab_panel_test_names: 'TSH, T3, Haemoglobin',
+          lab_panel_tests: 'Thyroid Profile : TSH, T3, Haemoglobin',
+        },
+      ]);
+    });
+
+    it('only the selected members are listed; an unselected panel drops out', () => {
+      const picked = selectEnvelopeRows(rows, [
+        'oi-1',
+        'oi-3:t-tsh',
+        'oi-3:t-t3',
+      ]);
+      expect(envelopeTestVariables(picked).lab_panel_tests).toBe(
+        'Thyroid Profile : TSH, T3',
+      );
+      expect(envelopePanelSectionRows(picked)).toHaveLength(1);
+    });
+
+    it('a partially-ordered panel lists only the tests it was ordered with', () => {
+      const partial = buildEnvelopeTestRows(
+        [panelItem('oi-9', 'p-thyroid', 'Thyroid Profile', ['t-t3'])],
+        membersByPanel,
+        testInfoById,
+      );
+      expect(envelopeTestVariables(partial).lab_panel_tests).toBe(
+        'Thyroid Profile : T3',
+      );
+    });
+
+    it('a panel whose members are unknown prints just its name', () => {
+      const unknown = buildEnvelopeTestRows(
+        [panelItem('oi-8', 'p-missing', 'Lipid Profile')],
+        membersByPanel,
+        testInfoById,
+      );
+      expect(envelopePanelSectionRows(unknown)).toEqual([
+        {
+          sr_no: 1,
+          lab_panel_name: 'Lipid Profile',
+          lab_panel_test_names: '',
+          lab_panel_tests: 'Lipid Profile',
+        },
+      ]);
+      expect(envelopeTestVariables(unknown).lab_panel_tests).toBe(
+        'Lipid Profile',
+      );
+    });
+
+    it('no panel selected: empty tags and no panel rows', () => {
+      const only = selectEnvelopeRows(rows, ['oi-1']);
+      expect(envelopePanelSectionRows(only)).toEqual([]);
+      expect(envelopeTestVariables(only).lab_panel_tests).toBe('');
     });
   });
 });
