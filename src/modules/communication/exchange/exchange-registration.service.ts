@@ -36,6 +36,32 @@ export interface ExchangeUsageCounts {
   whatsappMarketing: number;
 }
 
+/**
+ * One month's notification usage as the Exchange reports it on
+ * `GET /clientsbilling/show` (loosely typed upstream — the legacy
+ * `businessExchange` screen read `month` / `year` / `*_count` straight off each
+ * row). Extra keys the gateway may add are preserved.
+ */
+export interface ExchangeUsageMonth {
+  month?: number | string;
+  year?: number | string;
+  sms_count?: number | string | null;
+  email_count?: number | string | null;
+  whatsapp_count?: number | string | null;
+  [key: string]: unknown;
+}
+
+/**
+ * The business-facing Exchange usage view (the Kalnostics equivalent of the
+ * legacy `businessExchange` page): the tenant's Exchange client record plus its
+ * month-wise notification usage. `business` is `null` and `usages` empty when the
+ * tenant has no Exchange id yet or the Exchange is unreachable.
+ */
+export interface ExchangeBusinessUsage {
+  business: Record<string, unknown> | null;
+  usages: ExchangeUsageMonth[];
+}
+
 /** The `Tenant` fields the registration flow needs. */
 const TENANT_SELECT = {
   id: true,
@@ -198,6 +224,51 @@ export class ExchangeRegistrationService {
       exchangeTenantId,
     );
     return response?.data ?? null;
+  }
+
+  /**
+   * The business-facing Exchange usage view — the Kalnostics equivalent of the
+   * legacy EzHealthTrack `businessExchange` screen: the tenant's Exchange client
+   * record (`GET /clients/show`) plus its month-wise notification usage
+   * (`GET /clientsbilling/show`). Reuses the same two calls the registration and
+   * usage flows already make, so the Business Admin page needs no separate
+   * connection to the Exchange.
+   *
+   * Degrades gracefully: a tenant with no `exchangeTenantId` (never registered),
+   * or an unconfigured/unreachable Exchange, yields `{ business: null, usages: [] }`
+   * rather than throwing — the screen then renders its empty / "not registered"
+   * state instead of erroring.
+   * @param tenantId the caller's tenant (from the JWT)
+   */
+  async getBusinessUsage(tenantId: string): Promise<ExchangeBusinessUsage> {
+    let resolved: { exchangeTenantId: number; peer: ExchangePeer };
+    try {
+      resolved = await this.resolvePeer(tenantId);
+    } catch {
+      return { business: null, usages: [] };
+    }
+    const { exchangeTenantId, peer } = resolved;
+    const [statusResp, billingResp] = await Promise.all([
+      this.exchange.getClientStatus(peer, exchangeTenantId),
+      this.exchange.getClientBilling(peer, exchangeTenantId),
+    ]);
+    const business =
+      (statusResp?.data?.original as Record<string, unknown> | undefined) ??
+      null;
+    return { business, usages: this.normaliseUsages(billingResp?.data) };
+  }
+
+  /**
+   * Coerce the `/clientsbilling/show` payload into the month-wise usage array.
+   * The gateway returns the rows either directly on `data` (legacy) or nested
+   * under `data.original`; anything else yields an empty list.
+   * @param data the response's `data` field
+   */
+  private normaliseUsages(data: unknown): ExchangeUsageMonth[] {
+    if (Array.isArray(data)) return data as ExchangeUsageMonth[];
+    const original = (data as { original?: unknown } | null | undefined)
+      ?.original;
+    return Array.isArray(original) ? (original as ExchangeUsageMonth[]) : [];
   }
 
   /**

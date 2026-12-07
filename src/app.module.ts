@@ -100,6 +100,7 @@ import { CommunicationModule } from './modules/communication/communication.modul
 import { MessagingReportModule } from './modules/messaging-report/messaging-report.module';
 import { EmiModule } from './modules/emi/emi.module';
 import { PublicModule } from './modules/public/public.module';
+import { PaymentGatewayModule } from './modules/payment-gateway/payment-gateway.module';
 import { InventoryIntegrationModule } from './modules/inventory-integration/inventory-integration.module';
 import { InventorySettingsModule } from './modules/inventory-settings/inventory-settings.module';
 import { SubscriptionModule } from './modules/subscription/subscription.module';
@@ -230,6 +231,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     PermissionsModule,
     EmiModule,
     PublicModule,
+    PaymentGatewayModule,
     InventoryIntegrationModule,
     InventorySettingsModule,
     SubscriptionModule,

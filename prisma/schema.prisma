@@ -6699,6 +6699,9 @@ enum PaymentMode {
   CARD
   WALLET
   BANK_TRANSFER
+  /// Collected through an online payment gateway (e.g. PayU). Stamped on the
+  /// ledger row the gateway callback funnels in once a transaction is verified.
+  ONLINE
 }
 
 /// Discriminates a payment-ledger entry: an inbound PAYMENT (money collected)
@@ -6723,6 +6726,35 @@ enum TransactionType {
   APPOINTMENT
   ORDER
   BILL
+}
+
+/// Online payment-gateway provider backing a `PaymentGatewayTransaction`. The
+/// integration is provider-agnostic (one adapter per value); PayU is the first
+/// (and, in production, the live EzHealthTrack) provider. Add a value here when
+/// a new adapter is wired.
+enum PaymentGatewayProvider {
+  PAYU
+}
+
+/// Lifecycle of an online gateway payment. An online payment is asynchronous:
+/// INITIATED (record created, redirect handed to the payer) → PENDING (payer at
+/// the gateway) → SUCCESS / FAILED / CANCELLED (resolved by the verified
+/// callback). Only a SUCCESS funnels a row into the clean `PaymentDetails` ledger.
+enum PaymentGatewayTxnStatus {
+  INITIATED
+  PENDING
+  SUCCESS
+  FAILED
+  CANCELLED
+}
+
+/// Which surface started the gateway payment — used for reporting and to pick the
+/// right return URLs. PUBLIC = the unauthenticated QR bill page; STAFF = a
+/// logged-in user collecting online; PATIENT_PORTAL = the patient's own portal.
+enum PaymentGatewayContext {
+  PUBLIC
+  STAFF
+  PATIENT_PORTAL
 }
 
 /// B2B client billing type on an order.
@@ -8628,6 +8660,75 @@ model PaymentDetails {
   @@index([deletedAt])
   @@index([revertedAt])
   @@map("payment_details")
+}
+
+/// Async staging + audit record for an ONLINE payment-gateway transaction (the
+/// Prisma analog of EzHealthTrack's `PaymentHistory`/`PaymentLogs`). A gateway
+/// payment cannot be written straight to the clean `PaymentDetails` ledger
+/// because it resolves out-of-band: this row is created `INITIATED` when the
+/// payer is handed off to the gateway, carries the request hash + raw callback
+/// for dispute/audit, and on a VERIFIED success is funnelled into a real
+/// `PaymentDetails` row (linked via `paymentDetailsId`) through the existing
+/// `PaymentDetailsService` — so the overpayment guard, status recompute and
+/// `payment.received` acknowledgement are all reused and the ledger stays clean.
+///
+/// Tenant-scoped + branch-level (RLS policy in `prisma/rls.sql`). `orderId` is a
+/// logical reference (no FK — same convention as `PaymentDetails.collectedBy` /
+/// `OrderSample.collectedBy`), so the bill being paid is not coupled by a cascade.
+model PaymentGatewayTransaction {
+  id       String  @id @default(uuid())
+  tenantId String  @map("tenant_id")
+  branchId String? @map("branch_id")
+
+  /// The order (bill) this payment settles. Logical ref — no FK.
+  orderId String @map("order_id")
+
+  provider PaymentGatewayProvider
+  context  PaymentGatewayContext   @default(PUBLIC)
+  status   PaymentGatewayTxnStatus @default(INITIATED)
+
+  /// Amount (rupees, up to 2 decimal places) handed to the gateway. The verified
+  /// callback's amount is checked against this before any ledger write.
+  amount Decimal @map("amount") @db.Decimal(12, 2)
+
+  /// Our own merchant transaction id (the gateway `txnid`). Globally unique — it
+  /// is the idempotency key for the callback (a duplicate callback for a SUCCESS
+  /// row is a no-op) and part of the signed request/response hash.
+  merchantTxnId String @map("merchant_txn_id")
+
+  /// The gateway's own payment id (PayU `mihpayid`) and bank/reference, captured
+  /// from the callback. Null until resolved.
+  providerPaymentId String? @map("provider_payment_id")
+  providerReference String? @map("provider_reference")
+
+  /// SHA-512 request hash we generated at initiation (audit only).
+  requestHash String? @map("request_hash")
+
+  /// Raw provider callback payload, stored verbatim for audit / dispute handling.
+  responseRaw Json? @map("response_raw")
+
+  /// The `PaymentDetails` row created when this transaction succeeded — the link
+  /// between the gateway audit trail and the clean money ledger. Null until SUCCESS.
+  paymentDetailsId String? @map("payment_details_id")
+
+  /// Human-readable failure/cancel reason from the gateway, when not successful.
+  failureReason String? @map("failure_reason")
+
+  /// Acting staff `Person.id` for a STAFF-context initiation; null for public /
+  /// patient-portal payments (no staff actor). Logical ref, no FK.
+  initiatedBy String? @map("initiated_by")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([tenantId])
+  @@index([branchId])
+  @@index([orderId])
+  @@index([status])
+  @@index([merchantTxnId])
+  @@index([deletedAt])
+  @@map("payment_gateway_transactions")
 }
 
 // ── Appointment Status Tracking ─────────────────────────────────────────────────

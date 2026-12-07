@@ -528,6 +528,8 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>POST /siteadmin/tenants/:id/register-exchange</td><td>SiteAdmin JWT</td><td><b>required</b> <code>business:create</code> · OPERATIONS_ADMIN+</td></tr>
   <tr><td>GET /siteadmin/tenants/:id/exchange-status</td><td>SiteAdmin JWT</td><td><b>required</b> <code>business:read</code> · OPERATIONS_ADMIN+</td></tr>
   <tr><td>GET /siteadmin/tenants/:id/exchange-usage</td><td>SiteAdmin JWT</td><td><b>required</b> <code>business:read</code> · OPERATIONS_ADMIN+</td></tr>
+  <tr><td>GET /exchange/usage</td><td>Business JWT</td><td>Business Admin → Exchange Usage screen — the caller's Exchange client record + month-wise SMS/Email/WhatsApp usage (<code>{ business, usages }</code>), proxied from <code>GET /clients/show</code> + <code>GET /clientsbilling/show</code>; tenant from JWT (no body id). Degrades to <code>{ business: null, usages: [] }</code> (200) when unregistered/unreachable</td></tr>
+  <tr><td>GET /subscription/bills/:billId/payment-url?redirect=…</td><td>Business JWT</td><td>Business Admin → Subscription "Make Payment" — returns <code>{ url }</code> to the subscription server's hosted PayU checkout (<code>{SUBSCRIPTION_API_URL}/payment/:billId?redirect=…</code>); the FE navigates there, the subscription server runs PayU + records the payment, then returns the browser to <code>redirect</code> (validated against <code>FRONTEND_URL</code>). Kalnostics never handles PayU for bills</td></tr>
   <tr><td>POST /siteadmin/lab-tests</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ (global template)</td></tr>
   <tr><td>GET /siteadmin/lab-tests</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ (global templates)</td></tr>
   <tr><td>GET /siteadmin/lab-tests/:id</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ (global template)</td></tr>
@@ -3866,6 +3868,66 @@ provider's delivery status. The data is read live from the external <b>Exchange<
   status as held; <code>smsParts</code> SMS only; <code>template</code> = the log's event label (gateway name only when it has none). Rows with no
   gateway message come back <code>source: "local"</code> with the queue status (Pending / Retry / Success / Error / Cancelled), null
   delivery/parts and the log's timestamps. Unknown or other-tenant ids are left out. Read-only.</p>
+</div>
+
+<h2 id="payment-gateway">Payment Gateway <span style="font-size:13px;color:var(--muted)">(online payments — PayU, provider-agnostic)</span></h2>
+<p>Centralised online payment gateway, a faithful port of the legacy EzHealthTrack PayU flow. The lifecycle is
+<b>initiate → (payer at PayU) → verified callback → funnel into the ledger</b>: a <code>PaymentGatewayTransaction</code>
+staging/audit row is created on initiate, and on a hash-verified success a real <code>PaymentDetails</code> row is written
+through <code>PaymentDetailsService.recordGatewayPayment</code> (reusing the overpayment guard, status recompute and the
+<code>payment.received</code> acknowledgement). Provider-agnostic: PayU is the first adapter.</p>
+<ul>
+  <li><b>Config (OFF by default):</b> <code>PAYMENT_GATEWAY_ENABLED=true</code>, <code>PUBLIC_API_BASE_URL</code> (the callback
+  target, incl. <code>/api/v1</code>), <code>PAYU_MERCHANT_KEY</code>, <code>PAYU_MERCHANT_SALT</code>,
+  <code>PAYU_MODE=sandbox|production</code>. When off/unconfigured, initiate returns <code>503 PAYMENT_GATEWAY_DISABLED</code> /
+  <code>PAYMENT_GATEWAY_NOT_CONFIGURED</code> and the public order page's <code>actions.isPayable</code> is <code>false</code>.</li>
+  <li><b>Security:</b> the callback verifies PayU's SHA-512 response hash before trusting anything; tenant/branch/order come from
+  the hash-protected <code>udf</code> fields, never a raw body field. A bad hash → no ledger write. Idempotent on repeat callbacks.</li>
+</ul>
+<p>Bruno: <code>bruno/84 Payment Gateway</code>.</p>
+
+<div class="ep" id="payment-gateway-initiate-staff">
+  <div><span class="m post">POST</span><span class="path">/api/v1/payment-gateway/initiate</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Staff-initiated "pay by link". Body <code>{ orderId, provider: "PAYU", amount? }</code> — tenant/actor from the JWT;
+  <code>amount</code> defaults to the full outstanding balance and is validated against the pending balance.</p>
+  <pre>{ "success": true, "data": { "merchantTxnId": "kn…", "provider": "PAYU",
+  "redirect": { "method": "POST", "action": "https://secure.payu.in/_payment", "fields": { "key": "…", "txnid": "…", "hash": "…", … } } } }</pre>
+  <p>The frontend builds a hidden form from <code>redirect.fields</code> and submits it to <code>redirect.action</code>.
+  Errors: <code>503 PAYMENT_GATEWAY_DISABLED</code>/<code>_NOT_CONFIGURED</code>, <code>422 PAYMENT_GATEWAY_NOTHING_TO_PAY</code>.</p>
+</div>
+
+<div class="ep" id="payment-gateway-status-staff">
+  <div><span class="m get">GET</span><span class="path">/api/v1/payment-gateway/transactions/:merchantTxnId/status</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Transaction status in the caller's tenant: <code>{ merchantTxnId, provider, status, amount, orderId, providerPaymentId,
+  providerReference, failureReason }</code>. <code>status ∈ INITIATED|PENDING|SUCCESS|FAILED|CANCELLED</code>.
+  <code>404 GATEWAY_TRANSACTION_NOT_FOUND</code> when unknown.</p>
+</div>
+
+<div class="ep" id="payment-gateway-initiate-public">
+  <div><span class="m post">POST</span><span class="path">/api/v1/public/payments/:provider/initiate/:tenantId/:branchId/:orderId</span></div>
+  <div class="tags"><span class="tag pub">public</span><span class="tag">rate-limited 20/60s</span></div>
+  <p>Unauthenticated "Pay Online" from the QR bill page. <code>:provider</code> is <code>PAYU</code>. Re-validates the full
+  tenant → branch → order chain (generic <code>404</code> on any mismatch) and collects the full outstanding balance. Response is the
+  same <code>{ merchantTxnId, provider, redirect }</code> shape as the staff initiate.</p>
+</div>
+
+<div class="ep" id="payment-gateway-callback">
+  <div><span class="m post">POST</span><span class="path">/api/v1/public/payments/:provider/callback</span></div>
+  <div class="tags"><span class="tag pub">public</span><span class="tag">called by PayU</span></div>
+  <p>The gateway POSTs the signed result here (form-urlencoded) — both <code>surl</code> and <code>furl</code> point at it. The server
+  verifies the SHA-512 response hash, resolves the transaction from the hash-protected <code>udf1..udf4</code>
+  (tenant/branch/order/context), funnels the ledger row on <code>status=success</code>, then <b>303-redirects</b> the browser to
+  <code>${FRONTEND_URL}/payment/result?txn=…&amp;status=…</code>. An amount mismatch or bad hash marks the txn failed and redirects to
+  the failure page without any ledger write.</p>
+</div>
+
+<div class="ep" id="payment-gateway-status-public">
+  <div><span class="m get">GET</span><span class="path">/api/v1/public/payments/:provider/status/:tenantId/:merchantTxnId</span></div>
+  <div class="tags"><span class="tag pub">public</span><span class="tag">rate-limited 20/60s</span></div>
+  <p>Poll a transaction's status from the public <code>/payment/result</code> page (tenant from the URL). Same projection as the staff
+  status endpoint. <code>404 GATEWAY_TRANSACTION_NOT_FOUND</code> when unknown for this tenant.</p>
 </div>
 
 <h2 id="order-envelope-print">Order Envelope Print <span style="font-size:13px;color:var(--muted)">(Order Console → Envelope Print)</span></h2>

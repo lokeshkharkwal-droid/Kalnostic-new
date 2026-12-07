@@ -83,7 +83,7 @@ describe('CommunicationService.summarize — channel cards', () => {
       where: { tenantId: 't-1', deletedAt: null },
       _count: { _all: true },
     });
-    const args = (groupBy.mock.calls as [Record<string, unknown>][])[0][0];
+    const args = (groupBy.mock.calls as [Record<string, unknown>][])[0]![0];
     expect(args).not.toHaveProperty('take');
     expect(args).not.toHaveProperty('skip');
   });
@@ -149,7 +149,7 @@ describe('CommunicationService.findAllForTenant — server-side log table', () =
   });
 
   const lastArgs = () =>
-    (findMany.mock.calls as [{ where: object; orderBy: unknown }][])[0][0];
+    (findMany.mock.calls as [{ where: object; orderBy: unknown }][])[0]![0];
   const lastWhere = () => lastArgs().where as Record<string, unknown>;
 
   it('pages in the database and returns the full total (beyond 100)', async () => {

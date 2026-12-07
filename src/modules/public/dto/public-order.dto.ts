@@ -66,6 +66,10 @@ export interface PublicOrderView {
      * order breakdown and the report download.
      */
     isReferralPanelOrder: boolean;
+    /** Names only (no ids/contacts); each null when the order has none. */
+    internalReferralName: string | null;
+    externalReferralName: string | null;
+    referringPanelName: string | null;
     /** One-line lab/branch address (nullable). */
     branchAddress: string | null;
   };
@@ -140,5 +144,11 @@ export interface PublicOrderView {
     isBillPrintable: boolean;
     /** At least one report is published (and printable). */
     isReportPrintable: boolean;
+    /**
+     * The "Pay Online" action is available: there is an outstanding balance AND
+     * the online payment gateway is enabled + configured. Resolved server-side so
+     * the frontend never hardcodes the gateway-availability rule.
+     */
+    isPayable: boolean;
   };
 }

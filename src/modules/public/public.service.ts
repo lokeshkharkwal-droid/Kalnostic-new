@@ -13,6 +13,7 @@ import { OrderService } from '../order/order.service';
 import { LabReportService } from '../lab-report/lab-report.service';
 import { PdfReportTemplateService } from '../pdf-report-template/pdf-report-template.service';
 import { PdfTemplateConfigService } from '../pdf-report-template/pdf-template-config.service';
+import { PaymentGatewayService } from '../payment-gateway/payment-gateway.service';
 import { PdfReportTemplateType } from '../pdf-report-template/constants/pdf-report-template-types.constant';
 import {
   OrderWithRelations,
@@ -108,6 +109,7 @@ export class PublicService {
     private readonly labReportService: LabReportService,
     private readonly pdfReportTemplateService: PdfReportTemplateService,
     private readonly pdfTemplateConfigService: PdfTemplateConfigService,
+    private readonly paymentGatewayService: PaymentGatewayService,
   ) {}
 
   /**
@@ -256,6 +258,7 @@ export class PublicService {
       patientPhotoUrl,
       qr,
       locale,
+      this.paymentGatewayService.isOnlinePaymentAvailable(),
       lineTestNames,
     );
   }
@@ -448,6 +451,7 @@ export class PublicService {
       dateFormat: string;
       timeFormat: string;
     },
+    isOnlinePaymentAvailable: boolean,
     lineTestNames: LineTestNames,
   ): PublicOrderView {
     const p = order.patient;
@@ -462,6 +466,19 @@ export class PublicService {
           .join(' ')
           .trim() || null
       : null;
+
+    const clean = (v: string | null | undefined): string | null =>
+      v && v.trim().length > 0 ? v.trim() : null;
+    const internalReferralName = order.internalReferral
+      ? clean(order.internalReferral.fullName) ??
+        clean(
+          [order.internalReferral.firstName, order.internalReferral.lastName]
+            .filter((x) => x && x.trim().length > 0)
+            .join(' '),
+        )
+      : null;
+    const externalReferralName = clean(order.externalReferral?.name);
+    const referringPanelName = clean(order.referralPanel?.name);
 
     const items = order.items.map((it) => {
       // "TAT Maximum" comes from whichever catalogue entry backs the line (test
@@ -517,6 +534,9 @@ export class PublicService {
         orderTime: order.orderTime ?? null,
         status: this.deriveOrderStatus(order),
         doctorName,
+        internalReferralName,
+        externalReferralName,
+        referringPanelName,
         branchName: branch.name,
         isReferralPanelOrder: Boolean(
           order.referralPanelId ?? order.referralPanel,
@@ -548,6 +568,7 @@ export class PublicService {
       actions: {
         isBillPrintable: qr.billPrintablePaymentStatuses.includes(status),
         isReportPrintable: hasPublishedReports,
+        isPayable: outstanding > 0 && isOnlinePaymentAvailable,
       },
     };
   }
