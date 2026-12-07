@@ -1008,3 +1008,305 @@ describe('PatientPortalService.getHome: edge cases', () => {
     });
   });
 });
+
+describe('PatientPortalService.getProfile', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    // 15 Nov 2026, 15:30 in India (10:00 UTC).
+    jest.setSystemTime(new Date('2026-11-15T10:00:00.000Z'));
+  });
+  afterEach(() => jest.useRealTimers());
+
+  interface ProfilePerson {
+    dateOfBirth: Date | null;
+    gender: string | null;
+    phone: string | null;
+    photoUrl?: string | null;
+  }
+  interface ProfileRow {
+    dateOfBirth?: Date | null;
+    age?: number | null;
+    ageType?: string | null;
+    gender?: string | null;
+    mobile?: string | null;
+    photoUrl?: string | null;
+    updatedAt?: Date;
+  }
+
+  const blankPerson: ProfilePerson = {
+    dateOfBirth: null,
+    gender: null,
+    phone: null,
+  };
+
+  /** A service whose person and per-business own patient rows are the given ones. */
+  function buildProfile(
+    person: ProfilePerson | null,
+    rowsByTenant: Record<string, ProfileRow[]> = {},
+  ) {
+    const ids = Object.keys(rowsByTenant);
+    const prisma = {
+      runWithTenant: jest
+        .fn()
+        .mockImplementation((_t: string, work: () => Promise<unknown>) =>
+          work(),
+        ),
+      person: {
+        findFirst: jest
+          .fn()
+          .mockResolvedValue(person ? { photoUrl: null, ...person } : null),
+      },
+      personTenantEnrollment: {
+        findMany: jest
+          .fn()
+          .mockResolvedValue(ids.map((tenantId) => ({ tenantId }))),
+      },
+      tenant: {
+        findMany: jest
+          .fn()
+          .mockResolvedValue(ids.map((id) => ({ id, name: id }))),
+      },
+      patient: {
+        findMany: jest.fn().mockImplementation((args: unknown) => {
+          const tenantId = (args as { where: { tenantId: string } }).where
+            .tenantId;
+          return Promise.resolve(
+            (rowsByTenant[tenantId] ?? []).map((r) => ({
+              tenantId,
+              dateOfBirth: null,
+              age: null,
+              ageType: null,
+              gender: null,
+              mobile: null,
+              photoUrl: null,
+              updatedAt: new Date('2026-11-01T00:00:00.000Z'),
+              ...r,
+            })),
+          );
+        }),
+      },
+    };
+    const tenantService = {
+      getLocale: jest.fn().mockResolvedValue({ timezone: 'Asia/Kolkata' }),
+    };
+    const service = new PatientPortalService(
+      prisma as unknown as PrismaService,
+      {} as PatientScopeService,
+      tenantService as unknown as TenantService,
+      {} as AppointmentSettingsService,
+    );
+    return { service, prisma };
+  }
+
+  it('throws NotFound when the person no longer exists', async () => {
+    const { service } = buildProfile(null);
+    await expect(service.getProfile(PERSON)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+  });
+
+  it('returns the raw values of the patient record, the login phone as the mobile', async () => {
+    const { service } = buildProfile(
+      {
+        dateOfBirth: new Date('1990-01-01T00:00:00.000Z'),
+        gender: 'FEMALE',
+        phone: '9887762662',
+      },
+      {
+        [ALPHA]: [
+          {
+            dateOfBirth: new Date('2000-11-25T00:00:00.000Z'),
+            age: 26,
+            ageType: 'YEARS',
+            gender: 'MALE',
+            mobile: '99887762662',
+          },
+        ],
+      },
+    );
+    expect(await service.getProfile(PERSON)).toEqual({
+      age: 26,
+      ageType: 'YEARS',
+      dateOfBirth: '2000-11-25',
+      gender: 'MALE',
+      mobile: '9887762662',
+      photoUrl: null,
+    });
+  });
+
+  it('falls back to the person, field by field, when the patient record lacks a value', async () => {
+    const { service } = buildProfile(
+      {
+        dateOfBirth: new Date('1985-11-12T00:00:00.000Z'),
+        gender: 'FEMALE',
+        phone: null,
+      },
+      { [ALPHA]: [{ age: 41, ageType: 'YEARS', mobile: '9876503333' }] },
+    );
+    expect(await service.getProfile(PERSON)).toEqual({
+      age: 41,
+      ageType: 'YEARS',
+      dateOfBirth: '1985-11-12',
+      gender: 'FEMALE',
+      mobile: '9876503333',
+      photoUrl: null,
+    });
+  });
+
+  it('keeps the unit the lab chose (months, days)', async () => {
+    const { service } = buildProfile(blankPerson, {
+      [ALPHA]: [{ age: 6, ageType: 'MONTHS' }],
+    });
+    expect(await service.getProfile(PERSON)).toMatchObject({
+      age: 6,
+      ageType: 'MONTHS',
+    });
+  });
+
+  it('takes the most recently updated record across businesses', async () => {
+    const { service } = buildProfile(blankPerson, {
+      [ALPHA]: [
+        {
+          age: 30,
+          ageType: 'YEARS',
+          gender: 'MALE',
+          mobile: '9000000001',
+          updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+        },
+      ],
+      [BETA]: [
+        {
+          age: 31,
+          ageType: 'YEARS',
+          gender: 'FEMALE',
+          mobile: '9000000002',
+          updatedAt: new Date('2026-10-01T00:00:00.000Z'),
+        },
+      ],
+    });
+    expect(await service.getProfile(PERSON)).toEqual({
+      age: 31,
+      ageType: 'YEARS',
+      dateOfBirth: null,
+      gender: 'FEMALE',
+      mobile: '9000000002',
+      photoUrl: null,
+    });
+  });
+
+  it('a newer record without an age does not hide an older recorded age', async () => {
+    const { service } = buildProfile(blankPerson, {
+      [ALPHA]: [
+        {
+          age: 47,
+          ageType: 'YEARS',
+          updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+        },
+      ],
+      [BETA]: [{ updatedAt: new Date('2026-10-01T00:00:00.000Z') }],
+    });
+    expect(await service.getProfile(PERSON)).toMatchObject({
+      age: 47,
+      ageType: 'YEARS',
+    });
+  });
+
+  it('a blank phone is treated as missing and the lab mobile is used', async () => {
+    const { service } = buildProfile(
+      { ...blankPerson, phone: '   ' },
+      { [ALPHA]: [{ mobile: ' 9876500000 ' }] },
+    );
+    expect((await service.getProfile(PERSON)).mobile).toBe('9876500000');
+  });
+
+  it('returns null for everything that is not known', async () => {
+    const { service } = buildProfile(blankPerson, { [ALPHA]: [{}] });
+    expect(await service.getProfile(PERSON)).toEqual({
+      age: null,
+      ageType: null,
+      dateOfBirth: null,
+      gender: null,
+      mobile: null,
+      photoUrl: null,
+    });
+  });
+
+  it('a person with no patient record anywhere still gets what the person holds', async () => {
+    const { service, prisma } = buildProfile({
+      dateOfBirth: new Date('2000-11-25T00:00:00.000Z'),
+      gender: 'PREFER_NOT_TO_SAY',
+      phone: '9000094005',
+    });
+    expect(await service.getProfile(PERSON)).toEqual({
+      age: null,
+      ageType: null,
+      dateOfBirth: '2000-11-25',
+      gender: 'PREFER_NOT_TO_SAY',
+      mobile: '9000094005',
+      photoUrl: null,
+    });
+    expect(prisma.patient.findMany).not.toHaveBeenCalled();
+  });
+
+  describe('photoUrl (the avatar circle)', () => {
+    const PHOTO_A = 'https://cdn.example/a.jpg';
+    const PHOTO_B = 'https://cdn.example/b.jpg';
+
+    it("uses the lab record's photo before the person's", async () => {
+      const { service } = buildProfile(
+        { ...blankPerson, photoUrl: PHOTO_B },
+        { [ALPHA]: [{ photoUrl: PHOTO_A }] },
+      );
+      expect((await service.getProfile(PERSON)).photoUrl).toBe(PHOTO_A);
+    });
+
+    it("falls back to the person's photo when no record has one", async () => {
+      const { service } = buildProfile(
+        { ...blankPerson, photoUrl: PHOTO_B },
+        { [ALPHA]: [{}] },
+      );
+      expect((await service.getProfile(PERSON)).photoUrl).toBe(PHOTO_B);
+    });
+
+    it('takes the newest record that has a photo, and treats a blank one as missing', async () => {
+      const { service } = buildProfile(blankPerson, {
+        [ALPHA]: [
+          {
+            photoUrl: PHOTO_A,
+            updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+          },
+        ],
+        [BETA]: [
+          { photoUrl: '   ', updatedAt: new Date('2026-10-01T00:00:00.000Z') },
+        ],
+      });
+      expect((await service.getProfile(PERSON)).photoUrl).toBe(PHOTO_A);
+    });
+
+    it('is null when there is no photo anywhere', async () => {
+      const { service } = buildProfile(blankPerson, { [ALPHA]: [{}] });
+      expect((await service.getProfile(PERSON)).photoUrl).toBeNull();
+    });
+  });
+
+  it("reads each business's records inside that business's tenant context, own non-draft rows only", async () => {
+    const { service, prisma } = buildProfile(blankPerson, {
+      [ALPHA]: [{}],
+      [BETA]: [{}],
+    });
+    await service.getProfile(PERSON);
+    expect(prisma.runWithTenant).toHaveBeenCalledWith(
+      ALPHA,
+      expect.any(Function),
+    );
+    expect(prisma.runWithTenant).toHaveBeenCalledWith(
+      BETA,
+      expect.any(Function),
+    );
+    expect(at(prisma.patient.findMany, 'where.personId')).toBe(PERSON);
+    expect(at(prisma.patient.findMany, 'where.deletedAt')).toBeNull();
+    expect(at(prisma.patient.findMany, 'where.status')).toEqual({
+      not: 'DRAFT',
+    });
+  });
+});

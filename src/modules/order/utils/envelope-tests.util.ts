@@ -171,12 +171,71 @@ function joinDistinct(values: string[]): string {
 export function envelopeTestVariables(
   rows: EnvelopeTestRow[],
 ): Record<string, string> {
+  const panels = envelopePanelGroups(rows);
   return {
     lab_test_name: joinDistinct(rows.map((r) => r.testName)),
     lab_test_display_name: joinDistinct(rows.map((r) => r.displayName)),
     lab_test_aka_name: joinDistinct(rows.map((r) => r.akaName)),
     lab_panel_name: joinDistinct(rows.map((r) => r.panelName)),
+    lab_panel_tests: panels.map(panelLine).join('; '),
+    lab_panel_test_names: joinDistinct(panels.flatMap((p) => p.testNames)),
   };
+}
+
+/** One selected panel with the names of its selected member tests. */
+interface EnvelopePanelGroup {
+  panelName: string;
+  testNames: string[];
+}
+
+/**
+ * The selected rows grouped by the panel they were ordered through (one group
+ * per panel order item, in row order), each with its selected member tests'
+ * names without repeats. Standalone tests and direct lines belong to no panel
+ * and are left out. A panel whose members are unknown has no test names.
+ */
+function envelopePanelGroups(rows: EnvelopeTestRow[]): EnvelopePanelGroup[] {
+  const groups = new Map<string, EnvelopePanelGroup>();
+  for (const r of rows) {
+    if (!r.panelName) continue;
+    let group = groups.get(r.orderItemId);
+    if (!group) {
+      group = { panelName: r.panelName, testNames: [] };
+      groups.set(r.orderItemId, group);
+    }
+    // A member-less panel's single row carries the panel's own name, not a test.
+    if (
+      r.branchLabTestId &&
+      r.testName &&
+      !group.testNames.includes(r.testName)
+    ) {
+      group.testNames.push(r.testName);
+    }
+  }
+  return [...groups.values()];
+}
+
+/** "Panel Name : Test1, Test2" — just the panel name when it has no member tests. */
+function panelLine(group: EnvelopePanelGroup): string {
+  return group.testNames.length > 0
+    ? `${group.panelName} : ${group.testNames.join(', ')}`
+    : group.panelName;
+}
+
+/**
+ * One `sections.panels` row per selected panel, for `{{#each panels}}`:
+ * `sr_no`, `lab_panel_name`, `lab_panel_test_names` ("Test1, Test2") and
+ * `lab_panel_tests` ("Panel Name : Test1, Test2").
+ */
+export function envelopePanelSectionRows(
+  rows: EnvelopeTestRow[],
+): Array<Record<string, unknown>> {
+  return envelopePanelGroups(rows).map((group, i) => ({
+    sr_no: i + 1,
+    lab_panel_name: group.panelName,
+    lab_panel_test_names: group.testNames.join(', '),
+    lab_panel_tests: panelLine(group),
+  }));
 }
 
 /** One `sections.tests` row per selected test, for `{{#each tests}}`. */

@@ -16,7 +16,9 @@ import type {
   PatientPortalReport,
 } from './entities/patient-home.entity';
 import type { PatientViewablePatientInBusiness } from './entities/patient-lab-order.entity';
+import type { PatientPortalProfile } from './entities/patient-profile.entity';
 import { PatientScopeService } from './patient-scope.service';
+import { firstNonBlank } from './patient-portal.util';
 import { composePatientName } from './utils/compose-patient-name.util';
 import {
   appointmentBaseWhere,
@@ -198,6 +200,78 @@ export class PatientPortalService {
       nextAppointment,
       reportsReady,
       recentMessages: [],
+    };
+  }
+
+  /**
+   * The raw age, gender and mobile number shown under the patient's name in the
+   * portal sidebar. The screen formats them exactly like the staff Patient
+   * Detail header ("26 Y / Male  9876543210"), so the values come in the same
+   * order that page reads them: the person's own patient record (the most
+   * recently updated one across the businesses they belong to) first, the
+   * platform `Person` as the fallback. The mobile is the exception: the login
+   * number (`Person.phone`) first, then the lab's record (user decision). Each
+   * value is `null` when nothing is known. `photoUrl` feeds the avatar circle.
+   * @param personId the authenticated platform person (from the patient JWT)
+   * @throws NotFoundException when the person no longer exists
+   */
+  async getProfile(personId: string): Promise<PatientPortalProfile> {
+    const person = await this.prisma.person.findFirst({
+      where: { id: personId, deletedAt: null },
+      select: { dateOfBirth: true, gender: true, phone: true, photoUrl: true },
+    });
+    if (!person) {
+      throw new NotFoundException('Patient', personId);
+    }
+
+    const tenants = await this.getEnrolledTenants(personId);
+    const rows = (
+      await Promise.all(
+        tenants.map((t) =>
+          this.prisma.runWithTenant(t.tenantId, () =>
+            this.prisma.patient.findMany({
+              where: {
+                tenantId: t.tenantId,
+                personId,
+                deletedAt: null,
+                status: { not: PatientStatus.DRAFT },
+              },
+              select: {
+                dateOfBirth: true,
+                age: true,
+                ageType: true,
+                gender: true,
+                mobile: true,
+                photoUrl: true,
+                updatedAt: true,
+              },
+            }),
+          ),
+        ),
+      )
+    )
+      .flat()
+      .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
+
+    const withAge = rows.find((r) => r.age !== null);
+    const dateOfBirth =
+      rows.find((r) => r.dateOfBirth)?.dateOfBirth ?? person.dateOfBirth;
+
+    return {
+      age: withAge?.age ?? null,
+      ageType: withAge?.ageType ?? null,
+      // Date-only column (UTC midnight) → "YYYY-MM-DD", never shifted a day.
+      dateOfBirth: dateOfBirth ? dateOfBirth.toISOString().slice(0, 10) : null,
+      gender: rows.find((r) => r.gender)?.gender ?? person.gender ?? null,
+      mobile:
+        firstNonBlank(person.phone, ...rows.map((r) => r.mobile))?.trim() ??
+        null,
+      // Staff registration stores the photo on the lab's patient record.
+      photoUrl:
+        firstNonBlank(
+          ...rows.map((r) => r.photoUrl),
+          person.photoUrl,
+        )?.trim() ?? null,
     };
   }
 
