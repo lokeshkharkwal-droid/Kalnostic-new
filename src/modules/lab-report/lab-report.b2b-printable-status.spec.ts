@@ -11,8 +11,8 @@ import {
 } from './exceptions/lab-report.exceptions';
 
 /**
- * A B2B Referral Panel prints / downloads only finished reports (Approved or
- * Published). Every other session — the lab's own staff — is untouched and can
+ * A B2B Referral Panel prints / downloads only finished or released reports
+ * (Provisional, Approved or Published). Every other session — the lab's own staff — is untouched and can
  * still print unfinished reports as "Result pending".
  */
 describe('B2B panel — only Approved / Published reports can be printed', () => {
@@ -22,9 +22,13 @@ describe('B2B panel — only Approved / Published reports can be printed', () =>
     tenantContext.run({ tenantId: 't1' }, fn);
 
   describe('the printable statuses', () => {
-    it('are exactly Approved and Published', () => {
+    it('are exactly Provisional, Approved and Published', () => {
       expect([...B2B_PRINTABLE_REPORT_STATUSES].sort()).toEqual(
-        [LabReportStatus.APPROVED, LabReportStatus.PUBLISHED].sort(),
+        [
+          LabReportStatus.PROVISIONAL,
+          LabReportStatus.APPROVED,
+          LabReportStatus.PUBLISHED,
+        ].sort(),
       );
     });
   });
@@ -36,7 +40,12 @@ describe('B2B panel — only Approved / Published reports can be printed', () =>
         Promise.resolve(applyB2bPrintableReportScope(where, 'panel-A')),
       );
       expect(where.AND).toEqual([
-        { status: { in: ['APPROVED', 'PUBLISHED'] } },
+        {
+          OR: [
+            { status: { in: ['PROVISIONAL', 'APPROVED', 'PUBLISHED'] } },
+            { lastReleasedVersionId: { not: null } },
+          ],
+        },
       ]);
     });
 
@@ -47,14 +56,24 @@ describe('B2B panel — only Approved / Published reports can be printed', () =>
       applyB2bPrintableReportScope(withArray, 'panel-A');
       expect(withArray.AND).toEqual([
         { branchId: 'b1' },
-        { status: { in: ['APPROVED', 'PUBLISHED'] } },
+        {
+          OR: [
+            { status: { in: ['PROVISIONAL', 'APPROVED', 'PUBLISHED'] } },
+            { lastReleasedVersionId: { not: null } },
+          ],
+        },
       ]);
 
       const withObject: Record<string, unknown> = { AND: { branchId: 'b1' } };
       applyB2bPrintableReportScope(withObject, 'panel-A');
       expect(withObject.AND).toEqual([
         { branchId: 'b1' },
-        { status: { in: ['APPROVED', 'PUBLISHED'] } },
+        {
+          OR: [
+            { status: { in: ['PROVISIONAL', 'APPROVED', 'PUBLISHED'] } },
+            { lastReleasedVersionId: { not: null } },
+          ],
+        },
       ]);
     });
 
@@ -85,13 +104,22 @@ describe('B2B panel — only Approved / Published reports can be printed', () =>
 
     beforeEach(() => jest.resetAllMocks());
 
-    it.each([LabReportStatus.APPROVED, LabReportStatus.PUBLISHED])(
-      'lets the panel print a %s report',
-      async (status) => {
-        prisma.labReport.findFirst.mockResolvedValue({ status });
-        await expect(asPanel(() => gate('r1'))).resolves.toBeUndefined();
-      },
-    );
+    it.each([
+      LabReportStatus.PROVISIONAL,
+      LabReportStatus.APPROVED,
+      LabReportStatus.PUBLISHED,
+    ])('lets the panel print a %s report', async (status) => {
+      prisma.labReport.findFirst.mockResolvedValue({ status });
+      await expect(asPanel(() => gate('r1'))).resolves.toBeUndefined();
+    });
+
+    it('lets the panel print a report whose working copy went back to Saved but still has a live released Provisional version (CR-04)', async () => {
+      prisma.labReport.findFirst.mockResolvedValue({
+        status: LabReportStatus.SAVED,
+        lastReleasedVersionId: 'v1',
+      });
+      await expect(asPanel(() => gate('r1'))).resolves.toBeUndefined();
+    });
 
     it.each([
       LabReportStatus.PENDING,
@@ -161,7 +189,7 @@ describe('B2B panel — only Approved / Published reports can be printed', () =>
       );
       const where = prisma.labReport.findMany.mock.calls[0]![0].where;
       expect(JSON.stringify(where)).toContain(
-        '"status":{"in":["APPROVED","PUBLISHED"]}',
+        '"status":{"in":["PROVISIONAL","APPROVED","PUBLISHED"]}',
       );
     });
 
@@ -171,7 +199,7 @@ describe('B2B panel — only Approved / Published reports can be printed', () =>
       );
       const where = prisma.labReport.findMany.mock.calls[0]![0].where;
       expect(JSON.stringify(where)).toContain(
-        '"status":{"in":["APPROVED","PUBLISHED"]}',
+        '"status":{"in":["PROVISIONAL","APPROVED","PUBLISHED"]}',
       );
     });
 

@@ -51,4 +51,12 @@ docs {
   no longer be updated (`PATCH /orders/:id`) or cancelled (`PATCH
   /orders/:id/cancel`); both return 409 `ORDER_ALREADY_INVOICED`. Cancelling the
   invoice unlinks it and returns `hasInvoice` to false.
+
+  Also returns `removeBlockedItemIds` (array of `items[].id`): the order lines
+  whose removal the server refuses because a report on them is already released
+  (Result Done, Provisional, Approved, Published or Error Reported; a live
+  provisional copy counts even if Edit Report moved the working copy back to
+  Saved). `PATCH /orders/:id` answers 409 for a payload that drops one of them;
+  the edit form reads this list to lock the remove button up front. Empty when
+  every line can still be removed.
 }

@@ -112,6 +112,14 @@ export class UpdateLabTestDto {
   @IsOptional()
   isEnableCms?: boolean;
 
+  /**
+   * CR-04: allow a Provisional Report to be released for this test (default off). Business
+   * Admin / SiteAdmin only; copied to branches through the normal import, with no Branch Admin control.
+   */
+  @IsBoolean()
+  @IsOptional()
+  allowProvisionalReport?: boolean;
+
   @IsEnum(ApprovalWorkflow)
   @IsOptional()
   approvalWorkflow?: ApprovalWorkflow;

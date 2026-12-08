@@ -21,10 +21,13 @@ body:json {
 }
 
 docs {
-  Validation Pending → Result Rejected (LABORATORY.docx §2.2, §6.4). `notes`
-  is required (rejection reason, on record).
+  Validation Pending | Provisional → Result Rejected (LABORATORY.docx §2.2, §6.4; CR-04). `notes`
+  is required (rejection reason, on record). Result Done has no Reject.
+
+  A live released Provisional version is marked REJECTED and the pointer cleared (Registration / B2B
+  stop printing it); a Provisional report's frozen print is dropped.
 
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409
-  `INVALID_LAB_REPORT_TRANSITION` if the report isn't Validation Pending. 422
+  `INVALID_LAB_REPORT_TRANSITION` if the report isn't Validation Pending or Provisional. 422
   `LAB_REPORT_NOTES_REQUIRED` if `notes` is omitted/blank.
 }
