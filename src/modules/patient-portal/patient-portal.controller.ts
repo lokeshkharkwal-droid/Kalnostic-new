@@ -33,6 +33,15 @@ export class PatientPortalController {
     return this.patientPortalService.getHome(personId, query.patientId);
   }
 
+  /**
+   * The age, gender and mobile number shown under the patient's name in the
+   * sidebar, for the session's person (each `null` when unknown).
+   */
+  @Get('profile')
+  profile(@CurrentPatient('person_id') personId: string) {
+    return this.patientPortalService.getProfile(personId);
+  }
+
   /** The businesses (labs) this patient belongs to (for the Business filter). */
   @Get('businesses')
   businesses(@CurrentPatient('person_id') personId: string) {

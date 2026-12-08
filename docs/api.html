@@ -3957,7 +3957,11 @@ print.</p>
   <code>referred_by</code> (blank when no referring doctor). Inside <code>{{#each tests}}</code> each row has
   <code>sr_no</code>, <code>lab_test_name</code>, <code>lab_test_display_name</code>, <code>lab_test_aka_name</code>,
   <code>lab_panel_name</code>; outside the loop the same four tags print the selected tests' values comma-joined
-  without repeats or blanks (e.g. <code>{lab_panel_name}</code> → <code>Panel A, Panel B</code>). Missing values print blank.</p>
+  without repeats or blanks (e.g. <code>{lab_panel_name}</code> → <code>Panel A, Panel B</code>). Missing values print blank.
+  Panels: <code>{lab_panel_tests}</code> → <code>Panel A : Test1, Test2; Panel B : Test3</code> (selected tests only,
+  standalone tests left out); inside <code>{{#each panels}}</code> each row has <code>sr_no</code>,
+  <code>lab_panel_name</code>, <code>lab_panel_test_names</code> (<code>Test1, Test2</code>) and
+  <code>lab_panel_tests</code> (<code>Panel A : Test1, Test2</code>).</p>
 </div>
 
 <p style="margin:40px 0 10px;color:var(--muted);font-size:13px">
