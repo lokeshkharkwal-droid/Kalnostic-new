@@ -9,6 +9,7 @@ import {
 } from '../../users/exceptions/users.exceptions';
 import {
   MODULE_PERMISSION_CATALOG,
+  derivedDefaultAllowed,
   roleBaselinePermissions,
 } from '../constants/module-permissions.constant';
 import {
@@ -117,6 +118,11 @@ export class BranchRolePermissionService {
       overrides.map((o) => [o.permissionKey, o.allowed]),
     );
 
+    // A dependency's effective value for a derived default (CR-04 "Release provisional
+    // report"): the branch-role override ?? the role baseline.
+    const effectiveOf = (permissionKey: string): boolean =>
+      overrideMap.get(permissionKey) ?? baseline.has(permissionKey);
+
     return MODULE_PERMISSION_CATALOG.filter((e) =>
       enabledModules.has(e.moduleKey),
     ).map((e) => {
@@ -129,7 +135,10 @@ export class BranchRolePermissionService {
         permissionKey: e.permissionKey,
         label: e.label,
         baseline: base,
-        allowed: overrideMap.get(e.permissionKey) ?? base,
+        allowed:
+          overrideMap.get(e.permissionKey) ??
+          derivedDefaultAllowed(e.permissionKey, effectiveOf, base) ??
+          base,
       };
     });
   }

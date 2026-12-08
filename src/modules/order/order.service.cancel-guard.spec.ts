@@ -1,6 +1,7 @@
 import { LabReportStatus, OrderStatus } from '@prisma/client';
 import { OrderService } from './order.service';
 import { CANCEL_BLOCKING_REPORT_STATUSES } from './utils/cancel-rules.util';
+import { VALIDATED_REPORT_STATUSES } from '../lab-report/utils/validated-report.util';
 import { OrderCancelBlockedByResultException } from './exceptions/order.exceptions';
 
 /**
@@ -61,16 +62,26 @@ describe('OrderService - cancel guard (lab rules)', () => {
     expect(calls.slice(0, 2)).toEqual(['lock', 'reports']);
   });
 
-  it('refuses when a report is Result Done, Approved or Published', async () => {
+  it('refuses when a report is Result Done, Provisional, Approved, Published or Error Reported', async () => {
     tx.labReport.findFirst.mockResolvedValue({ id: 'r1' });
     await expect(guard()).rejects.toBeInstanceOf(
       OrderCancelBlockedByResultException,
     );
     const where = firstWhere(tx.labReport.findFirst);
-    expect((where.status as { in: unknown }).in).toEqual([
-      LabReportStatus.RESULT_DONE,
-      LabReportStatus.APPROVED,
-      LabReportStatus.PUBLISHED,
+    expect(where.OR).toEqual([
+      {
+        status: {
+          in: [
+            LabReportStatus.RESULT_DONE,
+            LabReportStatus.PROVISIONAL,
+            LabReportStatus.APPROVED,
+            LabReportStatus.PUBLISHED,
+            LabReportStatus.ERROR_REPORTED,
+          ],
+        },
+      },
+      // a released Provisional version still out blocks the cancel even when the working copy is back in Saved
+      { lastReleasedVersionId: { not: null } },
     ]);
     // only the order's own live reports, whichever branch holds them
     expect(where.orderItem).toEqual({ orderId: 'o1' });
@@ -90,10 +101,28 @@ describe('OrderService - cancel guard (lab rules)', () => {
     LabReportStatus.PARTIAL_PENDING,
     LabReportStatus.SAVED,
     LabReportStatus.VALIDATION_PENDING,
-    LabReportStatus.ERROR_REPORTED,
     LabReportStatus.RESULT_REJECTED,
   ])('%s does not block a cancel', (status) => {
     expect(CANCEL_BLOCKING_REPORT_STATUSES).not.toContain(status);
+  });
+
+  it.each([
+    LabReportStatus.RESULT_DONE,
+    LabReportStatus.PROVISIONAL,
+    LabReportStatus.APPROVED,
+    LabReportStatus.PUBLISHED,
+    LabReportStatus.ERROR_REPORTED,
+  ])('%s blocks a cancel', (status) => {
+    expect(CANCEL_BLOCKING_REPORT_STATUSES).toContain(status);
+  });
+
+  it('Error Reported blocks the cancel but stays workable for return-to-sender and Repeat (not in the shared validated list)', () => {
+    expect(CANCEL_BLOCKING_REPORT_STATUSES).toContain(
+      LabReportStatus.ERROR_REPORTED,
+    );
+    expect(VALIDATED_REPORT_STATUSES).not.toContain(
+      LabReportStatus.ERROR_REPORTED,
+    );
   });
 
   it('a sample that is out at another branch does NOT block the cancel', async () => {
@@ -234,8 +263,9 @@ describe('OrderService - cancelBlockedReasons (Billings flag)', () => {
 
   it('uses the same blocking statuses as the cancel itself', async () => {
     await reasons(['o1']);
-    expect(
-      (firstWhere(prisma.labReport.findMany).status as { in: unknown }).in,
-    ).toEqual(CANCEL_BLOCKING_REPORT_STATUSES);
+    expect(firstWhere(prisma.labReport.findMany).OR).toEqual([
+      { status: { in: CANCEL_BLOCKING_REPORT_STATUSES } },
+      { lastReleasedVersionId: { not: null } },
+    ]);
   });
 });

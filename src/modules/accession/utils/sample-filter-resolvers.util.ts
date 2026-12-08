@@ -88,7 +88,11 @@ async function orderIdsWithOrderStatus(
             branchLabPanel: { select: { id: true, isBillOnlyTest: true } },
             labReports: {
               where: { deletedAt: null },
-              select: { status: true, memberBranchLabTestId: true },
+              select: {
+                status: true,
+                memberBranchLabTestId: true,
+                lastReleasedVersionId: true,
+              },
             },
           },
         },

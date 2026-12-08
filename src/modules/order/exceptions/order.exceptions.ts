@@ -366,13 +366,15 @@ export class OrderAlreadyInvoicedException extends KaltrosException {
 
 /**
  * 409 — a test of the order already has a validated result (Result Done,
- * Approved or Published), so the order can no longer be cancelled.
+ * Provisional, Approved or Published) or a report marked Error Reported that the lab
+ * has not Re-Run yet, so the order can no longer be cancelled. The code stays
+ * `ORDER_CANCEL_BLOCKED_RESULT_DONE` for the screens that recognise it.
  */
 export class OrderCancelBlockedByResultException extends KaltrosException {
   constructor(id: string) {
     super(
       'ORDER_CANCEL_BLOCKED_RESULT_DONE',
-      'This order cannot be cancelled because at least one test already has its result done',
+      'This order cannot be cancelled because at least one test already has its result done, or its report was marked as an error and the lab has not re-run it yet',
       { id },
       HttpStatus.CONFLICT,
     );

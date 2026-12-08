@@ -1,0 +1,43 @@
+meta {
+  name: 38 Print Provisional Version
+  type: http
+  seq: 38
+}
+
+post {
+  url: {{baseUrl}}/lab-reports/{{labReportId}}/versions/1/print
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {}
+}
+
+tests {
+  test("200 or 201 with a PDF", function () {
+    expect(res.getStatus()).to.be.oneOf([200, 201]);
+    expect(res.getHeader("content-type")).to.include("application/pdf");
+  });
+}
+
+docs {
+  Reprint one released version exactly as it was released (history reprint). Works whatever
+  happened to the version afterwards (replaced, superseded, withdrawn, rejected): the paper does not
+  show the state, the screen does. Staff only (not in the B2B endpoint allow-list). Needs "Access to
+  provisional". Optional `templateId` as on `POST /lab-reports/:id/print`.
+
+  Uses the layout (template) the copy was released with when it is still active; an explicit `templateId`
+  wins; otherwise the normal template choice applies.
+
+  Staff only: B2B gets 403 `REFERRAL_PANEL_ACCESS_DENIED`. 404 `LAB_REPORT_VERSION_NOT_FOUND` for an unknown
+  number, and also for 0, a negative number or one above 2147483647. 400 for a non-integer.
+}

@@ -108,6 +108,7 @@ export function diffOrderPayments<T extends IncomingOrderPayment>(
  */
 export const BLOCKING_REPORT_STATUSES: readonly LabReportStatus[] = [
   LabReportStatus.RESULT_DONE,
+  LabReportStatus.PROVISIONAL,
   LabReportStatus.APPROVED,
   LabReportStatus.PUBLISHED,
   LabReportStatus.ERROR_REPORTED,

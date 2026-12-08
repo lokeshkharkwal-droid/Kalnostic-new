@@ -316,7 +316,11 @@ describe('approval freezes the default (and never overwrites a real choice)', ()
   }) {
     const update = jest.fn().mockResolvedValue({ id: 'r1' });
     const tx = {
-      labReport: { update },
+      labReport: {
+        update,
+        // the approval looks for a live provisional copy to supersede (none here)
+        findFirst: jest.fn().mockResolvedValue({ lastReleasedVersionId: null }),
+      },
       labReportNote: { create: jest.fn() },
     };
     const base = makeService({

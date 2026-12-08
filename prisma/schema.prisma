@@ -2825,6 +2825,13 @@ model LabTest {
   isEnableCms        Boolean           @default(true) @map("is_enable_cms")
   approvalWorkflow   ApprovalWorkflow? @map("approval_workflow")
 
+  // CR-04 Provisional Report: whether this test's reports may be released as
+  // Provisional. Default OFF, no seed (decision F4). Set only on tenant Master Data /
+  // the SiteAdmin template (Business Admin / SiteAdmin); a Branch Admin has no control.
+  // Reaches branches by the normal import (cloned, synced and list-imported with every
+  // other scalar).
+  allowProvisionalReport Boolean @default(false) @map("allow_provisional_report")
+
   // Pricing (integer minor units)
   priceMsrp            Int     @default(0) @map("price_msrp")
   priceMaximum         Int     @default(0) @map("price_maximum")
@@ -3396,6 +3403,10 @@ model BranchLabTest {
   imageSettingsId    String?        @map("image_settings_id")
   isEnableCms        Boolean        @default(true) @map("is_enable_cms")
   approvalWorkflowId String?        @map("approval_workflow_id")
+
+  // CR-04 Provisional Report: snapshot of `LabTest.allowProvisionalReport` taken at
+  // import / sync (decision F3 option 1: refreshed when the Branch Admin re-imports).
+  allowProvisionalReport Boolean @default(false) @map("allow_provisional_report")
 
   // Pricing (integer minor units)
   priceMsrp            Int     @default(0) @map("price_msrp")
@@ -7591,6 +7602,23 @@ enum LabReportStatus {
   PUBLISHED
   ERROR_REPORTED
   RESULT_REJECTED
+  /// CR-04: released early (after Submit) as a numbered, immutable Provisional version
+  /// that Registration / B2B may print before the final Approve. Added last because
+  /// `ALTER TYPE ... ADD VALUE` appends; in ordered lists it sits right after RESULT_DONE.
+  PROVISIONAL
+}
+
+/// How a Provisional version ended (CR-04). NULL on the row = the version is still live
+/// (the report's current released version) or was only replaced by a newer update.
+enum LabReportVersionEndState {
+  /// A newer Provisional update was released ("Replaced by Update #n").
+  REPLACED
+  /// The report was approved as FINAL ("Superseded by the final report").
+  SUPERSEDED_BY_FINAL
+  /// The test was re-run ("Withdrawn by Re-Run").
+  WITHDRAWN_RERUN
+  /// The report was rejected ("Rejected").
+  REJECTED
 }
 
 /// One row per test-line-within-an-order that has entered the Reporting
@@ -7777,6 +7805,22 @@ model LabReport {
   /// party has taken it. A plain indexed column so the checkbox filter stays a
   /// simple equality and never has to join through OrderSample/SampleTransfer.
   isReferral Boolean @default(false) @map("is_referral")
+
+  /// CR-04 Provisional Report: the report's current released Provisional version
+  /// (`LabReportVersion.id`, logical ref, no relation). Set at release, cleared by
+  /// Reject, Re-Run and the final Approve. While set, Registration / B2B print THIS
+  /// version (never the working copy) and the order treats the report as "provisional
+  /// released" even when Edit Report sent the working copy back to Saved.
+  lastReleasedVersionId String? @map("last_released_version_id")
+
+  /// How many Provisional releases this report has had (next version = this + 1).
+  provisionalCount Int @default(0) @map("provisional_count")
+
+  /// When the FIRST Provisional release happened (kept for TAT reporting; the TAT
+  /// clock itself keeps running until the final Approve).
+  firstProvisionalAt DateTime? @map("first_provisional_at")
+
+  provisionalVersions LabReportVersion[]
 
   resultValues     LabReportResultValue[]
   overallResults   LabReportOverallResult[]
@@ -8044,6 +8088,61 @@ model LabReportAttachment {
   @@index([tenantId])
   @@index([labReportId])
   @@map("lab_report_attachments")
+}
+
+/// CR-04 Provisional Report: one immutable, numbered version per Provisional release
+/// (Update #1, #2, ...). Never edited after creation except to stamp how it ended
+/// (`endState`). `snapshot` copies RESOLVED TEXT and values (never ids or pointers into
+/// master data), so a later Master Data edit cannot change a released version (decision
+/// B3-b): result rows with their resolved print marks and colours, the five content
+/// sections as resolved at release, Overall Result, test name, Notes-print choice and
+/// the header values as released. The print template LAYOUT and signatures are not stored
+/// (only the template id used). Branch-level tier (tenant + nullable branch).
+model LabReportVersion {
+  id       String  @id @default(uuid())
+  tenantId String  @map("tenant_id")
+  branchId String? @map("branch_id")
+
+  labReportId String    @map("lab_report_id")
+  labReport   LabReport @relation(fields: [labReportId], references: [id], onDelete: Cascade)
+
+  /// 1, 2, 3, ... per report (`LabReport.provisionalCount` + 1 at release).
+  versionNo Int @map("version_no")
+
+  /// The mandatory Provisional Note and the optional "Next update expected" text.
+  note           String
+  nextUpdateText String? @map("next_update_text")
+
+  /// Who released it: the person id and their name as TEXT (so the printed line never
+  /// changes if the person is renamed later).
+  releasedById   String   @map("released_by_id")
+  releasedByName String   @map("released_by_name")
+  releasedAt     DateTime @default(now()) @map("released_at")
+
+  /// The print template used at release (layout itself is not stored).
+  templateId String? @map("template_id")
+
+  /// Resolved copy of everything the print needs (see model comment).
+  snapshot Json
+
+  /// NULL while live. Set when a newer update replaces it, the final Approve
+  /// supersedes it, a Re-Run withdraws it or a Reject rejects it.
+  endState   LabReportVersionEndState? @map("end_state")
+  endedAt    DateTime?                 @map("ended_at")
+  endedById  String?                   @map("ended_by_id")
+  /// Free text for the Audit Trail view only; never printed (for a Reject: the technician's reason).
+  endNote    String?                   @map("end_note")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@unique([labReportId, versionNo])
+  @@index([tenantId])
+  @@index([branchId])
+  @@index([labReportId])
+  @@index([deletedAt])
+  @@map("lab_report_versions")
 }
 
 /// Append-only audit trail (LABORATORY.docx §5.11) — every status transition and
