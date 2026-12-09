@@ -88,6 +88,12 @@ export interface BranchLabPanelOption {
 export interface BranchLabPanelMemberTest {
   branchLabTestId: string;
   name: string;
+  /**
+   * Whether this member test is active in the branch Lab Test List
+   * (`BranchLabTest.isActive`). `false` = **disabled**: Create Order shows a
+   * "Disabled" tag and the test does not proceed to accession/reporting.
+   */
+  isActive: boolean;
   sampleName: string | null;
   sampleType: string | null;
   isFasting: boolean;
@@ -1136,6 +1142,7 @@ export class BranchLabPanelService {
         id: true,
         testName: true,
         configSnapshot: true,
+        isActive: true,
         isBillOnlyTest: true,
         samplePriorityType: true,
         scheduleDays: true,
@@ -1171,6 +1178,7 @@ export class BranchLabPanelService {
       members.push({
         branchLabTestId: t.id,
         name: t.testName,
+        isActive: t.isActive,
         sampleName: sample?.sampleName ?? null,
         sampleType: sample?.sampleType ?? null,
         isFasting: sample?.isFastingRequired ?? false,

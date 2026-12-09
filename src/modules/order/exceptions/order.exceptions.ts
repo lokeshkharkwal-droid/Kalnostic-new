@@ -182,6 +182,23 @@ export class InvalidPanelMemberSelectionException extends KaltrosException {
   }
 }
 
+/**
+ * 422 — a lab panel on the order has NO active member tests (every member's
+ * `BranchLabTest` is disabled, `isActive = false`), so there is nothing that can
+ * actually be processed. The panel must be removed from the order. The message
+ * names the panel so the client can tell the user which one to remove.
+ */
+export class OrderPanelAllTestsDisabledException extends KaltrosException {
+  constructor(panelId: string, panelName: string) {
+    super(
+      'ORDER_PANEL_ALL_TESTS_DISABLED',
+      `All tests in this lab panel are disabled. Please remove this lab panel ${panelName} from the order.`,
+      { panelId, panelName },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
 /** 422 — the referenced diagnostic panel does not exist in the caller's tenant. */
 export class OrderDiagnosticPanelNotFoundException extends KaltrosException {
   constructor(diagnosticPanelId: string) {

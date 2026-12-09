@@ -267,6 +267,23 @@ export class MasterDataService {
   }
 
   /**
+   * The branch's Master Data, or `null` if the branch has never had one (never
+   * imported). Unlike `getOrCreateBranchMasterData` this NEVER creates — used by
+   * the Tenant → all-branches propagation so it touches only branches that
+   * already hold copies, and does not materialise empty branch master data.
+   * @param tenantId tenant scope
+   * @param branchId the branch whose master data to resolve
+   */
+  async findBranchMasterData(
+    tenantId: string,
+    branchId: string,
+  ): Promise<MasterData | null> {
+    return this.prisma.masterData.findFirst({
+      where: { branchId, tenantId, deletedAt: null },
+    });
+  }
+
+  /**
    * Import source: the active lab tests of the master data mapped to `branchId`.
    * Resolves the branch's master data (1:1), then returns its lab tests paginated
    * so the frontend can present them for selection. Read-only — the actual import
