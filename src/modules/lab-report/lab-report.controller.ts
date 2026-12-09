@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Param,
+  ParseIntPipe,
   Patch,
   Post,
   Query,
@@ -57,6 +58,7 @@ import {
   RequiredActionNotesDto,
 } from './dto/notes-attachments.dto';
 import { ApproveReportDto } from './dto/approve-report.dto';
+import { ReleaseProvisionalDto } from './dto/release-provisional.dto';
 import { UpdateContentSectionsDto } from './dto/update-content-sections.dto';
 import { UpdateNotePrintSectionsDto } from './dto/update-note-print-sections.dto';
 import { UpdateOverallResultDto } from './dto/update-overall-result.dto';
@@ -67,6 +69,7 @@ import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
 import { TechnicianBranchAccessService } from './access/technician-branch-access.service';
+import { STATUS_ACCESS_KEYS } from './access/worklist-branch-scope';
 import {
   AllowSenderLinkRead,
   ReportBranchScope,
@@ -177,6 +180,19 @@ export class LabReportController {
       profile.branchId,
       query,
     );
+  }
+
+  /**
+   * Paginated, searchable External Ref. Center options for the Reporting Worklist's
+   * filter row: the partner labs samples were forwarded to (distinct names in use).
+   * Declared before `:id` so it isn't captured as a report id.
+   */
+  @Get('external-center-options')
+  getExternalCenterOptions(
+    @CurrentTenant() tenantId: string,
+    @Query() query: LabReportCatalogueOptionsQueryDto,
+  ) {
+    return this.labReportService.getExternalCenterOptions(tenantId, query);
   }
 
   /**
@@ -733,6 +749,88 @@ export class LabReportController {
       personId,
       dto.notes,
     );
+  }
+
+  /**
+   * Release a Provisional Report (CR-04): validates the report on the way when it is still in
+   * Validation Pending, stores an immutable numbered version and sets the status to Provisional.
+   */
+  @Post(':id/provisional')
+  @RequirePermission(PERMISSION_KEYS.LAB_RELEASE_PROVISIONAL)
+  @Audit({
+    module: AuditModule.LAB_REPORT,
+    action: AuditAction.UPDATE,
+    description: 'Released a provisional lab report',
+  })
+  releaseProvisional(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Param('id') id: string,
+    @Body() dto: ReleaseProvisionalDto,
+  ) {
+    return this.labReportService.releaseProvisional(
+      id,
+      tenantId,
+      profile.branchId,
+      personId,
+      dto,
+      // Releasing also does the work of the report's current status, so that status's access
+      // permission is required as well (a release grant alone must not let someone validate).
+      (status) =>
+        this.permissionCheck.assert(
+          {
+            tenantId,
+            personId,
+            branchId: profile.branchId,
+            profileKey: profile.profileKey,
+          },
+          STATUS_ACCESS_KEYS[status],
+        ),
+    );
+  }
+
+  /** The provisional versions of a report, newest first (version history table). */
+  @Get(':id/versions')
+  @RequirePermission(PERMISSION_KEYS.LAB_ACCESS_PROVISIONAL)
+  listVersions(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+  ) {
+    return this.labReportService.listVersions(id, tenantId, profile.branchId);
+  }
+
+  /** Reprint one released provisional version exactly as it was released (staff only). */
+  @Post(':id/versions/:versionNo/print')
+  @RequirePermission(PERMISSION_KEYS.LAB_ACCESS_PROVISIONAL)
+  @Audit({
+    module: AuditModule.LAB_REPORT,
+    action: AuditAction.OTHER,
+    description: 'Reprinted a released provisional report version',
+  })
+  async printVersion(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+    @Param('versionNo', ParseIntPipe) versionNo: number,
+    @Body() dto: PrintReportDto,
+    @Res() res: Response,
+  ): Promise<void> {
+    const pdf = await this.labReportService.printVersion(
+      id,
+      versionNo,
+      tenantId,
+      profile.branchId,
+      dto.templateId,
+    );
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="lab-report-${id}-provisional-${versionNo}.pdf"`,
+    );
+    res.setHeader('Content-Length', pdf.length);
+    res.end(pdf);
   }
 
   @Post(':id/edit-report')

@@ -32,8 +32,8 @@ docs {
   returns it to Pending; also creates a tracking row in the Re-Run
   worklist (see "02 Re-Run"). `notes` optional.
 
-  Allowed only from RESULT_DONE, RESULT_REJECTED or ERROR_REPORTED (manager's
-  rule). From VALIDATION_PENDING reject the result first (`/reject`); from
+  Allowed only from RESULT_DONE, PROVISIONAL, RESULT_REJECTED or ERROR_REPORTED (manager's
+  rule). From PROVISIONAL the released versions are marked WITHDRAWN_RERUN and the pointer cleared. From VALIDATION_PENDING reject the result first (`/reject`); from
   APPROVED or PUBLISHED report an error first (`/error-reported`). Any other
   status is refused with 409 `LAB_REPORT_RERUN_NOT_ALLOWED`; the message says
   what to do first. A locked report is refused with 409 `LAB_REPORT_LOCKED`.

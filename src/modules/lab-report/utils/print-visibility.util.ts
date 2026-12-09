@@ -2,12 +2,15 @@ import { LabReportStatus } from '@prisma/client';
 
 /**
  * Report statuses whose results may be printed on a patient-facing document:
- * validated (Result Done), Approved and Published. Everything earlier — and a
+ * validated (Result Done), Provisional, Approved and Published. Everything earlier — and a
  * rejected or error-flagged report — still has results nobody has signed off, so
- * those must never reach a printed or shared report.
+ * those must never reach a printed or shared report. Provisional is the one deliberate
+ * exception (CR-04, decision B1): it is released early on purpose and prints its LAST RELEASED
+ * version, never the working copy.
  */
 export const PRINTABLE_REPORT_STATUSES: ReadonlySet<LabReportStatus> = new Set([
   LabReportStatus.RESULT_DONE,
+  LabReportStatus.PROVISIONAL,
   LabReportStatus.APPROVED,
   LabReportStatus.PUBLISHED,
 ]);

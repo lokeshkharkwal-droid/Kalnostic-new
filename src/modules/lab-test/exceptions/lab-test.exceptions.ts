@@ -13,6 +13,23 @@ export class LabTestNotFoundException extends KaltrosException {
   }
 }
 
+/**
+ * 403 — a Branch Admin tried to re-activate an inactive lab test in Branch
+ * Master Data. Only Business Admin controls activation; a branch may deactivate
+ * a test but never reactivate it (spec §3). Reactivation reaches branches only
+ * via the Business Admin edit → sync propagation.
+ */
+export class BranchTestReactivationForbiddenException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'BRANCH_TEST_REACTIVATION_FORBIDDEN',
+      'An inactive test can only be re-activated by Business Admin',
+      { id },
+      HttpStatus.FORBIDDEN,
+    );
+  }
+}
+
 /** 409 — another active lab test in this master data already uses this name. */
 export class LabTestNameConflictException extends KaltrosException {
   constructor(testName: string) {

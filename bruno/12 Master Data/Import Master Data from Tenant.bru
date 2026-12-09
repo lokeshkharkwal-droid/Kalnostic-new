@@ -6,19 +6,39 @@ meta {
 
 post {
   url: {{baseUrl}}/master-data/branch/import-from-tenant
-  body: none
+  body: json
   auth: bearer
+}
+
+headers {
+  Content-Type: application/json
 }
 
 auth:bearer {
   token: {{businessAccessToken}}
 }
 
+body:json {
+  {
+    "overrideBranchEditable": false
+  }
+}
+
 docs {
   The branch-admin "Import Master Data" action: sync the tenant's **Tenant Master
-  Data → the active branch's Branch Master Data** (full overwrite of tests +
-  panels). Requires a branch-scoped token (`active_branch_id` from the JWT) — 400
-  otherwise.
+  Data → the active branch's Branch Master Data**. Requires a branch-scoped token
+  (`active_branch_id` from the JWT) — 400 otherwise.
+
+  **`overrideBranchEditable` (optional, default `false`)** — the Yes/No confirmation
+  modal ("Do you want to override the branch-editable fields as well?"):
+  - **`true` (Yes)** — full overwrite: UPDATE existing branch tests/panels with the
+    latest Business Admin values **including** the branch-editable fields (report
+    template, PDF/image settings, approval workflow, price max/min/original/emergency,
+    discount cap, TAT, schedule, processing/approval/reporting windows, CMS, mandatory,
+    allow-discount, bill-only, outsource) and remove orphans. The legacy behaviour.
+  - **`false` (No)** — additive only: import brand-NEW tests/panels and leave every
+    existing branch row (and its branch-specific config) untouched — nothing updated,
+    nothing deleted.
 
   Update-or-create-or-delete, one transaction, serialised per branch (a second
   concurrent import waits). Tests are matched in tiers across the whole catalogue:

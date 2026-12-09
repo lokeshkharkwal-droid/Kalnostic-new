@@ -37,6 +37,14 @@ export type LabPanelTestWithDetails = LabPanelTest & {
   priceMinimum: number | null;
   priceMaximum: number | null;
   discountCapPct: number | null;
+  /** The referenced test's active flag; `null` when it no longer resolves. */
+  isActive: boolean | null;
+  /**
+   * `true` when the referenced test is inactive, soft-deleted, or missing — the
+   * frontend shows a "Disabled" tag next to the member in both the panel view and
+   * edit (spec §5). The panel composition itself is preserved either way.
+   */
+  isDisabled: boolean;
 };
 
 /** A lab panel (with refs) composed with its included tests (the get-one response shape). */

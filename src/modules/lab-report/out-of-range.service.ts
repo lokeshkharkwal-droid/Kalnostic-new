@@ -113,7 +113,7 @@ export class OutOfRangeService {
       where: {
         tenantId,
         ...worklistRowBranchWhere(scope),
-        ...worklistRowDateWhere(dates),
+        ...worklistRowDateWhere(dates, scope.timeZone),
         deletedAt: null,
       },
       include: OUT_OF_RANGE_INCLUDE,

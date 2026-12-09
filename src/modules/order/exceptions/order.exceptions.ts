@@ -182,6 +182,23 @@ export class InvalidPanelMemberSelectionException extends KaltrosException {
   }
 }
 
+/**
+ * 422 — a lab panel on the order has NO active member tests (every member's
+ * `BranchLabTest` is disabled, `isActive = false`), so there is nothing that can
+ * actually be processed. The panel must be removed from the order. The message
+ * names the panel so the client can tell the user which one to remove.
+ */
+export class OrderPanelAllTestsDisabledException extends KaltrosException {
+  constructor(panelId: string, panelName: string) {
+    super(
+      'ORDER_PANEL_ALL_TESTS_DISABLED',
+      `All tests in this lab panel are disabled. Please remove this lab panel ${panelName} from the order.`,
+      { panelId, panelName },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
 /** 422 — the referenced diagnostic panel does not exist in the caller's tenant. */
 export class OrderDiagnosticPanelNotFoundException extends KaltrosException {
   constructor(diagnosticPanelId: string) {
@@ -366,13 +383,15 @@ export class OrderAlreadyInvoicedException extends KaltrosException {
 
 /**
  * 409 — a test of the order already has a validated result (Result Done,
- * Approved or Published), so the order can no longer be cancelled.
+ * Provisional, Approved or Published) or a report marked Error Reported that the lab
+ * has not Re-Run yet, so the order can no longer be cancelled. The code stays
+ * `ORDER_CANCEL_BLOCKED_RESULT_DONE` for the screens that recognise it.
  */
 export class OrderCancelBlockedByResultException extends KaltrosException {
   constructor(id: string) {
     super(
       'ORDER_CANCEL_BLOCKED_RESULT_DONE',
-      'This order cannot be cancelled because at least one test already has its result done',
+      'This order cannot be cancelled because at least one test already has its result done, or its report was marked as an error and the lab has not re-run it yet',
       { id },
       HttpStatus.CONFLICT,
     );

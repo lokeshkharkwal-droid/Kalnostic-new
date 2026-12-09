@@ -28,6 +28,7 @@ beforeEach(() => {
  */
 const ALLOWED: LabReportStatus[] = [
   LabReportStatus.RESULT_DONE,
+  LabReportStatus.PROVISIONAL,
   LabReportStatus.RESULT_REJECTED,
   LabReportStatus.ERROR_REPORTED,
 ];
@@ -73,7 +74,7 @@ function makeService(
 }
 
 describe('the allowed statuses for a Re-run', () => {
-  it('are exactly Result Done, Result Rejected and Error Reported', () => {
+  it('are exactly Result Done, Provisional, Result Rejected and Error Reported', () => {
     expect([...LAB_REPORT_ALLOWED_FROM.reRun].sort()).toEqual(
       [...ALLOWED].sort(),
     );

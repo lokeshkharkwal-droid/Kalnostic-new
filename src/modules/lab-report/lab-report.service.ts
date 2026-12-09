@@ -1,6 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { dateOnlyRange } from '../../common/utils/date-range.util';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { PDFDocument } from 'pdf-lib';
 import {
@@ -9,6 +8,7 @@ import {
   LabReportHistory,
   LabReportNoteCategory,
   LabReportStatus,
+  LabReportVersionEndState,
   MessagingChannel,
   OrderStatus,
   PersonMappingType,
@@ -18,6 +18,7 @@ import {
   ResultFlagOption,
   ResultValueSource,
   SampleStatus,
+  TransferKind,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { calendarDayIn, exactBirthDate } from '../../common/utils/age-dob.util';
@@ -139,6 +140,7 @@ import {
 } from './entities/lab-report-options.entity';
 import { resolveActorNames } from './entities/worklist.entity';
 import { ApproveReportDto } from './dto/approve-report.dto';
+import { ReleaseProvisionalDto } from './dto/release-provisional.dto';
 import {
   ActiveBranchRequiredException,
   InvalidLabReportTransitionException,
@@ -155,6 +157,9 @@ import {
   LabReportParameterNoteNotEditableException,
   LabReportNotesRequiredException,
   LabReportNotFoundException,
+  LabReportVersionNotFoundException,
+  ProvisionalReleaseConflictException,
+  ProvisionalReportNotAllowedException,
   LabReportValueChangedException,
   LabTestCatalogueMissingException,
   InvalidResultParamException,
@@ -164,6 +169,7 @@ import {
   OrderReportsNotFoundException,
   ReportingWindowClosedException,
   AbnormalStyleChangeNotAllowedException,
+  WorklistOrderStatusRangeTooWideException,
 } from './exceptions/lab-report.exceptions';
 import {
   abnormalFlagStyle,
@@ -187,6 +193,15 @@ import { pickDisplayBranchId } from './utils/display-branch.util';
 import { findReceiverReturns } from '../accession/utils/returned-by-receiver.util';
 import { escapeLike } from '../accession/utils/like-escape.util';
 import {
+  externalCenterWhere,
+  internalCenterWhere,
+  normalizePartnerName,
+  outsourceCenterWhere,
+  reportDateWhere,
+} from './utils/worklist-report-filters.util';
+import { labTestIdsInClassification } from '../../common/utils/classification-test-ids.util';
+import { splitOrdersByOrderStatus } from '../../common/utils/order-overall-status.util';
+import {
   NO_MEMBER_MATCHES,
   type MemberEntryMatches,
 } from './utils/member-test-match.util';
@@ -207,7 +222,24 @@ import {
   findSentOutReportIds,
   OUTSOURCE_SENT_BACK_UNLOCKED_STATUSES,
 } from './utils/sent-out-report.util';
-import { VALIDATED_REPORT_STATUSES } from './utils/validated-report.util';
+import { VALIDATED_REPORT_WHERE } from './utils/validated-report.util';
+import {
+  buildVersionSnapshot,
+  markAwaitedResults,
+  parseVersionSnapshot,
+  provisionalAllowedFor,
+  reportPreparedAt,
+  resolveEntrySwitch,
+  type ProvisionalEntrySource,
+  withoutSignatures,
+  provisionalMarkingRows,
+  provisionalStatusLine,
+  supersedesRow,
+  provisionalBlockMarking,
+  supersedesText,
+  type ProvisionalBlockMarking,
+  wrapProvisionalBlock,
+} from './utils/provisional-version.util';
 import {
   PRINTABLE_REPORT_STATUSES,
   isReportPrintable,
@@ -295,12 +327,29 @@ export function applyB2bLabReportScope(
 
 /**
  * The report statuses a B2B Referral Panel may print / download: only finished
- * reports. Matches the Technician Reporting screen's rule for B2B rows.
+ * reports, plus Provisional (CR-04, decisions B1 / B9: a released Provisional version is
+ * printable on purpose). Matches the Technician Reporting screen's rule for B2B rows.
  */
 export const B2B_PRINTABLE_REPORT_STATUSES: readonly LabReportStatus[] = [
+  LabReportStatus.PROVISIONAL,
   LabReportStatus.APPROVED,
   LabReportStatus.PUBLISHED,
 ];
+
+/**
+ * Whether a B2B Referral Panel may print this report: it is in a printable status, or it
+ * still has a live released Provisional version (the working copy may be back in Saved after
+ * Edit Report, while the last released version stays printable, CR-04 doc 8.2).
+ */
+export function isReportPrintableForB2b(report: {
+  status: LabReportStatus;
+  lastReleasedVersionId?: string | null;
+}): boolean {
+  return (
+    B2B_PRINTABLE_REPORT_STATUSES.includes(report.status) ||
+    !!report.lastReleasedVersionId
+  );
+}
 
 /**
  * Restrict a LabReport `where` to the printable statuses for a B2B session. Added
@@ -321,7 +370,12 @@ export function applyB2bPrintableReportScope(
     : [];
   where.AND = [
     ...existing,
-    { status: { in: [...B2B_PRINTABLE_REPORT_STATUSES] } },
+    {
+      OR: [
+        { status: { in: [...B2B_PRINTABLE_REPORT_STATUSES] } },
+        { lastReleasedVersionId: { not: null } },
+      ],
+    },
   ];
 }
 
@@ -347,6 +401,9 @@ export function assertLabReportPanelOwnership(
  * Highlight style) and the frozen print decision is dropped, so the next validate freezes it afresh
  * under the rules of that day.
  */
+/** Most values one database list (`IN (...)`) may carry: the limit is 32,767 per query; stay below it. */
+const MAX_ORDER_ID_LIST = 30000;
+
 const FRESH_FLAG_CHOICE = {
   flagOption: ResultFlagOption.DEFAULT,
   highlightLogic: null,
@@ -639,7 +696,7 @@ export class LabReportService {
         id: { in: reportIds },
         tenantId,
         deletedAt: null,
-        status: { in: VALIDATED_REPORT_STATUSES },
+        ...VALIDATED_REPORT_WHERE,
       },
       select: { id: true },
     });
@@ -712,6 +769,7 @@ export class LabReportService {
       select: {
         id: true,
         status: true,
+        lastReleasedVersionId: true,
         usefulFor: true,
         interpretationOfResults: true,
         limitations: true,
@@ -719,6 +777,20 @@ export class LabReportService {
         references: true,
       },
     });
+    // A re-run with a fresh sample withdraws a released provisional copy of these reports.
+    const liveVersionIds = reports
+      .map((r) => r.lastReleasedVersionId)
+      .filter((v): v is string => v != null);
+    if (liveVersionIds.length > 0) {
+      await tx.labReportVersion.updateMany({
+        where: { id: { in: liveVersionIds }, tenantId },
+        data: {
+          endState: LabReportVersionEndState.WITHDRAWN_RERUN,
+          endedAt: now,
+          endedById: actorId,
+        },
+      });
+    }
     const byReport = { labReportId: { in: reportIds }, deletedAt: null };
     await tx.labReportResultValue.updateMany({
       where: byReport,
@@ -784,6 +856,7 @@ export class LabReportService {
         // setting decides the default again (like the Notes edits above).
         excludedNoteSections: [],
         hasChosenNotePrint: false,
+        lastReleasedVersionId: null,
         status: LabReportStatus.PENDING,
         savedAt: null,
         savedBy: null,
@@ -793,6 +866,12 @@ export class LabReportService {
         validatedBy: null,
         approvedAt: null,
         approvedBy: null,
+        signatoryAuthority1Id: null,
+        signatoryAuthority1Type: null,
+        signatoryAuthority2Id: null,
+        signatoryAuthority2Type: null,
+        signatoryAuthority3Id: null,
+        signatoryAuthority3Type: null,
         publishedAt: null,
         publishedBy: null,
         reportingDeferredUntil: null,
@@ -1261,7 +1340,12 @@ export class LabReportService {
   ): Promise<MemberEntryMatches> {
     const typed = filters.search?.trim();
     const needsMembers = !!typed || !!filters.branchLabTestId;
-    if (!needsMembers) return NO_MEMBER_MATCHES;
+    const lookups = await this.resolveWorklistLookups(tenantId, scope, filters);
+    if (!needsMembers) {
+      return Object.keys(lookups).length > 0
+        ? { ...NO_MEMBER_MATCHES, ...lookups }
+        : NO_MEMBER_MATCHES;
+    }
     const reportedWhere: Prisma.LabReportWhereInput = {
       tenantId,
       deletedAt: null,
@@ -1302,7 +1386,127 @@ export class LabReportService {
           })
         : [],
     ]);
-    return { search, testFilter };
+    return { search, testFilter, ...lookups };
+  }
+
+  /**
+   * The worklist filters that need a lookup before the list query can be built (see `MemberEntryMatches`):
+   *  - Category / Sub-category: the tests in that classification, by the same rule as the Accession lists;
+   *  - Order Status: the orders whose overall status is the one asked for (`deriveReportStatus`, as in the Order
+   *    Console). Only orders that have a report in the caller's branches (and, when a date range is set, whose
+   *    order date is in it) are examined, so the scan stays as small as the screen.
+   * A filter that is not set adds nothing, so a request without them does no extra query.
+   *
+   * @param tenantId the lab's tenant
+   * @param scope the branches (and statuses) the request covers
+   * @param filters the worklist filters of the request
+   */
+  private async resolveWorklistLookups(
+    tenantId: string,
+    scope: WorklistBranchScope,
+    filters: ListLabReportsDto,
+  ): Promise<
+    Pick<
+      MemberEntryMatches,
+      | 'classificationLabTestIds'
+      | 'orderStatusOrderIds'
+      | 'orderStatusExcludedOrderIds'
+      | 'externalPartnerNames'
+    >
+  > {
+    const lookups: Pick<
+      MemberEntryMatches,
+      | 'classificationLabTestIds'
+      | 'orderStatusOrderIds'
+      | 'orderStatusExcludedOrderIds'
+      | 'externalPartnerNames'
+    > = {};
+    const externalName = filters.externalCenterName?.trim();
+    if (externalName) {
+      lookups.externalPartnerNames = await this.storedExternalPartnerNames(
+        tenantId,
+        externalName,
+      );
+    }
+    if (filters.categoryId || filters.subCategoryId) {
+      lookups.classificationLabTestIds = await labTestIdsInClassification(
+        this.prisma,
+        tenantId,
+        filters.categoryId,
+        filters.subCategoryId,
+      );
+    }
+    if (filters.orderStatus) {
+      const reportScope: Prisma.LabReportWhereInput = {
+        tenantId,
+        deletedAt: null,
+      };
+      this.applyBranchScope(reportScope, scope);
+      // The same date rule as the list (collection date, else order date), so the order's "has a report in this
+      // range" agrees with the rows the list shows.
+      const date = reportDateWhere(
+        filters.dateFrom,
+        filters.dateTo,
+        scope.timeZone,
+      );
+      const { matching, other } = await splitOrdersByOrderStatus(
+        this.prisma,
+        tenantId,
+        {
+          items: {
+            some: {
+              deletedAt: null,
+              labReports: {
+                some: date ? { AND: [reportScope, date] } : reportScope,
+              },
+            },
+          },
+        },
+        filters.orderStatus,
+      );
+      // One database query takes at most 32,767 values in a list. Send whichever half of the candidate orders is
+      // smaller (as "is one of" or "is none of"); only when both exceed the limit is the range too wide.
+      if (matching.length <= MAX_ORDER_ID_LIST) {
+        lookups.orderStatusOrderIds = matching;
+      } else if (other.length <= MAX_ORDER_ID_LIST) {
+        lookups.orderStatusExcludedOrderIds = other;
+      } else {
+        throw new WorklistOrderStatusRangeTooWideException(
+          matching.length + other.length,
+        );
+      }
+    }
+    return lookups;
+  }
+
+  /**
+   * The partner names AS STORED on the tenant's live EXTERNAL transfers that the chosen External Ref. Center
+   * stands for: same name ignoring letter case, edge spaces and accent encoding (`normalizePartnerName`). The
+   * report filter then compares these stored values exactly, so `%`, `_` and `\` in a name stay plain characters.
+   *
+   * @param tenantId the lab's tenant
+   * @param name the partner name the filter was given (already trimmed)
+   */
+  private async storedExternalPartnerNames(
+    tenantId: string,
+    name: string,
+  ): Promise<string[]> {
+    const wanted = normalizePartnerName(name);
+    const groups = await this.prisma.sampleTransfer.groupBy({
+      by: ['externalPartnerName'],
+      where: {
+        tenantId,
+        deletedAt: null,
+        kind: TransferKind.EXTERNAL,
+        externalPartnerName: { not: null },
+      },
+    });
+    return groups
+      .map((g) => g.externalPartnerName)
+      .filter(
+        (stored): stored is string =>
+          stored !== null && normalizePartnerName(stored) === wanted,
+      );
   }
 
   private buildListWhere(
@@ -1334,6 +1538,11 @@ export class LabReportService {
     // order items, so filtering by a department never returned panel-member reports
     // in that department.
     if (filters.departmentId) where.departmentId = filters.departmentId;
+    // Category / Sub-category: the report's own test (`labTestId` is the master test's id for a standalone test AND
+    // for a panel member) is one of the tests in that classification. An empty list matches no report.
+    if (members.classificationLabTestIds) {
+      where.labTestId = { in: members.classificationLabTestIds };
+    }
 
     const orderItem: Prisma.OrderItemWhereInput = {};
     // The "Lab Test"/"Lab Panel" filter's id may be either a specific
@@ -1343,9 +1552,10 @@ export class LabReportService {
     // sends the shared source id so one filter selection matches the test/
     // panel regardless of which list's copy a given order actually used.
     // A panel member's report has no test on its order line (the line is the panel), so a Lab Test filter
-    // also matches it through its member entry; `memberAnd` collects those report-level alternatives. The
+    // also matches it through its member entry; `reportAnd` collects those report-level alternatives (and the
+    // sample-based rules: collection date, Outsource / Internal / External Ref. Center). The
     // Department filter (`where.departmentId`, above) is ANDed on the report itself, so it needs no handling here.
-    const memberAnd: Prisma.LabReportWhereInput[] = [];
+    const reportAnd: Prisma.LabReportWhereInput[] = [];
     if (filters.branchLabTestId) {
       const branchLabTestWhere: Prisma.BranchLabTestWhereInput = {
         OR: [
@@ -1354,7 +1564,7 @@ export class LabReportService {
         ],
       };
       if (members.testFilter.length > 0) {
-        memberAnd.push({
+        reportAnd.push({
           OR: [
             { orderItem: { branchLabTest: branchLabTestWhere } },
             { memberBranchLabTestId: { in: members.testFilter } },
@@ -1382,17 +1592,37 @@ export class LabReportService {
     }
     // Order-level filters, joined through OrderItem.order.
     const order: Prisma.OrderWhereInput = {};
-    // The date filter compares the ORDER's date (`orderDate`, a date-only column)
-    // — the date the worklist row shows, and the one the Accession worklist
-    // filters on — not the report's own `createdAt`, which is stamped when the
-    // sample is accepted and can be days after the order date.
-    const orderDateRange = dateOnlyRange(filters.dateFrom, filters.dateTo);
-    if (orderDateRange) order.orderDate = orderDateRange;
+    // The date filter is the day the report's sample was COLLECTED (falling back to the order date when nothing
+    // was collected yet) - see `reportDateWhere`; not the report's own `createdAt`, which is stamped when the
+    // sample is accepted and can be days later. It is a rule on the report (samples), so it is ANDed below,
+    // not put on the order. Outsource Center and Internal / External Ref. Center are sample rules too.
     if (filters.referredByDoctorId) {
       order.referredByDoctorId = filters.referredByDoctorId;
     }
     if (filters.referralPanelId) {
       order.referralPanelId = filters.referralPanelId;
+    }
+    const sampleRules = [
+      reportDateWhere(filters.dateFrom, filters.dateTo, scope.timeZone),
+      filters.outsourceCenterId
+        ? outsourceCenterWhere(filters.outsourceCenterId)
+        : undefined,
+      filters.internalCenterId
+        ? internalCenterWhere(filters.internalCenterId)
+        : undefined,
+      members.externalPartnerNames
+        ? externalCenterWhere(members.externalPartnerNames)
+        : undefined,
+    ];
+    for (const rule of sampleRules) {
+      if (rule) reportAnd.push(rule);
+    }
+    // Order Status: the order is one of those whose overall status is the one asked for (resolved up front), or -
+    // when that list would be too long - not one of the other candidate orders.
+    if (members.orderStatusOrderIds) {
+      order.id = { in: members.orderStatusOrderIds };
+    } else if (members.orderStatusExcludedOrderIds) {
+      order.id = { notIn: members.orderStatusExcludedOrderIds };
     }
     if (filters.homeCollection) {
       order.diagnostics = { is: { isHomeVisit: true } };
@@ -1477,7 +1707,7 @@ export class LabReportService {
       if (members.search.length > 0) {
         // A panel member's report has no test on its order line, so its name is matched through its own member
         // entry; the order-line fields (patient, order id, barcode ...) apply to it as to every report.
-        memberAnd.push({
+        reportAnd.push({
           OR: [
             { orderItem: { OR: searchOrderItemOr } },
             { memberBranchLabTestId: { in: members.search } },
@@ -1487,13 +1717,13 @@ export class LabReportService {
         orderItem.OR = searchOrderItemOr;
       }
     }
-    if (memberAnd.length > 0) {
+    if (reportAnd.length > 0) {
       const existing = where.AND
         ? Array.isArray(where.AND)
           ? where.AND
           : [where.AND]
         : [];
-      where.AND = [...existing, ...memberAnd];
+      where.AND = [...existing, ...reportAnd];
     }
     where.orderItem = orderItem;
     // Department visibility scope (mandatory, not a user filter): a report is
@@ -1625,6 +1855,7 @@ export class LabReportService {
     worklistRows = await this.attachMemberTestNames(worklistRows);
     worklistRows = await this.attachResultTypes(worklistRows);
     worklistRows = await this.attachSampleStatuses(tenantId, worklistRows);
+    worklistRows = await this.attachProvisionalInfo(tenantId, worklistRows);
     worklistRows = await this.attachNoteCounts(tenantId, worklistRows);
     worklistRows = await this.attachDisplayBranch(
       tenantId,
@@ -2336,6 +2567,102 @@ export class LabReportService {
     }));
   }
 
+  /**
+   * CR-04: tells each row whether a Provisional Report may be released for it (the test's "Allow
+   * Provisional Report" switch, see {@link provisionalAllowedFor}), whether a released copy is live and
+   * how many updates were released, so the screen shows "Release Provisional" only where it can work.
+   * One batched lookup per page.
+   */
+  private async attachProvisionalInfo(
+    tenantId: string,
+    rows: LabReportWorklistRow[],
+  ): Promise<LabReportWorklistRow[]> {
+    if (rows.length === 0) return rows;
+    const reports = await this.prisma.labReport.findMany({
+      where: { id: { in: rows.map((r) => r.id) }, tenantId },
+      select: {
+        id: true,
+        memberBranchLabTestId: true,
+        lastReleasedVersionId: true,
+        provisionalCount: true,
+        performingEntry: {
+          select: { allowProvisionalReport: true, sourceLabTestId: true },
+        },
+        orderItem: {
+          select: {
+            branchLabPanelId: true,
+            branchLabTest: {
+              select: { allowProvisionalReport: true, sourceLabTestId: true },
+            },
+          },
+        },
+      },
+    });
+    const memberIds = [
+      ...new Set(
+        reports
+          .filter((r) => !r.performingEntry && r.memberBranchLabTestId)
+          .map((r) => r.memberBranchLabTestId as string),
+      ),
+    ];
+    const members = memberIds.length
+      ? await this.prisma.branchLabTest.findMany({
+          where: { id: { in: memberIds } },
+          select: {
+            id: true,
+            allowProvisionalReport: true,
+            sourceLabTestId: true,
+          },
+        })
+      : [];
+    const memberById = new Map(members.map((m) => [m.id, m]));
+    const byId = new Map(reports.map((r) => [r.id, r]));
+    // Time of each report's latest release (Export All); only reports that ever released one need it.
+    const releasedIds = reports
+      .filter((r) => r.provisionalCount > 0)
+      .map((r) => r.id);
+    const lastRelease = releasedIds.length
+      ? await this.prisma.labReportVersion.groupBy({
+          by: ['labReportId'],
+          where: {
+            labReportId: { in: releasedIds },
+            tenantId,
+            deletedAt: null,
+          },
+          _max: { releasedAt: true },
+        })
+      : [];
+    const lastReleaseById = new Map(
+      lastRelease.map((g) => [g.labReportId, g._max.releasedAt]),
+    );
+    const master = await this.masterProvisionalFlags(tenantId, [
+      ...reports.flatMap((r) => [r.performingEntry, r.orderItem.branchLabTest]),
+      ...members,
+    ]);
+    return rows.map((row) => {
+      const r = byId.get(row.id);
+      if (!r) return row;
+      return {
+        ...row,
+        provisionalAllowed: provisionalAllowedFor({
+          performingEntry: resolveEntrySwitch(r.performingEntry, master),
+          memberEntry: resolveEntrySwitch(
+            r.memberBranchLabTestId
+              ? memberById.get(r.memberBranchLabTestId)
+              : null,
+            master,
+          ),
+          hasMemberTest: !!r.memberBranchLabTestId,
+          isPanelLine: !!r.orderItem.branchLabPanelId,
+          lineEntry: resolveEntrySwitch(r.orderItem.branchLabTest, master),
+        }),
+        hasLiveProvisional: r.lastReleasedVersionId != null,
+        provisionalCount: r.provisionalCount,
+        lastProvisionalReleasedAt: lastReleaseById.get(r.id) ?? null,
+      };
+    });
+  }
+
   private async attachSampleStatuses(
     tenantId: string,
     rows: LabReportWorklistRow[],
@@ -2667,6 +2994,7 @@ export class LabReportService {
       saved: byStatus.SAVED,
       validationPending: byStatus.VALIDATION_PENDING,
       resultDone: byStatus.RESULT_DONE,
+      provisional: byStatus.PROVISIONAL,
       approved: byStatus.APPROVED,
       published: byStatus.PUBLISHED,
       errorReported: byStatus.ERROR_REPORTED,
@@ -2902,6 +3230,56 @@ export class LabReportService {
     );
   }
 
+  /**
+   * Paginated, searchable **External Ref. Center** options for the Reporting Worklist's filter row
+   * (`GET /lab-reports/external-center-options`): the partner labs samples were forwarded to on an EXTERNAL
+   * transfer. A partner has no master record (the name is typed in Accession), so the options are the distinct
+   * names in use. Names that differ only in upper / lower case or in surrounding spaces are one option (the
+   * filter ignores case too). The returned `id` is the name itself - what the `externalCenterName` filter takes.
+   * Tenant-wide, like the other referral options: a partner name is not branch data.
+   *
+   * @param tenantId the lab's tenant
+   * @param query `search` (partner name contains, case-insensitive) and `page` / `limit`
+   */
+  async getExternalCenterOptions(
+    tenantId: string,
+    query: { search?: string; page?: number; limit?: number },
+  ): Promise<PaginatedResult<LabReportOption>> {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const term = query.search?.trim();
+    const groups = await this.prisma.sampleTransfer.groupBy({
+      by: ['externalPartnerName'],
+      where: {
+        tenantId,
+        deletedAt: null,
+        kind: TransferKind.EXTERNAL,
+        externalPartnerName: {
+          not: null,
+          ...(term
+            ? { contains: escapeLike(term), mode: 'insensitive' as const }
+            : {}),
+        },
+      },
+      orderBy: { externalPartnerName: 'asc' },
+    });
+    const names = new Map<string, string>();
+    for (const g of groups) {
+      const name = g.externalPartnerName?.trim();
+      if (name && !names.has(normalizePartnerName(name))) {
+        names.set(normalizePartnerName(name), name);
+      }
+    }
+    const all = [...names.values()];
+    const start = (page - 1) * limit;
+    return paginated(
+      all.slice(start, start + limit).map((name) => ({ id: name, name })),
+      all.length,
+      page,
+      limit,
+    );
+  }
+
   /** Raw nested shape (`report.orderItem.order.patient`, etc.) — used
    * internally by callers that need the full Prisma relation tree, e.g.
    * `buildPrintContext`'s PDF variables. HTTP callers should use
@@ -3003,9 +3381,9 @@ export class LabReportService {
     if (!getReferralPanelId()) return;
     const report = await this.prisma.labReport.findFirst({
       where: { id: reportId, tenantId, deletedAt: null },
-      select: { status: true },
+      select: { status: true, lastReleasedVersionId: true },
     });
-    if (!report || !B2B_PRINTABLE_REPORT_STATUSES.includes(report.status)) {
+    if (!report || !isReportPrintableForB2b(report)) {
       throw new LabReportPrintNotApprovedForPanelException(reportId);
     }
   }
@@ -3231,6 +3609,9 @@ export class LabReportService {
     )[0]!;
     worklistRow = (await this.attachMemberTestNames([worklistRow]))[0]!;
     worklistRow = (await this.attachResultTypes([worklistRow]))[0]!;
+    worklistRow = (
+      await this.attachProvisionalInfo(tenantId, [worklistRow])
+    )[0]!;
     worklistRow = (await this.attachMultiStepProcess([worklistRow]))[0]!;
     worklistRow = (await this.attachLockedByNames([worklistRow]))[0]!;
 
@@ -5118,7 +5499,17 @@ export class LabReportService {
     tenantId: string,
     branchId: string | null,
     allBranches = false,
-    opts: { maskUnfinished?: boolean; notesSwitches?: NotesSwitchCache } = {},
+    opts: {
+      maskUnfinished?: boolean;
+      notesSwitches?: NotesSwitchCache;
+      /**
+       * Build the report as its working copy is NOW, ignoring any released Provisional version
+       * (used only to build a new version at release time).
+       */
+      workingCopy?: boolean;
+      /** Print this released Provisional version instead of the last one (history reprint). */
+      versionNo?: number;
+    } = {},
   ): Promise<GeneratePdfDto> {
     const report = allBranches
       ? await this.loadReportDetail(id, tenantId, null)
@@ -5523,7 +5914,7 @@ export class LabReportService {
       value: string | null | undefined,
     ): string => (hideResults || leftOut.has(key) ? '' : (value ?? ''));
 
-    return {
+    const context: GeneratePdfDto = {
       variables: {
         order_code: order.orderCode,
         // The order's real date/time: the operator-entered `orderTime` when
@@ -5673,6 +6064,146 @@ export class LabReportService {
       sections: { results },
       signatories,
     };
+    return this.applyProvisionalToContext(context, report, tenantId, opts, {
+      timezone,
+      dateFormat,
+      timeFormat,
+    });
+  }
+
+  /**
+   * CR-04: shape a report's print context around its Provisional versions.
+   *  - A report with a live released version (or a history reprint of a chosen one) prints THAT
+   *    version, never the working copy: the stored header and content text, the stored result rows,
+   *    with the provisional marking rows in front (status line in a red box, "Next update expected",
+   *    the note). Files attached to the working copy are left out, they are not part of a version.
+   *  - A final report that replaced provisional versions gets the line "This final report supersedes
+   *    provisional report(s) issued on ...".
+   * Anything else is returned unchanged.
+   */
+  private async applyProvisionalToContext(
+    context: GeneratePdfDto,
+    report: {
+      id: string;
+      status: LabReportStatus;
+      lastReleasedVersionId: string | null;
+      provisionalCount: number;
+    },
+    tenantId: string,
+    opts: { workingCopy?: boolean; versionNo?: number },
+    locale: { timezone: string; dateFormat: string; timeFormat: string },
+  ): Promise<GeneratePdfDto> {
+    if (opts.workingCopy) return context;
+    const fmt = (d: Date): string =>
+      formatReportDateTime(
+        toBranchLocalInstant(d, locale.timezone),
+        locale.dateFormat,
+        locale.timeFormat,
+      );
+    const results = context.sections?.results ?? [];
+
+    const version =
+      opts.versionNo !== undefined
+        ? await this.prisma.labReportVersion.findFirst({
+            where: {
+              labReportId: report.id,
+              tenantId,
+              versionNo: opts.versionNo,
+              deletedAt: null,
+            },
+          })
+        : report.lastReleasedVersionId
+          ? await this.prisma.labReportVersion.findFirst({
+              where: {
+                id: report.lastReleasedVersionId,
+                tenantId,
+                deletedAt: null,
+              },
+            })
+          : null;
+    if (opts.versionNo !== undefined && !version) {
+      throw new LabReportVersionNotFoundException(report.id, opts.versionNo);
+    }
+    if (version) {
+      // A provisional paper is never signed: signatory columns and approval stamps can survive from an
+      // earlier approval (Error Reported + Re-Run, or Edit Report), so they are taken off here.
+      context = withoutSignatures(context);
+      const snap = parseVersionSnapshot(version.snapshot);
+      if (!snap) {
+        // Never fall back to the working copy: it may hold results nobody released.
+        this.logger.warn(
+          `Report ${report.id}: provisional version ${version.versionNo} has no readable snapshot, printed as pending`,
+        );
+        return {
+          ...context,
+          sections: {
+            ...context.sections,
+            results: [pendingResultRow(toText(context.variables?.test_name))],
+          },
+        };
+      }
+      const mark = {
+        versionNo: version.versionNo,
+        releasedAtText: fmt(version.releasedAt),
+        releasedByName: version.releasedByName,
+        note: version.note,
+        nextUpdateText: version.nextUpdateText,
+      };
+      return {
+        ...context,
+        variables: {
+          ...context.variables,
+          ...snap.variables,
+          report_status: LabReportStatus.PROVISIONAL,
+          // `provisional_banner` asks the PDF for the page-wide red banner, watermark and disclaimer
+          // (only used when the whole document is provisional, see `provisionalBannerFor`).
+          is_provisional: 'Yes',
+          provisional_banner: 'Yes',
+          provisional_update_no: String(version.versionNo),
+          provisional_status_line: provisionalStatusLine(mark),
+          provisional_note: version.note,
+          provisional_next_update: version.nextUpdateText ?? '',
+          test_file_attachment: '',
+          test_file_attachment_without_header: '',
+        },
+        sections: {
+          ...context.sections,
+          results: [...provisionalMarkingRows(mark), ...snap.results],
+        },
+      };
+    }
+
+    if (
+      report.provisionalCount > 0 &&
+      (report.status === LabReportStatus.APPROVED ||
+        report.status === LabReportStatus.PUBLISHED)
+    ) {
+      const superseded = await this.prisma.labReportVersion.findMany({
+        where: {
+          labReportId: report.id,
+          tenantId,
+          deletedAt: null,
+          endState: LabReportVersionEndState.SUPERSEDED_BY_FINAL,
+        },
+        orderBy: { releasedAt: 'asc' },
+        select: { releasedAt: true },
+      });
+      const text = supersedesText(superseded.map((v) => fmt(v.releasedAt)));
+      if (text) {
+        return {
+          ...context,
+          variables: {
+            ...context.variables,
+            supersedes_provisional_text: text,
+          },
+          sections: {
+            ...context.sections,
+            results: [supersedesRow(text), ...results],
+          },
+        };
+      }
+    }
+    return context;
   }
 
   /**
@@ -5697,10 +6228,11 @@ export class LabReportService {
     allBranches = false,
     maskUnfinished = false,
     notesSwitches?: NotesSwitchCache,
+    printOpts: { versionNo?: number } = {},
   ): Promise<Buffer> {
     // B2B Referral Panel isolation: a panel prints only its own reports.
     await this.assertReportInActivePanel(tenantId, id);
-    // ...and only finished (Approved / Published) reports.
+    // ...and only finished (Approved / Published) or released (Provisional) reports.
     await this.assertReportPrintableForPanel(tenantId, id);
     // Referral Panel Settings — Restrict Report Access (Credit Limit/Days).
     await this.referralCredit.assertReportAccessAllowedByReportId(tenantId, id);
@@ -5716,7 +6248,7 @@ export class LabReportService {
       tenantId,
       branchId,
       wholeOrder,
-      { maskUnfinished, notesSwitches },
+      { maskUnfinished, notesSwitches, versionNo: printOpts.versionNo },
     );
     const resolvedTemplateId =
       templateId ??
@@ -5736,6 +6268,9 @@ export class LabReportService {
       tenantId,
       context,
       this.buildTestLatteContext(context),
+      undefined,
+      // a single provisional report is a document with no final test: page-wide banner + watermark
+      toText(context.variables?.provisional_banner) === 'Yes',
     );
   }
 
@@ -5904,6 +6439,11 @@ export class LabReportService {
   ): Promise<{
     latteContext: Record<string, unknown>;
     flatContext: GeneratePdfDto;
+    /**
+     * The document has a provisional test and no final one: a flat all-reports template (which cannot mark one
+     * test's block) gets the page-wide banner, watermark and disclaimer (CR-04, B8).
+     */
+    markWholeDocument: boolean;
   }> {
     const activeBranchId = this.requireBranch(branchId);
     // The order-owner branch prints every report on the order (any branch);
@@ -5939,8 +6479,10 @@ export class LabReportService {
         id: true,
         branchId: true,
         labTestId: true,
+        status: true,
         approvedAt: true,
         publishedAt: true,
+        lastReleasedVersionId: true,
       },
       orderBy: { createdAt: 'asc' },
     });
@@ -5948,6 +6490,19 @@ export class LabReportService {
       throw getReferralPanelId()
         ? new LabReportPrintNotApprovedForPanelException(orderId)
         : new OrderReportsNotFoundException(orderId);
+    }
+    // CR-04: release time of each test's live Provisional copy, for its "Reported On" date.
+    const liveVersionIds = reportRows
+      .map((r) => r.lastReleasedVersionId)
+      .filter((v): v is string => !!v);
+    const liveVersionReleasedAt = new Map<string, Date>();
+    if (liveVersionIds.length > 0) {
+      const liveVersions = await this.prisma.labReportVersion.findMany({
+        where: { id: { in: liveVersionIds }, tenantId, deletedAt: null },
+        select: { id: true, releasedAt: true },
+      });
+      for (const v of liveVersions)
+        liveVersionReleasedAt.set(v.id, v.releasedAt);
     }
 
     const { timezone, dateFormat, timeFormat } =
@@ -6062,10 +6617,34 @@ export class LabReportService {
         ),
       ),
     );
+    // "Reported On" per report and which reports the all-reports template will print (it skips a test
+    // without that date). Needed up front to know which provisional blocks share a panel page.
+    const preparedOnById = reportRows.map((r) =>
+      reportPreparedAt({
+        approvedAt: r.approvedAt,
+        publishedAt: r.publishedAt,
+        liveVersionReleasedAt: r.lastReleasedVersionId
+          ? liveVersionReleasedAt.get(r.lastReleasedVersionId)
+          : null,
+      }),
+    );
+    const blockMarking = provisionalBlockMarking(
+      reportRows.map((r, idx) => {
+        const v = contexts[idx]?.variables;
+        const isPanel = toText(v?.is_lab_panel) !== '';
+        return {
+          printable: !!preparedOnById[idx],
+          provisional: toText(v?.provisional_banner) === 'Yes',
+          panelKey: isPanel
+            ? `${toText(v?.lab_panel_code)}|${toText(v?.lab_panel_name)}`
+            : '',
+        };
+      }),
+    );
     const reports = await Promise.all(
       reportRows.map(async (r, idx) => {
         const c = contexts[idx];
-        const preparedOn = r.approvedAt ?? r.publishedAt;
+        const preparedOn = preparedOnById[idx];
         return {
           lab_test_id: r.labTestId ?? '',
           body_html: await this.buildReportBodyHtml(
@@ -6073,7 +6652,12 @@ export class LabReportService {
             tenantId,
             r.branchId ?? branchId,
             c,
+            blockMarking[idx],
           ),
+          // This test is printed as a Provisional copy (`{if $report->is_provisional}`), and its status
+          // (`$report->report_status`, e.g. PROVISIONAL / APPROVED), so a template can group or style by it.
+          is_provisional: toText(c?.variables?.provisional_banner) === 'Yes',
+          report_status: toText(c?.variables?.report_status),
           // Does this test belong to a lab panel (`$report->is_lab_panel`, a real
           // boolean for `{if}`), and which one.
           is_lab_panel: toText(c?.variables?.is_lab_panel) !== '',
@@ -6186,6 +6770,18 @@ export class LabReportService {
         qr_download_all_report: headerFields.qr_download_all_report,
       },
       flatContext,
+      // Page-wide marking for a template that cannot mark one test's block (a flat all-reports template):
+      // only when the document has a provisional test and no final (approved or published) test. A Latte
+      // all-reports template marks each provisional test's own block instead (see `buildReportBodyHtml`).
+      markWholeDocument:
+        contexts.some(
+          (c) => toText(c?.variables?.provisional_banner) === 'Yes',
+        ) &&
+        !reportRows.some(
+          (r) =>
+            r.status === LabReportStatus.APPROVED ||
+            r.status === LabReportStatus.PUBLISHED,
+        ),
     };
   }
 
@@ -6211,7 +6807,15 @@ export class LabReportService {
     tenantId: string,
     branchId: string | null,
     context: GeneratePdfDto | undefined,
+    marking?: ProvisionalBlockMarking,
   ): Promise<string> {
+    // CR-04: a provisional test carries its own banner, watermark and disclaimer INSIDE its block, so the
+    // other tests of the same document (final, not ready) print exactly as they always do. `marking`
+    // drops the banner or the disclaimer where neighbouring provisional members of one panel share them.
+    const mark = (html: string): string =>
+      toText(context?.variables?.provisional_banner) === 'Yes'
+        ? wrapProvisionalBlock(html, marking)
+        : html;
     try {
       const templateId = await this.resolvePrintTemplateId(
         tenantId,
@@ -6223,14 +6827,16 @@ export class LabReportService {
       // the template body's syntax (flat vs Latte). A Latte body keeps its
       // ezHealthTrack conditionals (hide-empty-sections, method-column reflow,
       // per-group sub-headers) working against the `$tests`/`$test` shape.
-      return await this.pdfReportTemplateService.renderReportBodyFragment(
-        templateId,
-        tenantId,
-        context ?? {},
-        this.buildTestLatteContext(context),
+      return mark(
+        await this.pdfReportTemplateService.renderReportBodyFragment(
+          templateId,
+          tenantId,
+          context ?? {},
+          this.buildTestLatteContext(context),
+        ),
       );
     } catch {
-      return this.buildTestBodyHtml(context);
+      return mark(this.buildTestBodyHtml(context));
     }
   }
 
@@ -6430,14 +7036,15 @@ export class LabReportService {
         tenantId,
       );
       if (type === 'lab_all_report' || type === 'patient_lab_all_report') {
-        const { latteContext, flatContext } = await this.buildAllReportsContext(
-          orderId,
-          tenantId,
-          branchId,
-          orderItemIds,
-          scope,
-          publishedOnly,
-        );
+        const { latteContext, flatContext, markWholeDocument } =
+          await this.buildAllReportsContext(
+            orderId,
+            tenantId,
+            branchId,
+            orderItemIds,
+            scope,
+            publishedOnly,
+          );
         // `generateLattePdf` picks the engine by the template body's syntax: a
         // Latte all-report template (`{foreach $report_tests->tests}`) uses
         // `latteContext`; a flat one (`{{#each reports}}`/`{tag}`) falls back to
@@ -6447,6 +7054,7 @@ export class LabReportService {
           tenantId,
           latteContext,
           flatContext,
+          markWholeDocument,
         );
       }
     }
@@ -7090,6 +7698,408 @@ export class LabReportService {
     });
   }
 
+  // ── Provisional Report (CR-04) ─────────────────────────────────────────────
+
+  /**
+   * Release a Provisional Report: an early, clearly marked copy of the result, while other
+   * parts of the test are still awaited. Allowed from Validation Pending (this also validates
+   * the report, so the Validate step is skipped) and from Result Done. Each release is an
+   * immutable numbered version ({@link ReleaseProvisionalDto}); a new release replaces the
+   * previous one as the current copy but keeps it in the history.
+   *
+   * Everything happens in one transaction under the report's row lock: the print is frozen, the
+   * version is stored, the status becomes Provisional. The version copies resolved text and
+   * values (see `provisional-version.util.ts`), never ids into master data.
+   *
+   * @param actorId the person releasing it (permission "Release provisional report")
+   * @param assertStatusAccess throws when the caller lacks the access permission of the status the report is in
+   * @throws ProvisionalReportNotAllowedException when the test's switch is off
+   * @throws InvalidLabReportTransitionException from any other status
+   * @throws ProvisionalReleaseConflictException when the report changed during the release
+   */
+  async releaseProvisional(
+    id: string,
+    tenantId: string,
+    branchId: string | null,
+    actorId: string,
+    dto: ReleaseProvisionalDto,
+    assertStatusAccess: (status: LabReportStatus) => Promise<void>,
+  ) {
+    this.assertStaffOnly(id);
+    const note = (dto.note ?? '').trim();
+    if (!note) {
+      throw new LabReportNotesRequiredException('release a provisional report');
+    }
+    const nextUpdateText = (dto.nextUpdateText ?? '').trim() || null;
+    const activeBranchId = this.requireBranch(branchId);
+    const report = await this.requireReport(id, tenantId, activeBranchId);
+    this.assertTransition('provisional', report.status);
+    // The release also does the step of the status the report is in (Validate from Validation Pending,
+    // Result Done access from Result Done), so the caller needs that status's own permission too.
+    await assertStatusAccess(report.status);
+    await this.assertProvisionalAllowed(report, tenantId);
+
+    // The released copy is what the report prints right now: build it from the live rules before the
+    // transaction (the freeze below applies the very same rules). The row lock then re-checks that the
+    // report did not change in between.
+    const context = await this.buildPrintContext(
+      id,
+      tenantId,
+      activeBranchId,
+      false,
+      { workingCopy: true },
+    );
+    const missing = await this.missingResultParameters(report, tenantId);
+    const rows = markAwaitedResults(context.sections?.results ?? [], missing);
+    const snapshot = buildVersionSnapshot(context.variables, rows);
+    const templateId = await this.getTestReportTemplateId(id, tenantId);
+    const releasedByName = await this.personDisplayName(actorId);
+    const deferral = await this.tatService.resolveReportingDeferral(
+      id,
+      tenantId,
+      activeBranchId,
+    );
+    const notePrintChoice = await this.freezeNotePrintChoice(tenantId, report);
+
+    return this.prisma.withTenant(tenantId, async (tx) => {
+      await this.lockReportForWrite(tx, tenantId, id);
+      const locked = await tx.labReport.findUnique({
+        where: { id },
+        select: {
+          status: true,
+          savedAt: true,
+          submittedAt: true,
+          lastReleasedVersionId: true,
+          provisionalCount: true,
+          firstProvisionalAt: true,
+        },
+      });
+      if (!locked) throw new LabReportNotFoundException(id);
+      this.assertTransition('provisional', locked.status);
+      // Same status and same last save / submit as when the copy was built, or the copy may be stale.
+      if (
+        locked.status !== report.status ||
+        locked.savedAt?.getTime() !== report.savedAt?.getTime() ||
+        locked.submittedAt?.getTime() !== report.submittedAt?.getTime()
+      ) {
+        throw new ProvisionalReleaseConflictException(id);
+      }
+
+      const now = new Date();
+      const fromValidationPending =
+        locked.status === LabReportStatus.VALIDATION_PENDING;
+      await this.freezeReportPrint(tx, tenantId, id);
+      if (fromValidationPending) {
+        // Releasing from Validation Pending validates the report on the way (no Validate click).
+        await this.recordHistory(
+          tx,
+          tenantId,
+          id,
+          LabReportStatus.VALIDATION_PENDING,
+          LabReportStatus.RESULT_DONE,
+          'validate',
+          actorId,
+        );
+      }
+      const versionNo = locked.provisionalCount + 1;
+      const version = await tx.labReportVersion.create({
+        data: {
+          tenantId,
+          branchId: report.branchId,
+          labReportId: id,
+          versionNo,
+          note,
+          nextUpdateText,
+          releasedById: actorId,
+          releasedByName,
+          releasedAt: now,
+          templateId,
+          snapshot: snapshot as unknown as Prisma.InputJsonValue,
+        },
+      });
+      if (locked.lastReleasedVersionId) {
+        // The earlier copy stays in the history, marked as replaced by this one.
+        await tx.labReportVersion.update({
+          where: { id: locked.lastReleasedVersionId },
+          data: {
+            endState: LabReportVersionEndState.REPLACED,
+            endedAt: now,
+            endedById: actorId,
+          },
+        });
+      }
+      const updated = await tx.labReport.update({
+        where: { id },
+        data: {
+          status: LabReportStatus.PROVISIONAL,
+          lastReleasedVersionId: version.id,
+          provisionalCount: versionNo,
+          firstProvisionalAt: locked.firstProvisionalAt ?? now,
+          ...(fromValidationPending
+            ? {
+                validatedAt: now,
+                validatedBy: actorId,
+                reportingDeferredUntil: deferral.deferredUntil,
+              }
+            : {}),
+          ...notePrintChoice,
+        },
+      });
+      await this.recordHistory(
+        tx,
+        tenantId,
+        id,
+        LabReportStatus.RESULT_DONE,
+        LabReportStatus.PROVISIONAL,
+        'release_provisional',
+        actorId,
+        note,
+      );
+      return { ...updated, version: { id: version.id, versionNo } };
+    });
+  }
+
+  /**
+   * Releasing a Provisional Report, its version history and its reprint are lab-side actions: a B2B
+   * Referring Panel session (which reaches every `/lab-reports` path) is refused here, whatever
+   * permissions it holds. B2B only ever prints the last released copy, through the normal print.
+   * @throws ReferralPanelAccessDeniedException in a B2B session
+   */
+  private assertStaffOnly(reportId: string): void {
+    if (getReferralPanelId()) {
+      throw new ReferralPanelAccessDeniedException(
+        'lab-report-provisional',
+        reportId,
+      );
+    }
+  }
+
+  /**
+   * Whether the report's test allows a Provisional Report: the "Allow Provisional Report" switch
+   * of the test the branch works it with (the performing entry once the report moved to another
+   * branch, else the panel member's own test, else the order line's test). A panel report that has
+   * no member test never qualifies.
+   * @throws ProvisionalReportNotAllowedException
+   */
+  private async assertProvisionalAllowed(
+    report: { id: string; memberBranchLabTestId: string | null },
+    tenantId: string,
+  ): Promise<void> {
+    const entrySelect = {
+      allowProvisionalReport: true,
+      sourceLabTestId: true,
+    } as const;
+    const full = await this.prisma.labReport.findFirst({
+      where: { id: report.id, tenantId, deletedAt: null },
+      select: {
+        performingEntry: { select: entrySelect },
+        orderItem: {
+          select: {
+            branchLabPanelId: true,
+            branchLabTest: { select: entrySelect },
+          },
+        },
+      },
+    });
+    const memberEntry =
+      !full?.performingEntry && report.memberBranchLabTestId
+        ? await this.prisma.branchLabTest.findFirst({
+            where: { id: report.memberBranchLabTestId },
+            select: entrySelect,
+          })
+        : null;
+    const master = await this.masterProvisionalFlags(tenantId, [
+      full?.performingEntry,
+      memberEntry,
+      full?.orderItem.branchLabTest,
+    ]);
+    const allowed = provisionalAllowedFor({
+      performingEntry: resolveEntrySwitch(full?.performingEntry, master),
+      memberEntry: resolveEntrySwitch(memberEntry, master),
+      hasMemberTest: !!report.memberBranchLabTestId,
+      isPanelLine: !!full?.orderItem.branchLabPanelId,
+      lineEntry: resolveEntrySwitch(full?.orderItem.branchLabTest, master),
+    });
+    if (!allowed) {
+      throw new ProvisionalReportNotAllowedException(report.id);
+    }
+  }
+
+  /**
+   * The "Allow Provisional Report" switch of the Master Data tests that price-list entries were copied
+   * from. The switch is read from there (not from each price-list copy) so a test that is ON is ON for
+   * every price list and branch at once, with no Sync step needed.
+   *
+   * @param entries the entries a decision depends on
+   * @returns Master Data switch by Master Data test id (only tests that still exist)
+   */
+  private async masterProvisionalFlags(
+    tenantId: string,
+    entries: ProvisionalEntrySource[],
+  ): Promise<Map<string, boolean>> {
+    const ids = [
+      ...new Set(
+        entries
+          .map((e) => e?.sourceLabTestId)
+          .filter((id): id is string => !!id),
+      ),
+    ];
+    if (ids.length === 0) return new Map();
+    const tests = await this.prisma.labTest.findMany({
+      where: { id: { in: ids }, tenantId, deletedAt: null },
+      select: { id: true, allowProvisionalReport: true },
+    });
+    return new Map(tests.map((t) => [t.id, t.allowProvisionalReport]));
+  }
+
+  /** Parameters of the report's test that have no result row yet (they print "Result awaited"). */
+  private async missingResultParameters(
+    report: { id: string; labTestId: string | null },
+    tenantId: string,
+  ): Promise<Array<{ name: string; group: string }>> {
+    if (!report.labTestId) return [];
+    const [params, values] = await Promise.all([
+      this.fetchResultParams(report.labTestId),
+      this.prisma.labReportResultValue.findMany({
+        where: { labReportId: report.id, tenantId, deletedAt: null },
+        select: { resultParamId: true },
+      }),
+    ]);
+    const have = new Set(values.map((v) => v.resultParamId));
+    return params
+      .filter((p) => !have.has(p.id))
+      .map((p) => ({ name: p.parameterName, group: p.groupName ?? '' }));
+  }
+
+  /** A person's display name for the "released by" line. */
+  private async personDisplayName(personId: string): Promise<string> {
+    const p = await this.prisma.person.findUnique({
+      where: { id: personId },
+      select: { firstName: true, middleName: true, lastName: true },
+    });
+    return p
+      ? [p.firstName, p.middleName, p.lastName].filter(Boolean).join(' ')
+      : '';
+  }
+
+  /**
+   * End the report's live provisional version, if it has one: stamp how it ended and clear the
+   * pointer, so Registration and B2B stop printing it. Called inside the caller's transaction,
+   * after the row lock.
+   *
+   * @returns true when a live version was ended
+   */
+  private async endLiveVersion(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    reportId: string,
+    endState: LabReportVersionEndState,
+    actorId: string | null,
+    endNote?: string,
+  ): Promise<boolean> {
+    const r = await tx.labReport.findFirst({
+      where: { id: reportId, tenantId },
+      select: { lastReleasedVersionId: true },
+    });
+    if (!r?.lastReleasedVersionId) return false;
+    await tx.labReportVersion.update({
+      where: { id: r.lastReleasedVersionId },
+      data: {
+        endState,
+        endedAt: new Date(),
+        endedById: actorId,
+        endNote: endNote ?? null,
+      },
+    });
+    await tx.labReport.update({
+      where: { id: reportId },
+      data: { lastReleasedVersionId: null },
+    });
+    return true;
+  }
+
+  /**
+   * The provisional versions of a report, newest first, for the version history table. The
+   * current copy is flagged; every other version shows how it ended.
+   */
+  async listVersions(id: string, tenantId: string, branchId: string | null) {
+    this.assertStaffOnly(id);
+    const activeBranchId = this.requireBranch(branchId);
+    const report = await this.requireReport(id, tenantId, activeBranchId, {
+      forRead: true,
+      allowLocked: true,
+    });
+    const rows = await this.prisma.labReportVersion.findMany({
+      where: { labReportId: id, tenantId, deletedAt: null },
+      orderBy: { versionNo: 'desc' },
+      select: {
+        id: true,
+        versionNo: true,
+        note: true,
+        nextUpdateText: true,
+        releasedById: true,
+        releasedByName: true,
+        releasedAt: true,
+        endState: true,
+        endedAt: true,
+        endNote: true,
+      },
+    });
+    return rows.map((v) => ({
+      ...v,
+      isCurrent: v.id === report.lastReleasedVersionId,
+    }));
+  }
+
+  /**
+   * Print one released version exactly as it was released (the history reprint). Always works,
+   * whatever happened to the version afterwards; the screen shows its state, the paper does not.
+   * Staff only: the B2B endpoint allow-list does not include it.
+   */
+  async printVersion(
+    id: string,
+    versionNo: number,
+    tenantId: string,
+    branchId: string | null,
+    templateId?: string,
+  ): Promise<Buffer> {
+    this.assertStaffOnly(id);
+    // Version numbers start at 1 and fit the database column: anything else is simply "not found"
+    // (0 used to print the current copy, a huge number used to be a server error).
+    if (
+      !Number.isInteger(versionNo) ||
+      versionNo < 1 ||
+      versionNo > 2147483647
+    ) {
+      throw new LabReportVersionNotFoundException(id, versionNo);
+    }
+    // Reprint with the layout the copy was released with, when it is still available.
+    let layoutId = templateId;
+    if (!layoutId) {
+      const stored = await this.prisma.labReportVersion.findFirst({
+        where: { labReportId: id, tenantId, versionNo, deletedAt: null },
+        select: { templateId: true },
+      });
+      if (
+        stored?.templateId &&
+        (await this.isActiveTemplate(stored.templateId, tenantId))
+      ) {
+        layoutId = stored.templateId;
+      }
+    }
+    return this.print(
+      id,
+      tenantId,
+      branchId,
+      layoutId,
+      'lab_report',
+      false,
+      false,
+      undefined,
+      { versionNo },
+    );
+  }
+
   /**
    * Freeze how every reading of a report prints (see `print-snapshot.util.ts`). Called by `validate()`
    * inside its transaction; it overwrites any earlier snapshot, so a report that was reopened and is
@@ -7236,6 +8246,19 @@ export class LabReportService {
 
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
+      // A rejected result must not stay printable: end the provisional copy and drop the frozen print
+      // (a Provisional report had one; the next Validate freezes it afresh).
+      await this.endLiveVersion(
+        tx,
+        tenantId,
+        id,
+        LabReportVersionEndState.REJECTED,
+        actorId,
+        notes,
+      );
+      if (report.status === LabReportStatus.PROVISIONAL) {
+        await this.clearReportPrintFreeze(tx, tenantId, id);
+      }
       const updated = await tx.labReport.update({
         where: { id },
         data: { status: LabReportStatus.RESULT_REJECTED },
@@ -7441,6 +8464,15 @@ export class LabReportService {
 
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
+      // Approving the final report replaces any provisional copy: mark it, and Registration / B2B
+      // print the final report from now on.
+      await this.endLiveVersion(
+        tx,
+        tenantId,
+        id,
+        LabReportVersionEndState.SUPERSEDED_BY_FINAL,
+        actorId,
+      );
       const updated = await tx.labReport.update({
         where: { id },
         data: {
@@ -7736,6 +8768,14 @@ export class LabReportService {
       });
       const statusNow = current?.status ?? report.status;
       this.assertRerunAllowed(id, statusNow);
+      // The result is being redone: a released provisional copy is withdrawn.
+      await this.endLiveVersion(
+        tx,
+        tenantId,
+        id,
+        LabReportVersionEndState.WITHDRAWN_RERUN,
+        actorId,
+      );
       const now = new Date();
       await tx.labReportResultValue.updateMany({
         where: { labReportId: id, deletedAt: null },
@@ -7775,6 +8815,14 @@ export class LabReportService {
           validatedBy: null,
           approvedAt: null,
           approvedBy: null,
+          // The earlier approval's signatories go too: a provisional release in the new round must not
+          // carry them (they are chosen again at the next Approve).
+          signatoryAuthority1Id: null,
+          signatoryAuthority1Type: null,
+          signatoryAuthority2Id: null,
+          signatoryAuthority2Type: null,
+          signatoryAuthority3Id: null,
+          signatoryAuthority3Type: null,
           publishedAt: null,
           publishedBy: null,
           // Re-run reopens the TAT clock (agreed behaviour): drop the frozen

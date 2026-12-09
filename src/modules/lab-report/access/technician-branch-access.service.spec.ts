@@ -81,6 +81,7 @@ function build(setup: Setup) {
   const svc = new TechnicianBranchAccessService(
     prisma as never,
     users as never,
+    { getTimeZone: jest.fn().mockResolvedValue('Asia/Kolkata') } as never,
   );
   return { svc, prisma, users };
 }
@@ -205,6 +206,7 @@ describe('TechnicianBranchAccessService — which branches', () => {
     const scope = await svc.resolveScope(TENANT, PERSON, ACTIVE, undefined);
     expect(scope).toEqual({
       rules: [{ branchId: A, statuses: 'ALL', senderLinked: false }],
+      timeZone: 'Asia/Kolkata',
     });
     expect(prisma.userBranchProfile.findMany).not.toHaveBeenCalled();
   });

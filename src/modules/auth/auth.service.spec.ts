@@ -169,6 +169,7 @@ describe('AuthService — switchProfile / refresh context', () => {
       personId: 'p1',
       branchId: 'branch-B',
       authRole: { key: 'doctor' },
+      tokenType: 'business', // business refresh tokens only (patient tokens are refused)
       isUsed: false,
       isRevoked: false,
       expiresAt: new Date(Date.now() + 86_400_000),
@@ -219,6 +220,7 @@ describe('AuthService — switchProfile / refresh context', () => {
     personId: 'p1',
     branchId: 'branch-B',
     authRole: { key: 'doctor' },
+    tokenType: 'business', // business refresh tokens only (patient tokens are refused)
     isUsed: false,
     isRevoked: false,
     expiresAt: new Date(Date.now() + 86_400_000),

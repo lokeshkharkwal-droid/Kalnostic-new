@@ -155,4 +155,31 @@ export class LabPanelController {
   ) {
     return this.labPanelService.remove(masterDataId, panelId, tenantId);
   }
+
+  /**
+   * Sync this Tenant Master Data lab panel to every branch that already holds a
+   * copy of it (the "second API" of the Business Admin edit → sync flow, spec
+   * §4). Overwrites each branch copy and rebuilds its membership onto the
+   * branch's own test copies; when the panel has been deleted, removes the
+   * copies. New panels are NOT pushed — branches pull those via "Import Master
+   * Data". Call this after the edit/delete has been saved.
+   */
+  @Post(':panelId/sync-to-branches')
+  @RequireAnyPermission(...ADMIN_KEY_GROUPS.PANEL_UPDATE)
+  @Audit({
+    module: AuditModule.LAB_PANEL,
+    action: AuditAction.UPDATE,
+    description: 'Synchronised a lab panel to all branches',
+  })
+  syncToBranches(
+    @CurrentTenant() tenantId: string,
+    @Param('masterDataId') masterDataId: string,
+    @Param('panelId') panelId: string,
+  ) {
+    return this.labPanelService.propagatePanelToAllBranches(
+      tenantId,
+      masterDataId,
+      panelId,
+    );
+  }
 }

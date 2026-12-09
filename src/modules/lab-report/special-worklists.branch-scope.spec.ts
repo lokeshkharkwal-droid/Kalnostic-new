@@ -1,3 +1,4 @@
+import { reportDateWhere } from './utils/worklist-report-filters.util';
 import { LabReportStatus } from '@prisma/client';
 import type { WorklistBranchScope } from './access/worklist-branch-scope';
 import { CriticalAlertService } from './critical-alert.service';
@@ -129,31 +130,31 @@ describe.each(CASES)('$name worklist — order-date filter', (c) => {
     expect(w2).not.toHaveProperty('labReport');
   });
 
-  it('a range limits rows to that inclusive order-date range, keeping the branch scope', async () => {
-    const w = await listWhere(c, own, {
-      dateFrom: '2026-11-04',
-      dateTo: '2026-11-10',
-    });
+  it('a range limits rows by the SAME rule as the main worklist (collection day, else order date), on the lab clock', async () => {
+    const w = await listWhere(
+      c,
+      { ...own, timeZone: 'Asia/Kolkata' },
+      { dateFrom: '2026-11-04', dateTo: '2026-11-10' },
+    );
     expect(w).toMatchObject({
       tenantId: 't1',
       deletedAt: null,
       OR: [{ labReport: { is: { branchId: 'A' } } }],
-      labReport: {
-        is: {
-          orderItem: {
-            is: {
-              order: {
-                is: {
-                  orderDate: {
-                    gte: new Date('2026-11-04T00:00:00.000Z'),
-                    lte: new Date('2026-11-10T00:00:00.000Z'),
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
     });
+    expect(w).toHaveProperty(
+      'labReport.is',
+      reportDateWhere('2026-11-04', '2026-11-10', 'Asia/Kolkata'),
+    );
+  });
+
+  it('without a time zone the days are UTC days (the older behaviour)', async () => {
+    const w = await listWhere(c, own, {
+      dateFrom: '2026-11-04',
+      dateTo: '2026-11-10',
+    });
+    expect(w).toHaveProperty(
+      'labReport.is',
+      reportDateWhere('2026-11-04', '2026-11-10'),
+    );
   });
 });

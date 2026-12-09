@@ -2340,3 +2340,13 @@ DROP POLICY IF EXISTS internal_referral_edit_logs_tenant_isolation ON internal_r
 CREATE POLICY internal_referral_edit_logs_tenant_isolation ON internal_referral_edit_logs
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── lab_report_versions ───────────────────────────────────────────────────────
+-- CR-04 Provisional Report: immutable numbered versions of a released Provisional
+-- report. Tenant-scoped, never global.
+ALTER TABLE lab_report_versions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lab_report_versions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS lab_report_versions_tenant_isolation ON lab_report_versions;
+CREATE POLICY lab_report_versions_tenant_isolation ON lab_report_versions
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());

@@ -154,7 +154,7 @@ export class DeltaCheckService {
       where: {
         tenantId,
         ...worklistRowBranchWhere(scope),
-        ...worklistRowDateWhere(dates),
+        ...worklistRowDateWhere(dates, scope.timeZone),
         deletedAt: null,
       },
       include: DELTA_CHECK_INCLUDE,

@@ -128,7 +128,7 @@ export class SubscriptionService {
     if (tenant.subscriptionRegisteredAt) {
       const existing = await this.client.getClient(peer, businessId);
       const record = this.client.isOk(existing)
-        ? (existing?.data?.original as SubscriptionClientRecord | undefined)
+        ? existing?.data?.original
         : undefined;
       if (!record || Object.keys(record).length === 0) {
         // Never report success with an empty body: the local flag says

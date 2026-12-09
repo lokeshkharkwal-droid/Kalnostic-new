@@ -543,7 +543,7 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>POST /siteadmin/master-data/abnormal-flag-logic/reset-to-bold?tenantId=…</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ — for the <code>tenantId</code> query param, update all the tenant's result parameters from Abnormal Flag Logic BOLD_AND_RED → BOLD_ONLY ("Bold") (returns <code>{ parametersUpdated }</code>); other styles untouched</td></tr>
   <tr><td>GET /master-data/tenant</td><td>Business JWT</td><td>get-or-create the tenant-level Tenant Master Data singleton (branchId NULL)</td></tr>
   <tr><td>GET /master-data/branch</td><td>Business JWT</td><td>get-or-create the active branch's Branch Master Data (branch from JWT)</td></tr>
-  <tr><td>POST /master-data/branch/import-from-tenant</td><td>Business JWT</td><td>sync Tenant Master Data → active Branch Master Data (full overwrite, tests + panels); also carries each test/panel TAT into its Lab Test/Panel List copies in every list (empty or un-customised copies only — branch-customised TAT is kept). Branch Master Data test/panel update, bulk-edit and Excel update propagate TAT the same way</td></tr>
+  <tr><td>POST /master-data/branch/import-from-tenant</td><td>Business JWT</td><td>sync Tenant Master Data → active Branch Master Data (tests + panels). Body <code>overrideBranchEditable</code> = Yes/No modal: <b>true</b> = full overwrite incl. branch-editable fields + orphan removal; <b>false</b> (default) = additive only (import new, keep existing branch config). Also carries each test/panel TAT into its Lab Test/Panel List copies in every list (empty or un-customised copies only — branch-customised TAT is kept)</td></tr>
   <tr><td>POST /master-data/:masterDataId/lab-tests</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /master-data/:masterDataId/lab-tests</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /master-data/:masterDataId/lab-tests/listing</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
@@ -552,6 +552,7 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>GET /master-data/:masterDataId/lab-tests/:labTestId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>PATCH /master-data/:masterDataId/lab-tests/:labTestId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>POST /master-data/:masterDataId/lab-tests/:labTestId/versions</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
+  <tr><td>POST /master-data/:masterDataId/lab-tests/:labTestId/sync-to-branches</td><td>Business JWT</td><td><b>required</b> <code>master_data__update_test</code> · "second API" of the edit→sync flow: propagate this tenant test to every branch that holds a copy (business-owned fields overwrite, branch-editable preserved; a deleted test is removed). New tests aren't pushed → {branchesUpdated, branchesDeleted}</td></tr>
   <tr><td>POST /master-data/:masterDataId/lab-tests/clone</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>DELETE /master-data/:masterDataId/lab-tests/:labTestId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /lab-tests/templates</td><td>Business JWT</td><td>browse Site Admin templates (read-only)</td></tr>
@@ -565,6 +566,7 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>PATCH /master-data/:masterDataId/lab-panels/bulk</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /master-data/:masterDataId/lab-panels/:panelId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>PATCH /master-data/:masterDataId/lab-panels/:panelId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
+  <tr><td>POST /master-data/:masterDataId/lab-panels/:panelId/sync-to-branches</td><td>Business JWT</td><td><b>required</b> ANY of <code>master_data__update_lab_panel</code>/<code>edit_the_panel</code> · "second API" of the edit→sync flow: propagate this tenant panel to every branch that holds a copy (overwrite + membership rebuild; a deleted panel is removed). New panels aren't pushed → {branchesUpdated, branchesDeleted}</td></tr>
   <tr><td>DELETE /master-data/:masterDataId/lab-panels/:panelId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /lab-panels/templates</td><td>Business JWT</td><td>browse Site Admin templates (read-only)</td></tr>
   <tr><td>GET /lab-panels/templates/:id</td><td>Business JWT</td><td>browse Site Admin template (read-only)</td></tr>
@@ -3505,6 +3507,49 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <code>1e3</code> and text are not, and print Normal under Default.</p>
 </div>
 
+<div class="ep" id="lr-provisional">
+  <div><span class="m post">POST</span><span class="path">/api/v1/lab-reports/:id/provisional</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Release provisional report + the access permission of the report's current status</span></div>
+  <p>Release a <b>Provisional Report</b> (CR-04): an early, clearly marked copy of the result while parts of the test are still awaited.
+  Body <code>{ "note": string (required, max 2000), "nextUpdateText"?: string (max 200) }</code>. Allowed from
+  <code>VALIDATION_PENDING</code> (the report is validated on the way: history shows <code>validate</code> then
+  <code>release_provisional</code>) and from <code>RESULT_DONE</code>; the status becomes <code>PROVISIONAL</code>.
+  The test's <b>Allow Provisional Report</b> switch (<code>allowProvisionalReport</code>, Master Data, default off) must be on; it is read from
+  the Master Data test itself (the price-list copy is only a fallback when that test cannot be found), so it holds for every price list and
+  branch at once, with no Sync step. A panel report with no member test never qualifies. Releasing also does the step of the status the report is
+  in, so the caller needs the matching access permission as well: "Access to validation pending" from Validation Pending, "Access to result done"
+  from Result Done (<span class="pill">403 PERMISSION_DENIED</span> otherwise, nothing written). A provisional paper never carries a signature.</p>
+  <p>Each release stores an immutable numbered version (<code>lab_report_versions</code>): the resolved header and content text, the
+  printed result rows (marks, colours, units, ranges, parameter notes, Overall Result) with <code>Result awaited</code> for blank or
+  missing parameters. A new release replaces the previous copy (marked <code>REPLACED</code>). Returns the report plus
+  <code>version: { id, versionNo }</code>. Errors: <span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span>,
+  <span class="pill">409 PROVISIONAL_RELEASE_CONFLICT</span> (the report was saved or submitted again while the copy was built),
+  <span class="pill">422 LAB_REPORT_NOTES_REQUIRED</span>, <span class="pill">422 PROVISIONAL_REPORT_NOT_ALLOWED</span>, <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span> (a B2B Referring Panel session is always refused). The release permission defaults to ON only for roles whose baseline already holds it and that hold both "Access to validation pending" and "Access to result done".</p>
+  <p><b>What happens next.</b> Registration and B2B print only the last released version (marked: red "PROVISIONAL, NOT FINAL" box with
+  the status line, "Next update expected", the note; page-wide banner, watermark and disclaimer when the document has no final test), never
+  the working copy; patients never see it (the public and patient-portal pages show Provisional as Result Done / not published). Edit Report
+  sends it back to Saved but keeps the released copy live. Approve (from Result Done or Provisional) marks the live copy
+  <code>SUPERSEDED_BY_FINAL</code> and the final print says "This final report supersedes provisional report(s) issued on …". Reject
+  (Validation Pending or Provisional) marks it <code>REJECTED</code>; Re-Run marks it <code>WITHDRAWN_RERUN</code>. A live released copy
+  still blocks order cancel, return to sender and test removal, and counts as done in the order status.</p>
+</div>
+
+<div class="ep" id="lr-versions">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id/versions</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Access to provisional</span></div>
+  <p>The released Provisional versions of a report, newest first: <code>{ id, versionNo, note, nextUpdateText, releasedById,
+  releasedByName, releasedAt, endState, endedAt, endNote, isCurrent }[]</code>. <code>endState</code> is null for the current copy, else
+  <code>REPLACED</code>, <code>SUPERSEDED_BY_FINAL</code>, <code>WITHDRAWN_RERUN</code> or <code>REJECTED</code>. Staff only: B2B sessions get <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>.</p>
+</div>
+
+<div class="ep" id="lr-version-print">
+  <div><span class="m post">POST</span><span class="path">/api/v1/lab-reports/:id/versions/:versionNo/print</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Access to provisional</span></div>
+  <p>Reprint one released version exactly as it was released (PDF). Always works, whatever happened to the version afterwards. Staff
+  only: B2B sessions get <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>. Uses the layout the copy was released with when it is still active; an optional body
+  <code>{ templateId }</code> (as on <code>POST /lab-reports/:id/print</code>) wins. <span class="pill">404 LAB_REPORT_VERSION_NOT_FOUND</span> for an unknown number, and also for 0, a negative number or one above 2147483647; 400 for a non-integer.</p>
+</div>
+
 <div class="ep" id="ort-apply">
   <div><span class="m patch">PATCH</span><span class="path">/api/v1/lab-reports/:id/overall-result/:resultParamId</span></div>
   <div class="tags"><span class="tag biz">business JWT</span></div>
@@ -3648,6 +3693,45 @@ length of the matching notes list.</p>
   <p>Every worklist row carries <code>noteCounts: { ORDER, SAMPLE, TECH }</code> — what
   <code>GET /lab-reports/:id/notes</code> lists for that row (same order, same branch as the row's report), so every
   test of an order shows the same counts. Drives the Sample / Technician Notes icons beside Report Status.</p>
+</div>
+
+<div class="ep" id="technician-worklist-extra-filters">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports · /lab-reports/counts · /lab-reports/tat/summary</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Reporting worklist filters (Technician &gt; Reporting), all optional and combinable with every other filter; the
+  status counts and the TAT summary follow them too. Bruno: <code>bruno/50 Technician Reporting/01 Reporting Worklist</code>,
+  request 01.</p>
+  <ul>
+    <li><code>categoryId</code> / <code>subCategoryId</code> (UUID): reports whose test sits in that category / sub-category
+    (the tenant test's or a branch copy's, the same rule as the Accession lists). A panel member report is judged by its own test.</li>
+    <li><code>internalCenterId</code> (UUID), "Internal Ref. Center": the collection-centre branch the report came from. A
+    report matches when its order was registered at that branch, or one of its samples was sent from it on an INTERNAL
+    transfer. Options: <code>GET /branches/options?branchType=COLLECTION_CENTER</code>.</li>
+    <li><code>externalCenterName</code> (text, up to 255), "External Ref. Center": the partner lab a sample of the report was
+    forwarded to on a current EXTERNAL transfer, matched as a whole name ignoring upper / lower case, edge spaces and accent encoding; <code>%</code>, <code>_</code> and <code>\</code> are ordinary characters (blank = no filter). A transfer that was rejected or repeat-requested no longer counts (same for Outsource and Internal Ref. Center: the filter means where the sample is now).
+    Options: <code>GET /lab-reports/external-center-options</code> (below).</li>
+    <li><code>outsourceCenterId</code> (UUID), "Outsource Center": the Outsource Center chosen on the order line, or the one a
+    sample was outsourced to later from Accession (an OUTSOURCE transfer). Options: <code>GET /outsource-centers</code>.</li>
+    <li><code>orderStatus</code>: the order's overall progress (Order Console "Order Status"): <code>PENDING</code>,
+    <code>PARTIALLY_COMPLETED</code>, <code>COMPLETED</code>, <code>APPROVED</code>, <code>PUBLISHED</code>. Not the same as
+    <code>status</code> (one report's status). With <code>dateFrom</code>/<code>dateTo</code> set, only orders that have a report in that range are examined. More than about 60,000 such orders → <span class="pill">400 WORKLIST_ORDER_STATUS_RANGE_TOO_WIDE</span> (choose a shorter range).</li>
+  </ul>
+  <p>A non-UUID id or an unknown <code>orderStatus</code> → <span class="pill">400 VALIDATION_ERROR</span>. So is a day that does not exist (<code>2026-02-30</code>) and a <code>limit</code> above 200.</p>
+  <p><b>Date range.</b> <code>dateFrom</code>/<code>dateTo</code> (<code>YYYY-MM-DD</code>, both inclusive) now mean the day the
+  report's sample was <b>collected</b> (<code>order_samples.collected_at</code>; a plain day is that day on the lab's clock, the tenant's time zone such as Asia/Kolkata, so a 00:30 collection stays on its own day;
+  a report made from several samples matches when any live sample was collected in the range). A report with no collected
+  sample falls back to its <b>order date</b>, so it never drops out of a date-filtered list. The status counts, the TAT summary and
+  the five special worklists (re-run, critical alerts, out of range, delta check, scheduled tests) use the same rule.</p>
+</div>
+
+<div class="ep" id="technician-external-center-options">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/external-center-options</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Options for the "External Ref. Center" filter: the partner labs samples were forwarded to on an EXTERNAL transfer.
+  A partner has no master record, so these are the distinct names in use (live transfers, A–Z; names that differ only in
+  case or surrounding spaces are one option). Query: <code>search</code> (name contains, case-insensitive), <code>page</code>,
+  <code>limit</code>. Returns <code>{ data: [{ id, name }], total, page, limit }</code>; <code>id</code> is the name itself, to send as
+  <code>externalCenterName</code>. Bruno: request 39.</p>
 </div>
 
 <h2 id="accession-settings">Accession — Module Settings</h2>
