@@ -33,8 +33,10 @@ docs {
   Query (all optional):
   - `branchId` — omitted = own branch; a branch id; or `all` (every authorised branch).
   - `dateFrom`, `dateTo` — the Reporting screen's date filter (`YYYY-MM-DD`,
-    inclusive). Rows are limited to reports whose ORDER date (`orders.order_date`)
-    is in range — the same column and semantics as `GET /lab-reports`, so every
-    view of the screen agrees. Omitted = no date limit. Invalid → 400
+    inclusive). Rows are limited to reports whose sample was COLLECTED in range
+    (`order_samples.collected_at`, whole UTC days; any live sample of the report),
+    or, for a report with no collected sample, whose ORDER date
+    (`orders.order_date`) is in range — the same rule as `GET /lab-reports`, so
+    every view of the screen agrees. Omitted = no date limit. Invalid → 400
     `VALIDATION_ERROR`.
 }

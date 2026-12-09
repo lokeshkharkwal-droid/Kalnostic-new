@@ -1,3 +1,4 @@
+import { IsRealCalendarDate } from '../../../common/validators/is-real-calendar-date.validator';
 import { LabReportStatus, SampleStatus } from '@prisma/client';
 import { Type } from 'class-transformer';
 import {
@@ -10,9 +11,14 @@ import {
   IsString,
   IsUUID,
   Matches,
+  Max,
   MaxLength,
   Min,
 } from 'class-validator';
+import {
+  ORDER_REPORT_STATUSES,
+  type OrderReportStatus,
+} from '../../../common/utils/derive-report-status.util';
 import {
   BRANCH_OR_ALL_MESSAGE,
   BRANCH_OR_ALL_PATTERN,
@@ -59,10 +65,12 @@ export class ListLabReportsDto {
 
   @IsOptional()
   @IsDateString()
+  @IsRealCalendarDate()
   dateFrom?: string;
 
   @IsOptional()
   @IsDateString()
+  @IsRealCalendarDate()
   dateTo?: string;
 
   @IsOptional()
@@ -84,6 +92,55 @@ export class ListLabReportsDto {
   @IsOptional()
   @IsUUID()
   branchLabTestId?: string;
+
+  /**
+   * "Category" filter — reports whose test sits in this category (the tenant test's
+   * or a branch copy's category, the same rule as the Accession lists). A panel's
+   * member report is judged by its own test.
+   */
+  @IsOptional()
+  @IsUUID()
+  categoryId?: string;
+
+  /** "Sub-category" filter — same rule as `categoryId`, on the test's sub-category. */
+  @IsOptional()
+  @IsUUID()
+  subCategoryId?: string;
+
+  /**
+   * "Internal Ref. Center" filter — the collection-centre branch the report came from: its order was registered
+   * at that branch, or one of its samples was sent from it on an internal transfer.
+   */
+  @IsOptional()
+  @IsUUID()
+  internalCenterId?: string;
+
+  /**
+   * "External Ref. Center" filter — the partner lab (name, as typed in Accession) a sample of the report was
+   * forwarded to on an external transfer. Matched as a whole name, ignoring upper / lower case.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  externalCenterName?: string;
+
+  /**
+   * "Outsource Center" filter — the Outsource Center chosen on the order line, or the one a sample was outsourced
+   * to later from Accession.
+   */
+  @IsOptional()
+  @IsUUID()
+  outsourceCenterId?: string;
+
+  /**
+   * "Order Status" filter — the ORDER's overall reporting progress, the Order Console's
+   * "Order Status" (Pending, Partially Completed, Completed, Approved, Published), derived from
+   * every test of the order by `deriveReportStatus`. Distinct from `status`, which is one
+   * report's own status.
+   */
+  @IsOptional()
+  @IsIn(ORDER_REPORT_STATUSES)
+  orderStatus?: OrderReportStatus;
 
   /**
    * Patient Entry's "this patient's other tests in the same status" view —
@@ -140,6 +197,7 @@ export class ListLabReportsDto {
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(200)
   @Type(() => Number)
   limit?: number;
 }

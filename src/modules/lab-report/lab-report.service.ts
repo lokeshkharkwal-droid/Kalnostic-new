@@ -1,6 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { dateOnlyRange } from '../../common/utils/date-range.util';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { PDFDocument } from 'pdf-lib';
 import {
@@ -19,6 +18,7 @@ import {
   ResultFlagOption,
   ResultValueSource,
   SampleStatus,
+  TransferKind,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { calendarDayIn, exactBirthDate } from '../../common/utils/age-dob.util';
@@ -169,6 +169,7 @@ import {
   OrderReportsNotFoundException,
   ReportingWindowClosedException,
   AbnormalStyleChangeNotAllowedException,
+  WorklistOrderStatusRangeTooWideException,
 } from './exceptions/lab-report.exceptions';
 import {
   abnormalFlagStyle,
@@ -191,6 +192,15 @@ import {
 import { pickDisplayBranchId } from './utils/display-branch.util';
 import { findReceiverReturns } from '../accession/utils/returned-by-receiver.util';
 import { escapeLike } from '../accession/utils/like-escape.util';
+import {
+  externalCenterWhere,
+  internalCenterWhere,
+  normalizePartnerName,
+  outsourceCenterWhere,
+  reportDateWhere,
+} from './utils/worklist-report-filters.util';
+import { labTestIdsInClassification } from '../../common/utils/classification-test-ids.util';
+import { splitOrdersByOrderStatus } from '../../common/utils/order-overall-status.util';
 import {
   NO_MEMBER_MATCHES,
   type MemberEntryMatches,
@@ -391,6 +401,9 @@ export function assertLabReportPanelOwnership(
  * Highlight style) and the frozen print decision is dropped, so the next validate freezes it afresh
  * under the rules of that day.
  */
+/** Most values one database list (`IN (...)`) may carry: the limit is 32,767 per query; stay below it. */
+const MAX_ORDER_ID_LIST = 30000;
+
 const FRESH_FLAG_CHOICE = {
   flagOption: ResultFlagOption.DEFAULT,
   highlightLogic: null,
@@ -1327,7 +1340,12 @@ export class LabReportService {
   ): Promise<MemberEntryMatches> {
     const typed = filters.search?.trim();
     const needsMembers = !!typed || !!filters.branchLabTestId;
-    if (!needsMembers) return NO_MEMBER_MATCHES;
+    const lookups = await this.resolveWorklistLookups(tenantId, scope, filters);
+    if (!needsMembers) {
+      return Object.keys(lookups).length > 0
+        ? { ...NO_MEMBER_MATCHES, ...lookups }
+        : NO_MEMBER_MATCHES;
+    }
     const reportedWhere: Prisma.LabReportWhereInput = {
       tenantId,
       deletedAt: null,
@@ -1368,7 +1386,127 @@ export class LabReportService {
           })
         : [],
     ]);
-    return { search, testFilter };
+    return { search, testFilter, ...lookups };
+  }
+
+  /**
+   * The worklist filters that need a lookup before the list query can be built (see `MemberEntryMatches`):
+   *  - Category / Sub-category: the tests in that classification, by the same rule as the Accession lists;
+   *  - Order Status: the orders whose overall status is the one asked for (`deriveReportStatus`, as in the Order
+   *    Console). Only orders that have a report in the caller's branches (and, when a date range is set, whose
+   *    order date is in it) are examined, so the scan stays as small as the screen.
+   * A filter that is not set adds nothing, so a request without them does no extra query.
+   *
+   * @param tenantId the lab's tenant
+   * @param scope the branches (and statuses) the request covers
+   * @param filters the worklist filters of the request
+   */
+  private async resolveWorklistLookups(
+    tenantId: string,
+    scope: WorklistBranchScope,
+    filters: ListLabReportsDto,
+  ): Promise<
+    Pick<
+      MemberEntryMatches,
+      | 'classificationLabTestIds'
+      | 'orderStatusOrderIds'
+      | 'orderStatusExcludedOrderIds'
+      | 'externalPartnerNames'
+    >
+  > {
+    const lookups: Pick<
+      MemberEntryMatches,
+      | 'classificationLabTestIds'
+      | 'orderStatusOrderIds'
+      | 'orderStatusExcludedOrderIds'
+      | 'externalPartnerNames'
+    > = {};
+    const externalName = filters.externalCenterName?.trim();
+    if (externalName) {
+      lookups.externalPartnerNames = await this.storedExternalPartnerNames(
+        tenantId,
+        externalName,
+      );
+    }
+    if (filters.categoryId || filters.subCategoryId) {
+      lookups.classificationLabTestIds = await labTestIdsInClassification(
+        this.prisma,
+        tenantId,
+        filters.categoryId,
+        filters.subCategoryId,
+      );
+    }
+    if (filters.orderStatus) {
+      const reportScope: Prisma.LabReportWhereInput = {
+        tenantId,
+        deletedAt: null,
+      };
+      this.applyBranchScope(reportScope, scope);
+      // The same date rule as the list (collection date, else order date), so the order's "has a report in this
+      // range" agrees with the rows the list shows.
+      const date = reportDateWhere(
+        filters.dateFrom,
+        filters.dateTo,
+        scope.timeZone,
+      );
+      const { matching, other } = await splitOrdersByOrderStatus(
+        this.prisma,
+        tenantId,
+        {
+          items: {
+            some: {
+              deletedAt: null,
+              labReports: {
+                some: date ? { AND: [reportScope, date] } : reportScope,
+              },
+            },
+          },
+        },
+        filters.orderStatus,
+      );
+      // One database query takes at most 32,767 values in a list. Send whichever half of the candidate orders is
+      // smaller (as "is one of" or "is none of"); only when both exceed the limit is the range too wide.
+      if (matching.length <= MAX_ORDER_ID_LIST) {
+        lookups.orderStatusOrderIds = matching;
+      } else if (other.length <= MAX_ORDER_ID_LIST) {
+        lookups.orderStatusExcludedOrderIds = other;
+      } else {
+        throw new WorklistOrderStatusRangeTooWideException(
+          matching.length + other.length,
+        );
+      }
+    }
+    return lookups;
+  }
+
+  /**
+   * The partner names AS STORED on the tenant's live EXTERNAL transfers that the chosen External Ref. Center
+   * stands for: same name ignoring letter case, edge spaces and accent encoding (`normalizePartnerName`). The
+   * report filter then compares these stored values exactly, so `%`, `_` and `\` in a name stay plain characters.
+   *
+   * @param tenantId the lab's tenant
+   * @param name the partner name the filter was given (already trimmed)
+   */
+  private async storedExternalPartnerNames(
+    tenantId: string,
+    name: string,
+  ): Promise<string[]> {
+    const wanted = normalizePartnerName(name);
+    const groups = await this.prisma.sampleTransfer.groupBy({
+      by: ['externalPartnerName'],
+      where: {
+        tenantId,
+        deletedAt: null,
+        kind: TransferKind.EXTERNAL,
+        externalPartnerName: { not: null },
+      },
+    });
+    return groups
+      .map((g) => g.externalPartnerName)
+      .filter(
+        (stored): stored is string =>
+          stored !== null && normalizePartnerName(stored) === wanted,
+      );
   }
 
   private buildListWhere(
@@ -1400,6 +1538,11 @@ export class LabReportService {
     // order items, so filtering by a department never returned panel-member reports
     // in that department.
     if (filters.departmentId) where.departmentId = filters.departmentId;
+    // Category / Sub-category: the report's own test (`labTestId` is the master test's id for a standalone test AND
+    // for a panel member) is one of the tests in that classification. An empty list matches no report.
+    if (members.classificationLabTestIds) {
+      where.labTestId = { in: members.classificationLabTestIds };
+    }
 
     const orderItem: Prisma.OrderItemWhereInput = {};
     // The "Lab Test"/"Lab Panel" filter's id may be either a specific
@@ -1409,9 +1552,10 @@ export class LabReportService {
     // sends the shared source id so one filter selection matches the test/
     // panel regardless of which list's copy a given order actually used.
     // A panel member's report has no test on its order line (the line is the panel), so a Lab Test filter
-    // also matches it through its member entry; `memberAnd` collects those report-level alternatives. The
+    // also matches it through its member entry; `reportAnd` collects those report-level alternatives (and the
+    // sample-based rules: collection date, Outsource / Internal / External Ref. Center). The
     // Department filter (`where.departmentId`, above) is ANDed on the report itself, so it needs no handling here.
-    const memberAnd: Prisma.LabReportWhereInput[] = [];
+    const reportAnd: Prisma.LabReportWhereInput[] = [];
     if (filters.branchLabTestId) {
       const branchLabTestWhere: Prisma.BranchLabTestWhereInput = {
         OR: [
@@ -1420,7 +1564,7 @@ export class LabReportService {
         ],
       };
       if (members.testFilter.length > 0) {
-        memberAnd.push({
+        reportAnd.push({
           OR: [
             { orderItem: { branchLabTest: branchLabTestWhere } },
             { memberBranchLabTestId: { in: members.testFilter } },
@@ -1448,17 +1592,37 @@ export class LabReportService {
     }
     // Order-level filters, joined through OrderItem.order.
     const order: Prisma.OrderWhereInput = {};
-    // The date filter compares the ORDER's date (`orderDate`, a date-only column)
-    // — the date the worklist row shows, and the one the Accession worklist
-    // filters on — not the report's own `createdAt`, which is stamped when the
-    // sample is accepted and can be days after the order date.
-    const orderDateRange = dateOnlyRange(filters.dateFrom, filters.dateTo);
-    if (orderDateRange) order.orderDate = orderDateRange;
+    // The date filter is the day the report's sample was COLLECTED (falling back to the order date when nothing
+    // was collected yet) - see `reportDateWhere`; not the report's own `createdAt`, which is stamped when the
+    // sample is accepted and can be days later. It is a rule on the report (samples), so it is ANDed below,
+    // not put on the order. Outsource Center and Internal / External Ref. Center are sample rules too.
     if (filters.referredByDoctorId) {
       order.referredByDoctorId = filters.referredByDoctorId;
     }
     if (filters.referralPanelId) {
       order.referralPanelId = filters.referralPanelId;
+    }
+    const sampleRules = [
+      reportDateWhere(filters.dateFrom, filters.dateTo, scope.timeZone),
+      filters.outsourceCenterId
+        ? outsourceCenterWhere(filters.outsourceCenterId)
+        : undefined,
+      filters.internalCenterId
+        ? internalCenterWhere(filters.internalCenterId)
+        : undefined,
+      members.externalPartnerNames
+        ? externalCenterWhere(members.externalPartnerNames)
+        : undefined,
+    ];
+    for (const rule of sampleRules) {
+      if (rule) reportAnd.push(rule);
+    }
+    // Order Status: the order is one of those whose overall status is the one asked for (resolved up front), or -
+    // when that list would be too long - not one of the other candidate orders.
+    if (members.orderStatusOrderIds) {
+      order.id = { in: members.orderStatusOrderIds };
+    } else if (members.orderStatusExcludedOrderIds) {
+      order.id = { notIn: members.orderStatusExcludedOrderIds };
     }
     if (filters.homeCollection) {
       order.diagnostics = { is: { isHomeVisit: true } };
@@ -1543,7 +1707,7 @@ export class LabReportService {
       if (members.search.length > 0) {
         // A panel member's report has no test on its order line, so its name is matched through its own member
         // entry; the order-line fields (patient, order id, barcode ...) apply to it as to every report.
-        memberAnd.push({
+        reportAnd.push({
           OR: [
             { orderItem: { OR: searchOrderItemOr } },
             { memberBranchLabTestId: { in: members.search } },
@@ -1553,13 +1717,13 @@ export class LabReportService {
         orderItem.OR = searchOrderItemOr;
       }
     }
-    if (memberAnd.length > 0) {
+    if (reportAnd.length > 0) {
       const existing = where.AND
         ? Array.isArray(where.AND)
           ? where.AND
           : [where.AND]
         : [];
-      where.AND = [...existing, ...memberAnd];
+      where.AND = [...existing, ...reportAnd];
     }
     where.orderItem = orderItem;
     // Department visibility scope (mandatory, not a user filter): a report is
@@ -3061,6 +3225,56 @@ export class LabReportService {
         name: p.panelName,
       })),
       total,
+      page,
+      limit,
+    );
+  }
+
+  /**
+   * Paginated, searchable **External Ref. Center** options for the Reporting Worklist's filter row
+   * (`GET /lab-reports/external-center-options`): the partner labs samples were forwarded to on an EXTERNAL
+   * transfer. A partner has no master record (the name is typed in Accession), so the options are the distinct
+   * names in use. Names that differ only in upper / lower case or in surrounding spaces are one option (the
+   * filter ignores case too). The returned `id` is the name itself - what the `externalCenterName` filter takes.
+   * Tenant-wide, like the other referral options: a partner name is not branch data.
+   *
+   * @param tenantId the lab's tenant
+   * @param query `search` (partner name contains, case-insensitive) and `page` / `limit`
+   */
+  async getExternalCenterOptions(
+    tenantId: string,
+    query: { search?: string; page?: number; limit?: number },
+  ): Promise<PaginatedResult<LabReportOption>> {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const term = query.search?.trim();
+    const groups = await this.prisma.sampleTransfer.groupBy({
+      by: ['externalPartnerName'],
+      where: {
+        tenantId,
+        deletedAt: null,
+        kind: TransferKind.EXTERNAL,
+        externalPartnerName: {
+          not: null,
+          ...(term
+            ? { contains: escapeLike(term), mode: 'insensitive' as const }
+            : {}),
+        },
+      },
+      orderBy: { externalPartnerName: 'asc' },
+    });
+    const names = new Map<string, string>();
+    for (const g of groups) {
+      const name = g.externalPartnerName?.trim();
+      if (name && !names.has(normalizePartnerName(name))) {
+        names.set(normalizePartnerName(name), name);
+      }
+    }
+    const all = [...names.values()];
+    const start = (page - 1) * limit;
+    return paginated(
+      all.slice(start, start + limit).map((name) => ({ id: name, name })),
+      all.length,
       page,
       limit,
     );

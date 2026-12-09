@@ -28,9 +28,10 @@ docs {
   worklist (`GET /lab-reports/counts` -> `approved`) for the same filters.
 
   Query (all optional): the same filters as `GET /lab-reports/counts` — `branchId`
-  (own branch by default, a branch id or `all`), `dateFrom`/`dateTo` (the ORDER's
-  date, whole days, both ends inclusive), `departmentId`, `branchLabTestId`,
+  (own branch by default, a branch id or `all`), `dateFrom`/`dateTo` (the day the
+  report's sample was collected, else its ORDER date; whole days, both ends inclusive), `departmentId`, `branchLabTestId`,
   `branchLabPanelId`, `referredByDoctorId`, `referralPanelId`, `sampleStatus`,
+  `categoryId`, `subCategoryId`, `internalCenterId`, `externalCenterName`, `outsourceCenterId`, `orderStatus`,
   `search`, `urgent`, `homeCollection`, ... `status` is ignored (always Approved).
   The caller's department/permission scope applies, as on the worklist.
 

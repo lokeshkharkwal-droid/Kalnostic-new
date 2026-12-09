@@ -1,0 +1,34 @@
+meta {
+  name: 39 External Center Options
+  type: http
+  seq: 39
+}
+
+get {
+  url: {{baseUrl}}/lab-reports/external-center-options?page=1&limit=20
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 20
+  ~search: path
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Options for the Reporting Worklist's "External Ref. Center" filter: the partner labs samples were forwarded to
+  on an EXTERNAL transfer. A partner has no master record (the name is typed in Accession), so the options are the
+  distinct names in use for the tenant (live transfers only, sorted A-Z). Names that differ only in upper / lower
+  case or surrounding spaces are one option.
+
+  Query (all optional): `search` (partner name contains, case-insensitive; `%`, `_` and `\` are matched as typed),
+  `page` / `limit` (default 20, at most 100).
+
+  Returns `{ data: [{ id, name }], total, page, limit }`. `id` is the name itself: send it as `externalCenterName`
+  on `GET /lab-reports`, `/lab-reports/counts` and `/lab-reports/tat/summary`.
+}

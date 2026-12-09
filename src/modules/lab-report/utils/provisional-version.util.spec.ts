@@ -297,12 +297,18 @@ describe('wrapProvisionalBlock', () => {
   });
 
   it('can leave out the banner or the disclaimer, and keeps the watermark either way', () => {
-    const noBanner = wrapProvisionalBlock(BLOCK, { banner: false, disclaimer: true });
+    const noBanner = wrapProvisionalBlock(BLOCK, {
+      banner: false,
+      disclaimer: true,
+    });
     expect(noBanner).not.toContain('<thead>');
     expect(noBanner).not.toContain('PROVISIONAL REPORT');
     expect(noBanner).toContain('This is a provisional report');
     expect(noBanner).toContain('repeat-y');
-    const noDisclaimer = wrapProvisionalBlock(BLOCK, { banner: true, disclaimer: false });
+    const noDisclaimer = wrapProvisionalBlock(BLOCK, {
+      banner: true,
+      disclaimer: false,
+    });
     expect(noDisclaimer).toContain('PROVISIONAL REPORT');
     expect(noDisclaimer).not.toContain('<tfoot>');
     expect(noDisclaimer).not.toContain('This is a provisional report');
@@ -311,8 +317,16 @@ describe('wrapProvisionalBlock', () => {
 });
 
 describe('provisionalBlockMarking', () => {
-  const P = (panelKey = '', printable = true) => ({ printable, provisional: true, panelKey });
-  const F = (panelKey = '', printable = true) => ({ printable, provisional: false, panelKey });
+  const P = (panelKey = '', printable = true) => ({
+    printable,
+    provisional: true,
+    panelKey,
+  });
+  const F = (panelKey = '', printable = true) => ({
+    printable,
+    provisional: false,
+    panelKey,
+  });
   const BOTH = { banner: true, disclaimer: true };
 
   it('a standalone provisional test carries both marks', () => {
@@ -327,7 +341,11 @@ describe('provisionalBlockMarking', () => {
   });
 
   it('three provisional members: the middle one carries neither', () => {
-    const m = provisionalBlockMarking([P('LP|Lipid'), P('LP|Lipid'), P('LP|Lipid')]);
+    const m = provisionalBlockMarking([
+      P('LP|Lipid'),
+      P('LP|Lipid'),
+      P('LP|Lipid'),
+    ]);
     expect(m[1]).toEqual({ banner: false, disclaimer: false });
   });
 
@@ -342,12 +360,20 @@ describe('provisionalBlockMarking', () => {
   });
 
   it('final, provisional, final in one panel: the provisional block keeps both marks', () => {
-    const m = provisionalBlockMarking([F('LP|Lipid'), P('LP|Lipid'), F('LP|Lipid')]);
+    const m = provisionalBlockMarking([
+      F('LP|Lipid'),
+      P('LP|Lipid'),
+      F('LP|Lipid'),
+    ]);
     expect(m[1]).toEqual(BOTH);
   });
 
   it('a report the template does not print does not break the neighbours (it is skipped, like the template does)', () => {
-    const m = provisionalBlockMarking([P('LP|Lipid'), P('LP|Lipid', false), P('LP|Lipid')]);
+    const m = provisionalBlockMarking([
+      P('LP|Lipid'),
+      P('LP|Lipid', false),
+      P('LP|Lipid'),
+    ]);
     expect(m[0]).toEqual({ banner: true, disclaimer: false });
     expect(m[2]).toEqual({ banner: false, disclaimer: true });
   });
@@ -369,24 +395,35 @@ describe('reportPreparedAt', () => {
   const published = new Date('2026-12-02T06:00:00Z');
 
   it('a test with a live provisional copy is dated by its release (so the all-reports template prints it)', () => {
-    expect(reportPreparedAt({ liveVersionReleasedAt: released })).toBe(released);
+    expect(reportPreparedAt({ liveVersionReleasedAt: released })).toBe(
+      released,
+    );
   });
 
   it('the live copy wins over an older approval stamp that survived Edit Report or Re-Run', () => {
     expect(
-      reportPreparedAt({ approvedAt: approved, liveVersionReleasedAt: released }),
+      reportPreparedAt({
+        approvedAt: approved,
+        liveVersionReleasedAt: released,
+      }),
     ).toBe(released);
   });
 
   it('a finished test keeps approval time, then publish time', () => {
-    expect(reportPreparedAt({ approvedAt: approved, publishedAt: published })).toBe(approved);
+    expect(
+      reportPreparedAt({ approvedAt: approved, publishedAt: published }),
+    ).toBe(approved);
     expect(reportPreparedAt({ publishedAt: published })).toBe(published);
   });
 
   it('an unfinished test with no live copy has no date, so it stays out of the document', () => {
     expect(reportPreparedAt({})).toBeNull();
     expect(
-      reportPreparedAt({ approvedAt: null, publishedAt: null, liveVersionReleasedAt: null }),
+      reportPreparedAt({
+        approvedAt: null,
+        publishedAt: null,
+        liveVersionReleasedAt: null,
+      }),
     ).toBeNull();
   });
 });

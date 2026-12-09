@@ -5,7 +5,7 @@ import {
   TransferStatus,
 } from '@prisma/client';
 import { PERMISSION_KEYS } from '../../permissions/constants/module-permissions.constant';
-import { dateOnlyRange } from '../../../common/utils/date-range.util';
+import { reportDateWhere } from '../utils/worklist-report-filters.util';
 
 /**
  * Report statuses visible at one branch: every status (`'ALL'` — the caller's own
@@ -44,6 +44,11 @@ export interface WorklistBranchScope {
    * still judged at the report's branch with the caller's role there.
    */
   ownBranchId?: string;
+  /**
+   * The lab's (tenant's) IANA time zone, set by `TechnicianBranchAccessService.resolveScope`. The worklist date
+   * range is read on this clock (a day = the lab's day). Absent = UTC days.
+   */
+  timeZone?: string;
 }
 
 /**
@@ -184,21 +189,21 @@ export function worklistRowBranchWhere(scope: WorklistBranchScope): {
 
 /**
  * `where` fragment limiting a special worklist row (re-run, critical alert,
- * out-of-range flag, delta check, scheduled test) to reports whose ORDER date
- * falls in the range — the same column and inclusive calendar-day semantics the
- * main Reporting worklist filters on, so every view of the screen agrees.
- * Returns `{}` (no limit) when neither bound is given. Uses the `labReport` key;
- * {@link worklistRowBranchWhere} uses `OR`, so both can be spread together.
+ * out-of-range flag, delta check, scheduled test) to reports in the date range —
+ * the same rule the main Reporting worklist uses (the day the report's sample
+ * was collected, else its order date; see `reportDateWhere`), so every view of
+ * the screen agrees. Returns `{}` (no limit) when neither bound is given. Uses
+ * the `labReport` key; {@link worklistRowBranchWhere} uses `OR`, so both can be
+ * spread together.
  */
-export function worklistRowDateWhere(dates?: {
-  dateFrom?: string;
-  dateTo?: string;
-}): { labReport?: { is: Prisma.LabReportWhereInput } } {
-  const orderDate = dateOnlyRange(dates?.dateFrom, dates?.dateTo);
-  if (!orderDate) return {};
-  return {
-    labReport: {
-      is: { orderItem: { is: { order: { is: { orderDate } } } } },
-    },
-  };
+export function worklistRowDateWhere(
+  dates?: {
+    dateFrom?: string;
+    dateTo?: string;
+  },
+  timeZone?: string | null,
+): { labReport?: { is: Prisma.LabReportWhereInput } } {
+  const date = reportDateWhere(dates?.dateFrom, dates?.dateTo, timeZone);
+  if (!date) return {};
+  return { labReport: { is: date } };
 }
