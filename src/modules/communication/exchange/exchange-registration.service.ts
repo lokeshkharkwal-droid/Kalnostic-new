@@ -252,9 +252,7 @@ export class ExchangeRegistrationService {
       this.exchange.getClientStatus(peer, exchangeTenantId),
       this.exchange.getClientBilling(peer, exchangeTenantId),
     ]);
-    const business =
-      (statusResp?.data?.original as Record<string, unknown> | undefined) ??
-      null;
+    const business = statusResp?.data?.original ?? null;
     return { business, usages: this.normaliseUsages(billingResp?.data) };
   }
 

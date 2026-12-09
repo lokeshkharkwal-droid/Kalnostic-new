@@ -125,7 +125,7 @@ export class CriticalAlertService {
       where: {
         tenantId,
         ...worklistRowBranchWhere(scope),
-        ...worklistRowDateWhere(dates),
+        ...worklistRowDateWhere(dates, scope.timeZone),
         deletedAt: null,
       },
       include: CRITICAL_ALERT_INCLUDE,

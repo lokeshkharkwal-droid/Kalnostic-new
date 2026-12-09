@@ -13,6 +13,15 @@ export type OrderReportStatus =
   | 'APPROVED'
   | 'PUBLISHED';
 
+/** Every {@link OrderReportStatus}, in order - what a list filter on the order's status accepts. */
+export const ORDER_REPORT_STATUSES: OrderReportStatus[] = [
+  'PENDING',
+  'PARTIALLY_COMPLETED',
+  'COMPLETED',
+  'APPROVED',
+  'PUBLISHED',
+];
+
 /**
  * Report statuses that count a test as having reached "Result Done". PROVISIONAL counts as
  * done (CR-04, decision B6): a test released from Result Done must not make the order fall

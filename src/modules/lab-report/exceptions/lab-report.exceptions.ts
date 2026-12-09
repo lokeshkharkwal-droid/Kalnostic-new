@@ -40,6 +40,21 @@ export class ActiveBranchRequiredException extends KaltrosException {
   }
 }
 
+/**
+ * 400 — the Order Status filter covers more orders than one query can handle (both the orders with that status
+ * and the ones without exceed the database's 32,767-value list limit). The person narrows the date range.
+ */
+export class WorklistOrderStatusRangeTooWideException extends KaltrosException {
+  constructor(orderCount: number) {
+    super(
+      'WORKLIST_ORDER_STATUS_RANGE_TOO_WIDE',
+      'Too many orders match this date range to filter by Order Status. Please choose a shorter date range.',
+      { orderCount },
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
 /** What each action is called in the message a person reads ("... so it cannot be <participle>"). */
 const TRANSITION_VERBS: Record<string, string> = {
   save: 'saved',

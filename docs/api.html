@@ -3693,6 +3693,45 @@ length of the matching notes list.</p>
   test of an order shows the same counts. Drives the Sample / Technician Notes icons beside Report Status.</p>
 </div>
 
+<div class="ep" id="technician-worklist-extra-filters">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports · /lab-reports/counts · /lab-reports/tat/summary</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Reporting worklist filters (Technician &gt; Reporting), all optional and combinable with every other filter; the
+  status counts and the TAT summary follow them too. Bruno: <code>bruno/50 Technician Reporting/01 Reporting Worklist</code>,
+  request 01.</p>
+  <ul>
+    <li><code>categoryId</code> / <code>subCategoryId</code> (UUID): reports whose test sits in that category / sub-category
+    (the tenant test's or a branch copy's, the same rule as the Accession lists). A panel member report is judged by its own test.</li>
+    <li><code>internalCenterId</code> (UUID), "Internal Ref. Center": the collection-centre branch the report came from. A
+    report matches when its order was registered at that branch, or one of its samples was sent from it on an INTERNAL
+    transfer. Options: <code>GET /branches/options?branchType=COLLECTION_CENTER</code>.</li>
+    <li><code>externalCenterName</code> (text, up to 255), "External Ref. Center": the partner lab a sample of the report was
+    forwarded to on a current EXTERNAL transfer, matched as a whole name ignoring upper / lower case, edge spaces and accent encoding; <code>%</code>, <code>_</code> and <code>\</code> are ordinary characters (blank = no filter). A transfer that was rejected or repeat-requested no longer counts (same for Outsource and Internal Ref. Center: the filter means where the sample is now).
+    Options: <code>GET /lab-reports/external-center-options</code> (below).</li>
+    <li><code>outsourceCenterId</code> (UUID), "Outsource Center": the Outsource Center chosen on the order line, or the one a
+    sample was outsourced to later from Accession (an OUTSOURCE transfer). Options: <code>GET /outsource-centers</code>.</li>
+    <li><code>orderStatus</code>: the order's overall progress (Order Console "Order Status"): <code>PENDING</code>,
+    <code>PARTIALLY_COMPLETED</code>, <code>COMPLETED</code>, <code>APPROVED</code>, <code>PUBLISHED</code>. Not the same as
+    <code>status</code> (one report's status). With <code>dateFrom</code>/<code>dateTo</code> set, only orders that have a report in that range are examined. More than about 60,000 such orders → <span class="pill">400 WORKLIST_ORDER_STATUS_RANGE_TOO_WIDE</span> (choose a shorter range).</li>
+  </ul>
+  <p>A non-UUID id or an unknown <code>orderStatus</code> → <span class="pill">400 VALIDATION_ERROR</span>. So is a day that does not exist (<code>2026-02-30</code>) and a <code>limit</code> above 200.</p>
+  <p><b>Date range.</b> <code>dateFrom</code>/<code>dateTo</code> (<code>YYYY-MM-DD</code>, both inclusive) now mean the day the
+  report's sample was <b>collected</b> (<code>order_samples.collected_at</code>; a plain day is that day on the lab's clock, the tenant's time zone such as Asia/Kolkata, so a 00:30 collection stays on its own day;
+  a report made from several samples matches when any live sample was collected in the range). A report with no collected
+  sample falls back to its <b>order date</b>, so it never drops out of a date-filtered list. The status counts, the TAT summary and
+  the five special worklists (re-run, critical alerts, out of range, delta check, scheduled tests) use the same rule.</p>
+</div>
+
+<div class="ep" id="technician-external-center-options">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/external-center-options</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Options for the "External Ref. Center" filter: the partner labs samples were forwarded to on an EXTERNAL transfer.
+  A partner has no master record, so these are the distinct names in use (live transfers, A–Z; names that differ only in
+  case or surrounding spaces are one option). Query: <code>search</code> (name contains, case-insensitive), <code>page</code>,
+  <code>limit</code>. Returns <code>{ data: [{ id, name }], total, page, limit }</code>; <code>id</code> is the name itself, to send as
+  <code>externalCenterName</code>. Bruno: request 39.</p>
+</div>
+
 <h2 id="accession-settings">Accession — Module Settings</h2>
 <div class="note">Per-branch Accession Module Settings (Master Data lists, Sample/Order Barcode settings, acceptance
 rules). Business-authenticated; tenant from the JWT, branch from the active profile. Bruno:

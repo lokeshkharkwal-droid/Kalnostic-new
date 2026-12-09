@@ -16,7 +16,9 @@ auth:bearer {
 
 docs {
   Live per-status-tab counts (LABORATORY.docx §1.1 element 6). Same filter
-  params as List Reports, minus `status`.
+  params as List Reports, minus `status` (this includes `categoryId`, `subCategoryId`, `internalCenterId`,
+  `externalCenterName`, `outsourceCenterId` and `orderStatus`, and the collection-date rule of
+  `dateFrom` / `dateTo`).
 
   Returns `{ all, pending, partialPending, saved, validationPending,
   resultDone, approved, published, errorReported, resultRejected }`.

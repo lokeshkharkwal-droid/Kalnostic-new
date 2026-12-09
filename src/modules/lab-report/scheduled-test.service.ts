@@ -133,7 +133,7 @@ export class ScheduledTestService {
       where: {
         tenantId,
         ...worklistRowBranchWhere(scope),
-        ...worklistRowDateWhere(dates),
+        ...worklistRowDateWhere(dates, scope.timeZone),
         deletedAt: null,
       },
       include: SCHEDULED_TEST_INCLUDE,
