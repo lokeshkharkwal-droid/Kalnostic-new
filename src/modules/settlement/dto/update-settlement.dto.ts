@@ -1,18 +1,12 @@
-import { IsInt, IsOptional, IsString, IsUrl, Min } from 'class-validator';
+import { IsOptional, IsString, IsUrl } from 'class-validator';
 
 /**
- * Edit a settlement (doc §7.3). Only permitted fields. Changing the approved
- * amount while the settlement is already APPROVED/PARTIALLY_SETTLED resets it to
- * PENDING_APPROVAL (re-approval rule) — the service enforces this and blocks
- * reducing the approved amount below the amount already settled. All edits audited.
+ * Edit a settlement (doc §7.3). Only notes and the supporting-document URL can be
+ * edited. The approved amount is fixed at creation and is read-only afterwards, so
+ * this body deliberately has NO `approvedAmount` (the global `forbidNonWhitelisted`
+ * pipe rejects it with a 400). Edits never change the status. All edits audited.
  */
 export class UpdateSettlementDto {
-  /** Adjusted approved amount (whole rupees). Triggers re-approval when changed. */
-  @IsOptional()
-  @IsInt()
-  @Min(1)
-  approvedAmount?: number;
-
   /** Adjusted free-text notes. */
   @IsOptional()
   @IsString()
