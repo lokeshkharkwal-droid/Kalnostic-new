@@ -267,6 +267,15 @@ docs {
   `branchLabPanelId` are validated against the tenant's branch catalogue (422
   `ORDER_BRANCH_LAB_TEST_NOT_FOUND` / `ORDER_BRANCH_LAB_PANEL_NOT_FOUND`); `direct`
   is a free-text catalogue entry passed straight from the frontend (no ref check).
+
+  **Disabled panel members** (`BranchLabTest.isActive = false`): a panel line whose
+  member tests are **all** disabled is rejected with 422
+  `ORDER_PANEL_ALL_TESTS_DISABLED` (the message names the panel — remove it). On a
+  mixed panel the disabled members are excluded from processing (no `OrderSample` /
+  `LabReport` is generated for them, so they never reach accession or the technician
+  module) while the enabled members proceed normally; the panel price is unchanged.
+  Disabled members never count against the `selectedMemberBranchLabTestIds`
+  partial-billing gates.
   Optional `discount` (minor units, default 0) is the per-line discount, persisted
   so item-level discounts round-trip on edit (the order-level aggregate still lives
   on `payments[].orderDiscount`). A fractional value (e.g. from percentage math on

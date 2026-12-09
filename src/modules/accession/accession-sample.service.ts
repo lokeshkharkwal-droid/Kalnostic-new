@@ -6779,6 +6779,11 @@ export class OrderSampleService {
         id: { in: panelTests.map((pt) => pt.branchLabTestId) },
         tenantId,
         deletedAt: null,
+        // Disabled panel members (BranchLabTest.isActive = false) never become
+        // samples — so they can't proceed to accession or the technician/reporting
+        // module. The order is still blocked up-front if ALL members are disabled
+        // (OrderService.assertPanelsHaveEnabledMembers).
+        isActive: true,
       },
       select: {
         testName: true,

@@ -543,7 +543,7 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>POST /siteadmin/master-data/abnormal-flag-logic/reset-to-bold?tenantId=…</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ — for the <code>tenantId</code> query param, update all the tenant's result parameters from Abnormal Flag Logic BOLD_AND_RED → BOLD_ONLY ("Bold") (returns <code>{ parametersUpdated }</code>); other styles untouched</td></tr>
   <tr><td>GET /master-data/tenant</td><td>Business JWT</td><td>get-or-create the tenant-level Tenant Master Data singleton (branchId NULL)</td></tr>
   <tr><td>GET /master-data/branch</td><td>Business JWT</td><td>get-or-create the active branch's Branch Master Data (branch from JWT)</td></tr>
-  <tr><td>POST /master-data/branch/import-from-tenant</td><td>Business JWT</td><td>sync Tenant Master Data → active Branch Master Data (full overwrite, tests + panels); also carries each test/panel TAT into its Lab Test/Panel List copies in every list (empty or un-customised copies only — branch-customised TAT is kept). Branch Master Data test/panel update, bulk-edit and Excel update propagate TAT the same way</td></tr>
+  <tr><td>POST /master-data/branch/import-from-tenant</td><td>Business JWT</td><td>sync Tenant Master Data → active Branch Master Data (tests + panels). Body <code>overrideBranchEditable</code> = Yes/No modal: <b>true</b> = full overwrite incl. branch-editable fields + orphan removal; <b>false</b> (default) = additive only (import new, keep existing branch config). Also carries each test/panel TAT into its Lab Test/Panel List copies in every list (empty or un-customised copies only — branch-customised TAT is kept)</td></tr>
   <tr><td>POST /master-data/:masterDataId/lab-tests</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /master-data/:masterDataId/lab-tests</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /master-data/:masterDataId/lab-tests/listing</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
@@ -552,6 +552,7 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>GET /master-data/:masterDataId/lab-tests/:labTestId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>PATCH /master-data/:masterDataId/lab-tests/:labTestId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>POST /master-data/:masterDataId/lab-tests/:labTestId/versions</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
+  <tr><td>POST /master-data/:masterDataId/lab-tests/:labTestId/sync-to-branches</td><td>Business JWT</td><td><b>required</b> <code>master_data__update_test</code> · "second API" of the edit→sync flow: propagate this tenant test to every branch that holds a copy (business-owned fields overwrite, branch-editable preserved; a deleted test is removed). New tests aren't pushed → {branchesUpdated, branchesDeleted}</td></tr>
   <tr><td>POST /master-data/:masterDataId/lab-tests/clone</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>DELETE /master-data/:masterDataId/lab-tests/:labTestId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /lab-tests/templates</td><td>Business JWT</td><td>browse Site Admin templates (read-only)</td></tr>
@@ -565,6 +566,7 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>PATCH /master-data/:masterDataId/lab-panels/bulk</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /master-data/:masterDataId/lab-panels/:panelId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>PATCH /master-data/:masterDataId/lab-panels/:panelId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
+  <tr><td>POST /master-data/:masterDataId/lab-panels/:panelId/sync-to-branches</td><td>Business JWT</td><td><b>required</b> ANY of <code>master_data__update_lab_panel</code>/<code>edit_the_panel</code> · "second API" of the edit→sync flow: propagate this tenant panel to every branch that holds a copy (overwrite + membership rebuild; a deleted panel is removed). New panels aren't pushed → {branchesUpdated, branchesDeleted}</td></tr>
   <tr><td>DELETE /master-data/:masterDataId/lab-panels/:panelId</td><td>Business JWT</td><td>master-data management (no per-route guard yet)</td></tr>
   <tr><td>GET /lab-panels/templates</td><td>Business JWT</td><td>browse Site Admin templates (read-only)</td></tr>
   <tr><td>GET /lab-panels/templates/:id</td><td>Business JWT</td><td>browse Site Admin template (read-only)</td></tr>

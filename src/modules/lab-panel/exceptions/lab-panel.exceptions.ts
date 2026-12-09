@@ -13,6 +13,23 @@ export class LabPanelNotFoundException extends KaltrosException {
   }
 }
 
+/**
+ * 403 — a Branch Admin tried to re-activate an inactive lab panel in Branch
+ * Master Data. Only Business Admin controls activation; a branch may deactivate
+ * a panel but never reactivate it (spec §3). Reactivation reaches branches only
+ * via the Business Admin edit → sync propagation.
+ */
+export class BranchPanelReactivationForbiddenException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'BRANCH_PANEL_REACTIVATION_FORBIDDEN',
+      'An inactive panel can only be re-activated by Business Admin',
+      { id },
+      HttpStatus.FORBIDDEN,
+    );
+  }
+}
+
 /** 409 — another active lab panel in this master data already uses this name. */
 export class LabPanelNameConflictException extends KaltrosException {
   constructor(panelName: string) {

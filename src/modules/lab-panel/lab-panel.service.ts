@@ -9,7 +9,9 @@ import {
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestService } from '../lab-test/lab-test.service';
 import {
+  MASTER_DATA_SYNC_FULL,
   MasterDataSyncHooks,
+  MasterDataSyncOptions,
   MasterDataSyncResult,
 } from '../lab-test/master-data-sync-progress';
 
@@ -35,6 +37,7 @@ import {
   LabPanelWithTests,
 } from './entities/lab-panel.entity';
 import {
+  BranchPanelReactivationForbiddenException,
   LabPanelCodeConflictException,
   LabPanelNameConflictException,
   LabPanelNotFoundException,
@@ -65,6 +68,17 @@ const PANEL_META_KEYS = [
   'updatedAt',
   'deletedAt',
 ];
+
+/**
+ * `LabPanel` columns a BRANCH may customise and that the master-data sync must
+ * preserve (the test-side analogue is `BRANCH_EDITABLE_TEST_KEYS`). The spec
+ * (§4) lists *every* panel field — identity, classification, pricing, TAT,
+ * status, banner, and all flags — as fields that must sync Tenant→Branch, so a
+ * panel is **fully business-owned**: this set is empty. Kept as a named constant
+ * so the sync code reads the same for tests and panels and so a future
+ * branch-tunable panel field has an obvious home.
+ */
+const BRANCH_EDITABLE_PANEL_KEYS: readonly string[] = [];
 
 /** The cross-field configuration validated by `assertCoreInvariants`. */
 interface PanelInvariants {
@@ -474,6 +488,18 @@ export class LabPanelService {
   ): Promise<LabPanelWithTests> {
     const existing = await this.findCoreById(panelId, masterDataId, tenantId);
 
+    // Branch Admin may deactivate a panel but never reactivate it — only Business
+    // Admin controls activation (spec §3). A branch Master Data row carries a
+    // non-null `branchId`; the tenant catalogue (branchId null) and the
+    // server-side sync propagation are unaffected.
+    if (
+      existing.branchId !== null &&
+      dto.isActive === true &&
+      existing.isActive === false
+    ) {
+      throw new BranchPanelReactivationForbiddenException(panelId);
+    }
+
     // Effective test count after this update: the replacement set if provided,
     // else the current active count.
     const testsCount =
@@ -557,7 +583,11 @@ export class LabPanelService {
     tenantId: string,
     dto: BulkEditLabPanelsDto,
   ): Promise<BulkEditResult> {
-    await this.masterDataService.findById(masterDataId, tenantId);
+    const masterData = await this.masterDataService.findById(
+      masterDataId,
+      tenantId,
+    );
+    const isBranchMasterData = masterData.branchId !== null;
 
     const items = dto.data;
     const ids = items.map((i) => i.labPanelId);
@@ -589,6 +619,10 @@ export class LabPanelService {
     const counts = await this.countTestsByPanel(tenantId, ids);
     for (const { labPanelId, changes } of edits) {
       const panel = panelById.get(labPanelId)!;
+      // Branch Admin may deactivate but never reactivate a panel (spec §3).
+      if (isBranchMasterData && changes.isActive === true && !panel.isActive) {
+        throw new BranchPanelReactivationForbiddenException(labPanelId);
+      }
       this.assertCoreInvariants({
         priceMsrp: changes.priceMsrp ?? panel.priceMsrp,
         priceMaximum: changes.priceMaximum ?? panel.priceMaximum,
@@ -963,6 +997,7 @@ export class LabPanelService {
     tenantId: string,
     branchId: string,
     actorId: string | null,
+    options: MasterDataSyncOptions = MASTER_DATA_SYNC_FULL,
     hooks: MasterDataSyncHooks = {},
   ): Promise<MasterDataSyncResult> {
     const tenantMd =
@@ -978,6 +1013,7 @@ export class LabPanelService {
         actorId,
         tenantMd.id,
         branchMd.id,
+        options,
         hooks,
       );
     } catch (e) {
@@ -1011,6 +1047,7 @@ export class LabPanelService {
     actorId: string | null,
     tenantMasterDataId: string,
     branchMasterDataId: string,
+    options: MasterDataSyncOptions,
     { onProgress, beforeCommit }: MasterDataSyncHooks,
   ): Promise<MasterDataSyncResult> {
     return this.prisma.withTenant(
@@ -1029,6 +1066,7 @@ export class LabPanelService {
             branchMasterDataId,
             actorId,
           },
+          options,
           onProgress,
         );
         await onProgress?.({ type: 'phase', phase: 'PANELS' });
@@ -1041,6 +1079,7 @@ export class LabPanelService {
             branchMasterDataId,
           },
           t.testIdMap,
+          options,
         );
         // Everything is written; the commit happens as this callback returns.
         await onProgress?.({ type: 'phase', phase: 'SAVING' });
@@ -1102,6 +1141,7 @@ export class LabPanelService {
       branchMasterDataId: string;
     },
     testIdMap: Map<string, string>,
+    options: MasterDataSyncOptions,
   ): Promise<{ created: number; updated: number; deleted: number }> {
     const { tenantId, branchId, tenantMasterDataId, branchMasterDataId } =
       params;
@@ -1127,6 +1167,15 @@ export class LabPanelService {
     let created = 0;
     let updated = 0;
     for (const src of sourcePanels) {
+      const target = bySource.get(src.id) ?? byCode.get(src.panelCode);
+
+      // Additive mode (Import "No"): a panel already present in the branch is
+      // left completely untouched (fields + membership). Only brand-new panels
+      // are created below.
+      if (target && !options.updateExisting) {
+        continue;
+      }
+
       const members = await tx.labPanelTest.findMany({
         where: { labPanelId: src.id, tenantId, deletedAt: null },
         orderBy: { sortOrder: 'asc' },
@@ -1147,7 +1196,6 @@ export class LabPanelService {
           } => Boolean(r.labTestId),
         );
 
-      const target = bySource.get(src.id) ?? byCode.get(src.panelCode);
       let panelId: string;
       if (target) {
         tatChanges.push({
@@ -1158,7 +1206,7 @@ export class LabPanelService {
         await tx.labPanel.update({
           where: { id: target.id },
           data: {
-            ...this.stripMeta(src),
+            ...this.buildBranchSyncData(src, options.overrideBranchEditable),
             sourceMasterLabPanelId: src.id,
           },
         });
@@ -1202,11 +1250,14 @@ export class LabPanelService {
       tatChanges,
     );
 
-    const orphanPanels = branchPanels.filter(
-      (p) =>
-        p.sourceMasterLabPanelId !== null &&
-        !sourcePanelIds.has(p.sourceMasterLabPanelId),
-    );
+    // Orphan cleanup is skipped in additive mode (Import "No" never deletes).
+    const orphanPanels = options.deleteOrphans
+      ? branchPanels.filter(
+          (p) =>
+            p.sourceMasterLabPanelId !== null &&
+            !sourcePanelIds.has(p.sourceMasterLabPanelId),
+        )
+      : [];
     const now = new Date();
     let deleted = 0;
     for (const orphan of orphanPanels) {
@@ -1224,6 +1275,224 @@ export class LabPanelService {
     }
 
     return { created, updated, deleted };
+  }
+
+  /**
+   * Propagate a Business Admin (Tenant Master Data) lab-panel change to EVERY
+   * branch that already holds a copy of it — the "sync to all branches" step
+   * (spec §4). For each live branch whose Branch Master Data has a matching copy
+   * (by `sourceMasterLabPanelId`, then `panelCode`):
+   * - an edited source overwrites the copy (panels are fully business-owned) and
+   *   rebuilds its membership, remapped onto the branch's own test copies;
+   * - a soft-deleted source (a Business Admin delete) soft-deletes the branch copy.
+   * Brand-new panels are NOT pushed — a branch pulls those in via "Import Master
+   * Data". Each branch runs in its OWN `withTenant` transaction. Call this right
+   * AFTER the Tenant Master Data panel edit/delete has been saved.
+   * @param tenantId tenant scope
+   * @param masterDataId the Tenant Master Data the edited panel belongs to
+   * @param tenantLabPanelId the edited/removed Tenant Master Data lab-panel id
+   * @returns branch copy counts: how many were updated vs removed
+   * @throws LabPanelNotFoundException if the panel isn't in that master data/tenant
+   */
+  async propagatePanelToAllBranches(
+    tenantId: string,
+    masterDataId: string,
+    tenantLabPanelId: string,
+  ): Promise<{ branchesUpdated: number; branchesDeleted: number }> {
+    // Look the source up INCLUDING soft-deleted so a Business Admin delete can
+    // cascade; scoped to the given (tenant-level) master data.
+    const source = await this.prisma.labPanel.findFirst({
+      where: { id: tenantLabPanelId, masterDataId, tenantId },
+    });
+    if (!source) {
+      throw new LabPanelNotFoundException(tenantLabPanelId);
+    }
+    const isDeleted = source.deletedAt !== null;
+    const branches = await this.prisma.branch.findMany({
+      where: { tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    let branchesUpdated = 0;
+    let branchesDeleted = 0;
+    for (const { id: branchId } of branches) {
+      const branchMd = await this.masterDataService.findBranchMasterData(
+        tenantId,
+        branchId,
+      );
+      if (!branchMd) continue; // branch never imported — nothing to sync
+      const outcome = await this.prisma.withTenant(tenantId, (tx) =>
+        this.propagatePanelIntoBranch(tx, {
+          tenantId,
+          branchId,
+          branchMasterDataId: branchMd.id,
+          source,
+          isDeleted,
+        }),
+      );
+      if (outcome === 'updated') branchesUpdated += 1;
+      else if (outcome === 'deleted') branchesDeleted += 1;
+    }
+    return { branchesUpdated, branchesDeleted };
+  }
+
+  /**
+   * Apply one Tenant→Branch panel propagation inside the caller's transaction:
+   * find the branch copy (source link, then code), then either overwrite it and
+   * rebuild its membership (remapped onto the branch's test copies), or
+   * soft-delete it when the source is gone. Returns which happened (`'skipped'`
+   * when the branch holds no copy).
+   */
+  private async propagatePanelIntoBranch(
+    tx: Prisma.TransactionClient,
+    params: {
+      tenantId: string;
+      branchId: string;
+      branchMasterDataId: string;
+      source: LabPanel;
+      isDeleted: boolean;
+    },
+  ): Promise<'updated' | 'deleted' | 'skipped'> {
+    const { tenantId, branchId, branchMasterDataId, source, isDeleted } =
+      params;
+    const copy =
+      (await tx.labPanel.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          sourceMasterLabPanelId: source.id,
+          deletedAt: null,
+        },
+      })) ??
+      (await tx.labPanel.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          panelCode: source.panelCode,
+          deletedAt: null,
+        },
+      }));
+    if (!copy) {
+      return 'skipped';
+    }
+
+    if (isDeleted) {
+      const now = new Date();
+      await this.cascadeDeletePanel(tx, copy.id, tenantId, now);
+      await this.cascadeDeleteBranchLabPanelCopies(
+        tx,
+        tenantId,
+        branchId,
+        [copy.id],
+        now,
+      );
+      return 'deleted';
+    }
+
+    await tx.labPanel.update({
+      where: { id: copy.id },
+      data: {
+        ...this.buildBranchSyncData(source, false),
+        sourceMasterLabPanelId: source.id,
+      },
+    });
+
+    // Rebuild membership, remapping each source member's tenant test onto this
+    // branch's own copy of that test; members with no branch copy are dropped
+    // (same as the Import path).
+    const members = await tx.labPanelTest.findMany({
+      where: { labPanelId: source.id, tenantId, deletedAt: null },
+      orderBy: { sortOrder: 'asc' },
+    });
+    const testIdMap = await this.resolveBranchTestIdMap(
+      tx,
+      tenantId,
+      branchMasterDataId,
+      members.map((m) => m.labTestId),
+    );
+    await tx.labPanelTest.deleteMany({
+      where: { labPanelId: copy.id, tenantId },
+    });
+    const joinRows = members
+      .map((m) => ({
+        labTestId: testIdMap.get(m.labTestId),
+        sortOrder: m.sortOrder,
+        isRemovable: m.isRemovable,
+      }))
+      .filter(
+        (
+          r,
+        ): r is {
+          labTestId: string;
+          sortOrder: number;
+          isRemovable: boolean;
+        } => Boolean(r.labTestId),
+      );
+    if (joinRows.length) {
+      await tx.labPanelTest.createMany({
+        data: joinRows.map((r) => ({
+          ...r,
+          tenantId,
+          branchId,
+          labPanelId: copy.id,
+        })),
+      });
+    }
+
+    await this.propagateTatToBranchLabPanelCopies(tx, tenantId, branchId, [
+      { branchPanelId: copy.id, prev: pickTat(copy), next: pickTat(source) },
+    ]);
+    return 'updated';
+  }
+
+  /**
+   * Map a set of Tenant Master Data lab-test ids to the equivalent Branch Master
+   * Data test copies in `branchMasterDataId` (matched by `sourceMasterLabTestId`,
+   * then `testCode`). Tenant tests with no branch copy are simply absent from the
+   * map — their panel membership is dropped on sync, exactly as the Import path
+   * does. Used by `propagatePanelIntoBranch` to remap panel membership.
+   */
+  private async resolveBranchTestIdMap(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchMasterDataId: string,
+    tenantTestIds: string[],
+  ): Promise<Map<string, string>> {
+    if (!tenantTestIds.length) {
+      return new Map();
+    }
+    const tenantTests = await tx.labTest.findMany({
+      where: { id: { in: tenantTestIds }, tenantId, deletedAt: null },
+      select: { id: true, testCode: true },
+    });
+    const codeByTenantId = new Map(tenantTests.map((t) => [t.id, t.testCode]));
+    const codes = tenantTests.map((t) => t.testCode);
+    const branchCopies = await tx.labTest.findMany({
+      where: {
+        masterDataId: branchMasterDataId,
+        tenantId,
+        deletedAt: null,
+        OR: [
+          { sourceMasterLabTestId: { in: tenantTestIds } },
+          { testCode: { in: codes } },
+        ],
+      },
+      select: { id: true, sourceMasterLabTestId: true, testCode: true },
+    });
+    const bySource = new Map<string, string>();
+    const byCode = new Map<string, string>();
+    for (const c of branchCopies) {
+      if (c.sourceMasterLabTestId) bySource.set(c.sourceMasterLabTestId, c.id);
+      if (!byCode.has(c.testCode)) byCode.set(c.testCode, c.id);
+    }
+    const map = new Map<string, string>();
+    for (const tid of tenantTestIds) {
+      const branchTestId =
+        bySource.get(tid) ?? byCode.get(codeByTenantId.get(tid) ?? '');
+      if (branchTestId) {
+        map.set(tid, branchTestId);
+      }
+    }
+    return map;
   }
 
   /**
@@ -1469,6 +1738,29 @@ export class LabPanelService {
   }
 
   /**
+   * Build the scalar UPDATE payload for syncing a Tenant Master Data panel onto an
+   * existing Branch Master Data copy. Starts from `stripMeta` and — unless
+   * `overrideBranchEditable` — also drops {@link BRANCH_EDITABLE_PANEL_KEYS}
+   * (empty today: panels are fully business-owned, so this always returns the full
+   * scalar set). Mirrors `LabTestService.buildBranchSyncData` so the test and
+   * panel sync paths stay symmetric.
+   * @param src the tenant (source) lab panel row
+   * @param overrideBranchEditable when true, branch-editable columns are also overwritten
+   */
+  private buildBranchSyncData(
+    src: LabPanel,
+    overrideBranchEditable: boolean,
+  ): Record<string, unknown> {
+    const data = this.stripMeta(src);
+    if (!overrideBranchEditable) {
+      for (const key of BRANCH_EDITABLE_PANEL_KEYS) {
+        delete data[key];
+      }
+    }
+    return data;
+  }
+
+  /**
    * Validate that every `labTestId` references an active lab test in the same
    * master data, that there are no duplicates within the panel, and that each
    * test's `discountPercent` (if set) doesn't exceed that test's own
@@ -1609,6 +1901,8 @@ export class LabPanelService {
           priceMinimum: true,
           priceMaximum: true,
           discountCapPct: true,
+          isActive: true,
+          deletedAt: true,
         },
       }),
       // `LabTestSample` has no Prisma relation back to `LabTest` (logical ref
@@ -1639,6 +1933,9 @@ export class LabPanelService {
         priceMinimum: src?.priceMinimum ?? null,
         priceMaximum: src?.priceMaximum ?? null,
         discountCapPct: src?.discountCapPct ?? null,
+        isActive: src?.isActive ?? null,
+        // "Disabled" when the member test is inactive, soft-deleted, or missing.
+        isDisabled: !src || src.isActive === false || src.deletedAt !== null,
       };
     });
   }

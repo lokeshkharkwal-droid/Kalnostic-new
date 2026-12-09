@@ -251,6 +251,7 @@ import {
   OrderItemNotFoundException,
   OrderBranchLabPanelNotFoundException,
   OrderBranchLabTestNotFoundException,
+  OrderPanelAllTestsDisabledException,
   OrderCodeConflictException,
   OrderIdempotencyKeyConflictException,
   OrderConsultantDoctorNotFoundException,
@@ -9191,6 +9192,10 @@ export class OrderService {
     await Promise.all([
       this.assertBranchLabTests(tenantId, testIds),
       this.assertBranchLabPanels(tenantId, panelIds),
+      // A panel whose every member test is disabled has nothing to process and
+      // must be removed from the order (runs for every panel line, not only
+      // partial ones).
+      this.assertPanelsHaveEnabledMembers(tenantId, panelIds),
     ]);
     await Promise.all(
       items
@@ -9246,23 +9251,45 @@ export class OrderService {
       );
     }
 
-    // At least one member must remain on the order.
-    if (selected.length === 0) {
+    // Disabled members (BranchLabTest.isActive = false) are forcibly excluded
+    // from processing, so they are NOT part of the selectable universe — the gates
+    // below apply only to the ENABLED members. (Otherwise dropping a disabled
+    // member would wrongly count as a partial-billing removal on a mixed panel.)
+    const memberIds = members.map((m) => m.branchLabTestId);
+    const activeIds = new Set(
+      (
+        await this.prisma.branchLabTest.findMany({
+          where: {
+            id: { in: memberIds },
+            tenantId,
+            deletedAt: null,
+            isActive: true,
+          },
+          select: { id: true },
+        })
+      ).map((t) => t.id),
+    );
+    const enabled = members.filter((m) => activeIds.has(m.branchLabTestId));
+    const selectedEnabled = selected.filter((id) => activeIds.has(id));
+
+    // At least one ENABLED member must remain on the order. (An all-disabled
+    // panel is already rejected by assertPanelsHaveEnabledMembers.)
+    if (selectedEnabled.length === 0) {
       throw new InvalidPanelMemberSelectionException(
-        'at least one member test must be selected',
+        'at least one active member test must be selected',
         { panelId },
       );
     }
 
-    // Selecting every member is always allowed — no removal, no gating.
-    if (selected.length === members.length) {
+    // Selecting every enabled member is always allowed — no removal, no gating.
+    if (selectedEnabled.length === enabled.length) {
       return;
     }
 
-    // Partial selection: a strict subset. Validate the dropped members against
-    // the panel's partial-billing controls.
-    const selectedSet = new Set(selected);
-    const removed = members.filter((m) => !selectedSet.has(m.branchLabTestId));
+    // Partial selection: a strict subset of the enabled members. Validate the
+    // dropped members against the panel's partial-billing controls.
+    const selectedSet = new Set(selectedEnabled);
+    const removed = enabled.filter((m) => !selectedSet.has(m.branchLabTestId));
     if (!panel.isAllowPartialBilling) {
       throw new InvalidPanelMemberSelectionException(
         'this panel does not allow partial billing (all member tests must be selected)',
@@ -9292,6 +9319,63 @@ export class OrderService {
           maxTestsRemovable: panel.maxTestsRemovable,
         },
       );
+    }
+  }
+
+  /**
+   * Reject any lab panel on the order whose member tests are ALL disabled (every
+   * member's `BranchLabTest.isActive = false`) — there's nothing that can be
+   * processed, so the panel must be removed. Runs for every panel line (full or
+   * partial selection). A mixed panel (≥1 enabled member) passes; its disabled
+   * members are excluded from sample generation downstream
+   * (`AccessionSampleService.panelConstituentTests`). A genuinely member-less
+   * panel is left alone (unchanged behaviour).
+   * @throws OrderPanelAllTestsDisabledException naming the offending panel
+   */
+  private async assertPanelsHaveEnabledMembers(
+    tenantId: string,
+    panelIds: string[],
+  ): Promise<void> {
+    const unique = [...new Set(panelIds)];
+    if (unique.length === 0) {
+      return;
+    }
+    const [panels, junctions] = await Promise.all([
+      this.prisma.branchLabPanel.findMany({
+        where: { id: { in: unique }, tenantId, deletedAt: null },
+        select: { id: true, panelName: true },
+      }),
+      this.prisma.branchLabPanelTest.findMany({
+        where: { branchLabPanelId: { in: unique }, tenantId, deletedAt: null },
+        select: { branchLabPanelId: true, branchLabTestId: true },
+      }),
+    ]);
+    const memberIds = [...new Set(junctions.map((j) => j.branchLabTestId))];
+    const activeIds = new Set(
+      memberIds.length
+        ? (
+            await this.prisma.branchLabTest.findMany({
+              where: {
+                id: { in: memberIds },
+                tenantId,
+                deletedAt: null,
+                isActive: true,
+              },
+              select: { id: true },
+            })
+          ).map((t) => t.id)
+        : [],
+    );
+    const hasMembers = new Set<string>();
+    const hasActive = new Set<string>();
+    for (const j of junctions) {
+      hasMembers.add(j.branchLabPanelId);
+      if (activeIds.has(j.branchLabTestId)) hasActive.add(j.branchLabPanelId);
+    }
+    for (const p of panels) {
+      if (hasMembers.has(p.id) && !hasActive.has(p.id)) {
+        throw new OrderPanelAllTestsDisabledException(p.id, p.panelName);
+      }
     }
   }
 
