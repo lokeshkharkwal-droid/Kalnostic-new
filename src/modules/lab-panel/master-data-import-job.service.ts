@@ -12,7 +12,9 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
+  MASTER_DATA_SYNC_ADDITIVE,
   MASTER_DATA_SYNC_BATCH_SIZE,
+  MASTER_DATA_SYNC_FULL,
   MasterDataSyncProgressEvent,
 } from '../lab-test/master-data-sync-progress';
 import {
@@ -137,6 +139,7 @@ export class MasterDataImportJobService implements OnApplicationBootstrap {
     tenantId: string,
     branchId: string,
     actorId: string | null,
+    overrideBranchEditable: boolean,
   ): Promise<MasterDataImportJobView> {
     await this.expireStale(tenantId);
     let job: MasterDataImportJob;
@@ -169,7 +172,7 @@ export class MasterDataImportJobService implements OnApplicationBootstrap {
     }
     // Detached on purpose: the request returns 202 now; the run reports its
     // own outcome on the job row and never rejects.
-    void this.run(job.id, tenantId, branchId, actorId);
+    void this.run(job.id, tenantId, branchId, actorId, overrideBranchEditable);
     return toView(job);
   }
 
@@ -246,6 +249,7 @@ export class MasterDataImportJobService implements OnApplicationBootstrap {
     tenantId: string,
     branchId: string,
     actorId: string | null,
+    overrideBranchEditable: boolean,
   ): Promise<void> {
     const progress = initialProgress();
     // Progress writes are serialised so they land in order.
@@ -275,6 +279,9 @@ export class MasterDataImportJobService implements OnApplicationBootstrap {
         tenantId,
         branchId,
         actorId,
+        overrideBranchEditable
+          ? MASTER_DATA_SYNC_FULL
+          : MASTER_DATA_SYNC_ADDITIVE,
         {
           onProgress: (event) => {
             applyEvent(progress, event);

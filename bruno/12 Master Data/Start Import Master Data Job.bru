@@ -6,12 +6,22 @@ meta {
 
 post {
   url: {{baseUrl}}/master-data/branch/import-from-tenant/jobs
-  body: none
+  body: json
   auth: bearer
+}
+
+headers {
+  Content-Type: application/json
 }
 
 auth:bearer {
   token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "overrideBranchEditable": false
+  }
 }
 
 script:post-response {
@@ -25,9 +35,10 @@ docs {
   polls `GET .../jobs/{{importJobId}}` once a second.
 
   Same sync as `POST /master-data/branch/import-from-tenant` (same matching,
-  pre-flight, permissions), and still ONE atomic transaction: tests are reported in
-  batches of 100, but nothing is saved until the whole import commits. A failure at
-  any point rolls everything back.
+  pre-flight, permissions, and the `overrideBranchEditable` Yes/No body — default
+  `false` = additive, `true` = full overwrite incl. branch-editable fields), and
+  still ONE atomic transaction: tests are reported in batches of 100, but nothing is
+  saved until the whole import commits. A failure at any point rolls everything back.
 
   Response `data`: `{ id, branchId, status: "RUNNING", progress, result: null,
   error: null, startedAt, finishedAt, updatedAt }` — see "Get Import Master Data Job".

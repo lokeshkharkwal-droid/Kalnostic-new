@@ -113,6 +113,7 @@ import {
   CircularFormulaDependencyException,
   InvalidFormulaException,
   LabTestCodeConflictException,
+  BranchTestReactivationForbiddenException,
   LabTestImportValidationException,
   LabTestNameConflictException,
   LabTestNotFoundException,
@@ -124,6 +125,7 @@ import {
 import { FormulaParam, validateFormulaSet } from '../../common/utils/formula';
 import {
   MASTER_DATA_SYNC_BATCH_SIZE,
+  MasterDataSyncOptions,
   MasterDataSyncProgressListener,
 } from './master-data-sync-progress';
 import {
@@ -233,6 +235,67 @@ const META_KEYS = [
   'deletedAt',
   'versionHistory',
 ];
+
+/**
+ * The `LabTest` scalar columns a BRANCH may customise on its own Branch Master
+ * Data copy — pricing overrides, TAT/schedule/processing/approval/reporting
+ * windows, templates, and workflow flags. The master-data **sync engine**
+ * PRESERVES these (does not overwrite the branch's value) when a Business Admin
+ * edit auto-propagates (`propagateTestToAllBranches`) or when a branch imports
+ * with "override branch-editable fields?" = **No**. They are overwritten with the
+ * tenant value only on Import = **Yes** (`overrideBranchEditable`). Everything
+ * NOT listed here is business-owned and always wins. `isActive` is intentionally
+ * business-owned (not listed) — Business Admin controls activation (spec §3).
+ * Fields named in the spec with no column today (B2B price, CPT, outsource
+ * price, pregnancy/gender/high-risk restriction) are simply absent.
+ */
+const BRANCH_EDITABLE_TEST_KEYS = [
+  // (a) Branch Details
+  'reportTemplateId',
+  'pdfSettingsId',
+  'imageSettingsId',
+  'approvalWorkflow',
+  // (b) Pricing
+  'priceMaximum',
+  'priceMinimum',
+  'priceOriginal',
+  'emergencyPrice',
+  'discountCapPct',
+  'isAllowPriceOverride',
+  // (c) TAT
+  'tatMinValue',
+  'tatMinUnit',
+  'tatMaxValue',
+  'tatMaxUnit',
+  // (d) Branch Schedule
+  'scheduleDays',
+  'scheduleFrom',
+  'scheduleTo',
+  // (e) Timings — processing / approval / reporting windows + durations
+  'processingTimeFrom',
+  'processingTimeTo',
+  'procTimeMinValue',
+  'procTimeMinUnit',
+  'procTimeMaxValue',
+  'procTimeMaxUnit',
+  'approvalTimeFrom',
+  'approvalTimeTo',
+  'approvalDurationMinValue',
+  'approvalDurationMinUnit',
+  'approvalDurationMaxValue',
+  'approvalDurationMaxUnit',
+  'reportingTimeFrom',
+  'reportingTimeTo',
+  // (f) Flags and Restrictions
+  'isEnableCms',
+  'isMandatoryTest',
+  'mandatoryDeptId',
+  'mandatoryCatId',
+  'mandatorySubcatId',
+  'isAllowDiscounts',
+  'isBillOnlyTest',
+  'isOutsource',
+] as const;
 
 /**
  * Classification / mandatory-test refs that are real FKs to tenant-scoped
@@ -1309,6 +1372,17 @@ export class LabTestService {
     dto: UpdateLabTestDto,
   ): Promise<LabTestWithChildren> {
     const existing = await this.findCoreById(labTestId, masterDataId, tenantId);
+    // Branch Admin may deactivate a test but never reactivate it — only Business
+    // Admin controls activation (spec §3). A branch Master Data row carries a
+    // non-null `branchId`; the tenant catalogue (branchId null) and the
+    // server-side sync propagation are unaffected.
+    if (
+      existing.branchId !== null &&
+      dto.isActive === true &&
+      existing.isActive === false
+    ) {
+      throw new BranchTestReactivationForbiddenException(labTestId);
+    }
     // Samples may be omitted (left unchanged), but never cleared to empty — a
     // lab test must always keep at least one sample.
     if (dto.samples !== undefined && dto.samples.length < 1) {
@@ -1582,6 +1656,7 @@ export class LabTestService {
       branchMasterDataId: string;
       actorId: string | null;
     },
+    options: MasterDataSyncOptions,
     onProgress?: MasterDataSyncProgressListener,
   ): Promise<{
     testIdMap: Map<string, string>;
@@ -1650,15 +1725,21 @@ export class LabTestService {
     );
     const orphanIds = new Set(orphans.map((t) => t.id));
 
-    // Pre-flight: the end state must not have two active tests sharing a name
-    // or code (the partial unique indexes would reject it mid-way). Fail with
-    // a readable 409 before any write instead of a raw P2002 → 500.
-    const finalRows = [
-      ...branchTests.filter(
-        (t) => !matchedIds.has(t.id) && !orphanIds.has(t.id),
-      ),
-      ...sourceTests,
-    ];
+    // Pre-flight: the end state must not have two active tests sharing a name or
+    // code (the partial unique indexes would reject it mid-way). Fail with a
+    // readable 409 before any write instead of a raw P2002 → 500. The surviving
+    // set depends on the mode: a FULL import renames matched rows to the tenant
+    // values and deletes orphans; an ADDITIVE import (Import "No") leaves every
+    // existing branch row as-is and only adds the unmatched tenant tests.
+    const survivors = branchTests.filter(
+      (t) =>
+        !(options.updateExisting && matchedIds.has(t.id)) &&
+        !(options.deleteOrphans && orphanIds.has(t.id)),
+    );
+    const incoming = options.updateExisting
+      ? sourceTests
+      : sourceTests.filter((s) => !matches.has(s.id));
+    const finalRows = [...survivors, ...incoming];
     const conflicts: { field: 'name' | 'code'; value: string }[] = [];
     for (const field of ['name', 'code'] as const) {
       const seen = new Set<string>();
@@ -1674,30 +1755,32 @@ export class LabTestService {
     await onProgress?.({
       type: 'tests-planned',
       total: sourceTests.length,
-      toUpdate: matches.size,
+      toUpdate: options.updateExisting ? matches.size : 0,
       toCreate: sourceTests.length - matches.size,
     });
 
     // Orphans are soft-deleted BEFORE any update or create, so one still
     // holding a name/code can't trip the partial unique indexes when another
-    // test is renamed/re-coded onto it.
+    // test is renamed/re-coded onto it. Skipped entirely in additive mode
+    // (Import "No" leaves existing branch data untouched).
+    const orphansToDelete = options.deleteOrphans ? orphans : [];
     await onProgress?.({
       type: 'phase',
       phase: 'REMOVING',
-      count: orphans.length,
+      count: orphansToDelete.length,
     });
     const now = new Date();
     let deleted = 0;
-    for (const orphan of orphans) {
+    for (const orphan of orphansToDelete) {
       await this.cascadeDeleteTest(tx, orphan.id, tenantId, now);
       deleted += 1;
     }
-    if (orphans.length) {
+    if (orphansToDelete.length) {
       await this.cascadeDeleteBranchLabTestCopies(
         tx,
         tenantId,
         branchId,
-        orphans.map((o) => o.id),
+        orphansToDelete.map((o) => o.id),
         now,
       );
     }
@@ -1724,36 +1807,46 @@ export class LabTestService {
 
     // Matched rows that must move OFF a name/code another matched row is
     // moving ONTO (e.g. two tenant tests swapped names) first get a unique
-    // placeholder, so the per-row updates below can't collide mid-way.
-    const wantedNames = new Set<string>();
-    const wantedCodes = new Set<string>();
-    for (const src of sourceTests) {
-      const target = matches.get(src.id);
-      if (!target) continue;
-      if (src.testName !== target.testName) wantedNames.add(src.testName);
-      if (src.testCode !== target.testCode) wantedCodes.add(src.testCode);
-    }
-    for (const src of sourceTests) {
-      const target = matches.get(src.id);
-      if (!target) continue;
-      const freeName =
-        src.testName !== target.testName && wantedNames.has(target.testName);
-      const freeCode =
-        src.testCode !== target.testCode && wantedCodes.has(target.testCode);
-      if (freeName || freeCode) {
-        await tx.labTest.update({
-          where: { id: target.id },
-          data: {
-            ...(freeName && { testName: `__import__${target.id}` }),
-            ...(freeCode && { testCode: `__import__${target.id}` }),
-          },
-        });
+    // placeholder, so the per-row updates below can't collide mid-way. Only
+    // relevant when we actually update matched rows (skipped in additive mode).
+    if (options.updateExisting) {
+      const wantedNames = new Set<string>();
+      const wantedCodes = new Set<string>();
+      for (const src of sourceTests) {
+        const target = matches.get(src.id);
+        if (!target) continue;
+        if (src.testName !== target.testName) wantedNames.add(src.testName);
+        if (src.testCode !== target.testCode) wantedCodes.add(src.testCode);
+      }
+      for (const src of sourceTests) {
+        const target = matches.get(src.id);
+        if (!target) continue;
+        const freeName =
+          src.testName !== target.testName && wantedNames.has(target.testName);
+        const freeCode =
+          src.testCode !== target.testCode && wantedCodes.has(target.testCode);
+        if (freeName || freeCode) {
+          await tx.labTest.update({
+            where: { id: target.id },
+            data: {
+              ...(freeName && { testName: `__import__${target.id}` }),
+              ...(freeCode && { testCode: `__import__${target.id}` }),
+            },
+          });
+        }
       }
     }
 
     for (const src of sourceTests) {
       const target = matches.get(src.id);
       if (target) {
+        // Additive mode (Import "No"): leave the existing branch row and its
+        // branch-specific config completely untouched — but still map it so a
+        // panel's membership remaps onto the existing branch copy.
+        if (!options.updateExisting) {
+          testIdMap.set(src.id, target.id);
+          continue;
+        }
         tatChanges.push({
           branchTestId: target.id,
           prev: pickTat(target),
@@ -1772,11 +1865,21 @@ export class LabTestService {
           modifiedBy: actorId,
           approvedBy: null,
         });
-        // Full overwrite: tenant test scalars win; identity/scope preserved.
+        // Tenant test scalars win; identity/scope preserved. Branch-editable
+        // columns are preserved unless `overrideBranchEditable` (Import "Yes").
+        const syncData = this.buildBranchSyncData(
+          src,
+          options.overrideBranchEditable,
+        );
+        this.clampBranchPrices(
+          syncData,
+          target,
+          options.overrideBranchEditable,
+        );
         await tx.labTest.update({
           where: { id: target.id },
           data: {
-            ...this.stripMeta(src),
+            ...syncData,
             sourceMasterLabTestId: src.id,
             versionHistory: history as unknown as Prisma.InputJsonValue,
           },
@@ -1827,6 +1930,173 @@ export class LabTestService {
     }
 
     return { testIdMap, created, updated, deleted };
+  }
+
+  /**
+   * Propagate a Business Admin (Tenant Master Data) lab-test change to EVERY
+   * branch that already holds a copy of it — the "sync to all branches" step
+   * (spec §1). For each live branch whose Branch Master Data has a matching copy
+   * (by `sourceMasterLabTestId`, then `testCode`):
+   * - an edited source overwrites the copy's BUSINESS-OWNED fields while
+   *   preserving the branch's branch-editable fields (see
+   *   {@link BRANCH_EDITABLE_TEST_KEYS}) and rebuilds its children;
+   * - a soft-deleted source (a Business Admin delete) soft-deletes the branch
+   *   copy (delete propagates across all branches, per product decision).
+   * Brand-new tests are NOT pushed — a branch pulls those in via "Import Master
+   * Data". Each branch runs in its OWN `withTenant` transaction, so one branch's
+   * failure doesn't roll back the others. Call this right AFTER the Tenant Master
+   * Data edit/delete has been saved.
+   * @param tenantId tenant scope
+   * @param masterDataId the Tenant Master Data the edited test belongs to
+   * @param tenantLabTestId the edited/removed Tenant Master Data lab-test id
+   * @param actorId person recorded on the branch copy's version bump (or null)
+   * @returns branch copy counts: how many were updated vs removed
+   * @throws LabTestNotFoundException if the test isn't in that master data/tenant
+   */
+  async propagateTestToAllBranches(
+    tenantId: string,
+    masterDataId: string,
+    tenantLabTestId: string,
+    actorId: string | null,
+  ): Promise<{ branchesUpdated: number; branchesDeleted: number }> {
+    // Look the source up INCLUDING soft-deleted so a Business Admin delete can
+    // cascade; scoped to the given (tenant-level) master data.
+    const source = await this.prisma.labTest.findFirst({
+      where: { id: tenantLabTestId, masterDataId, tenantId },
+    });
+    if (!source) {
+      throw new LabTestNotFoundException(tenantLabTestId);
+    }
+    const isDeleted = source.deletedAt !== null;
+    const branches = await this.prisma.branch.findMany({
+      where: { tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    let branchesUpdated = 0;
+    let branchesDeleted = 0;
+    for (const { id: branchId } of branches) {
+      const branchMd = await this.masterDataService.findBranchMasterData(
+        tenantId,
+        branchId,
+      );
+      if (!branchMd) continue; // branch never imported — nothing to sync
+      const outcome = await this.prisma.withTenant(tenantId, (tx) =>
+        this.propagateTestIntoBranch(tx, {
+          tenantId,
+          branchId,
+          branchMasterDataId: branchMd.id,
+          source,
+          isDeleted,
+          actorId,
+        }),
+      );
+      if (outcome === 'updated') branchesUpdated += 1;
+      else if (outcome === 'deleted') branchesDeleted += 1;
+    }
+    return { branchesUpdated, branchesDeleted };
+  }
+
+  /**
+   * Apply one Tenant→Branch test propagation inside the caller's transaction:
+   * find the branch copy (source link, then code), then either update its
+   * business-owned fields (branch-editable preserved; prices clamped) and rebuild
+   * its children, or soft-delete it when the source is gone. Returns which
+   * happened (`'skipped'` when the branch holds no copy).
+   */
+  private async propagateTestIntoBranch(
+    tx: Prisma.TransactionClient,
+    params: {
+      tenantId: string;
+      branchId: string;
+      branchMasterDataId: string;
+      source: LabTest;
+      isDeleted: boolean;
+      actorId: string | null;
+    },
+  ): Promise<'updated' | 'deleted' | 'skipped'> {
+    const {
+      tenantId,
+      branchId,
+      branchMasterDataId,
+      source,
+      isDeleted,
+      actorId,
+    } = params;
+    const copy =
+      (await tx.labTest.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          sourceMasterLabTestId: source.id,
+          deletedAt: null,
+        },
+      })) ??
+      (await tx.labTest.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          testCode: source.testCode,
+          deletedAt: null,
+        },
+      }));
+    if (!copy) {
+      return 'skipped';
+    }
+
+    if (isDeleted) {
+      const now = new Date();
+      await this.cascadeDeleteTest(tx, copy.id, tenantId, now);
+      await this.cascadeDeleteBranchLabTestCopies(
+        tx,
+        tenantId,
+        branchId,
+        [copy.id],
+        now,
+      );
+      return 'deleted';
+    }
+
+    // Business-owned fields win; branch-editable preserved. Close the open
+    // version entry and open a new one, mirroring the Import path.
+    const history = this.readVersionHistory(copy.versionHistory);
+    const today = new Date().toISOString().slice(0, 10);
+    const open = history.find((e) => e.effectiveTo === null);
+    if (open) open.effectiveTo = this.previousDay(today);
+    const nextVersion =
+      history.reduce((max, e) => Math.max(max, e.version), 0) + 1;
+    history.push({
+      version: nextVersion,
+      effectiveFrom: today,
+      effectiveTo: null,
+      modifiedBy: actorId,
+      approvedBy: null,
+    });
+    const syncData = this.buildBranchSyncData(source, false);
+    this.clampBranchPrices(syncData, copy, false);
+    await tx.labTest.update({
+      where: { id: copy.id },
+      data: {
+        ...syncData,
+        sourceMasterLabTestId: source.id,
+        versionHistory: history as unknown as Prisma.InputJsonValue,
+      },
+    });
+    await tx.labTestSample.deleteMany({
+      where: { labTestId: copy.id, tenantId },
+    });
+    await this.upsertTestChildren(tx, source.id, source.tenantId, {
+      tenantId,
+      branchId,
+      labTestId: copy.id,
+    });
+    await this.propagateTatToBranchLabTestCopies(tx, tenantId, branchId, [
+      {
+        branchTestId: copy.id,
+        prev: pickTat(copy),
+        next: pickTat(source),
+      },
+    ]);
+    return 'updated';
   }
 
   /**
@@ -2811,7 +3081,11 @@ export class LabTestService {
     tenantId: string,
     dto: BulkEditLabTestsDto,
   ): Promise<BulkEditResult> {
-    await this.masterDataService.findById(masterDataId, tenantId);
+    const masterData = await this.masterDataService.findById(
+      masterDataId,
+      tenantId,
+    );
+    const isBranchMasterData = masterData.branchId !== null;
 
     const items = dto.data;
     const ids = items.map((i) => i.labTestId);
@@ -2841,6 +3115,10 @@ export class LabTestService {
 
     for (const { labTestId, changes } of edits) {
       const test = testById.get(labTestId)!;
+      // Branch Admin may deactivate but never reactivate a test (spec §3).
+      if (isBranchMasterData && changes.isActive === true && !test.isActive) {
+        throw new BranchTestReactivationForbiddenException(labTestId);
+      }
       this.assertCoreInvariants({
         priceMsrp: changes.priceMsrp ?? test.priceMsrp,
         priceMaximum: changes.priceMaximum ?? test.priceMaximum,
@@ -5509,6 +5787,54 @@ export class LabTestService {
       delete copy[key];
     }
     return copy;
+  }
+
+  /**
+   * Build the scalar UPDATE payload for syncing a Tenant Master Data test onto an
+   * existing Branch Master Data copy. Starts from `stripMeta` (all scalars,
+   * identity/scope dropped) and — unless `overrideBranchEditable` — also drops the
+   * {@link BRANCH_EDITABLE_TEST_KEYS} so the branch's own pricing/TAT/schedule/
+   * template/flag customisations survive the sync. Business-owned fields always
+   * win. The caller still sets `sourceMasterLabTestId` / `versionHistory`.
+   * @param src the tenant (source) lab test row
+   * @param overrideBranchEditable when true, branch-editable columns are also overwritten (Import = "Yes")
+   */
+  private buildBranchSyncData(
+    src: LabTest,
+    overrideBranchEditable: boolean,
+  ): Record<string, unknown> {
+    const data = this.stripMeta(src);
+    if (!overrideBranchEditable) {
+      for (const key of BRANCH_EDITABLE_TEST_KEYS) {
+        delete data[key];
+      }
+    }
+    return data;
+  }
+
+  /**
+   * Reconcile prices on a branch-editable-preserving sync. `priceMsrp` is
+   * business-owned (synced) but `priceMaximum`/`priceMinimum` are branch-editable
+   * (preserved), so a Business Admin lowering the MSRP below a branch's kept
+   * maximum would break the DB CHECKs (`price_minimum <= price_maximum <=
+   * price_msrp`). Clamp the kept max/min down onto the new MSRP so the sync never
+   * fails on a lowered ceiling. No-op when the branch prices are overwritten
+   * anyway (`overrideBranchEditable` — the source row is already consistent).
+   * Mutates `data` in place.
+   */
+  private clampBranchPrices(
+    data: Record<string, unknown>,
+    copy: LabTest,
+    overrideBranchEditable: boolean,
+  ): void {
+    if (overrideBranchEditable) return;
+    const msrp = (data.priceMsrp as number | undefined) ?? copy.priceMsrp;
+    if (copy.priceMaximum > msrp) {
+      data.priceMaximum = msrp;
+      if (copy.priceMinimum > msrp) {
+        data.priceMinimum = msrp;
+      }
+    }
   }
 
   /** Build the seed v1 version entry for a freshly-created test. */

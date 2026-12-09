@@ -3,6 +3,10 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestService } from '../lab-test/lab-test.service';
 import { LabPanelService } from './lab-panel.service';
+import {
+  MASTER_DATA_SYNC_FULL,
+  MasterDataSyncOptions,
+} from '../lab-test/master-data-sync-progress';
 
 /**
  * Unit coverage for the Tenant→Branch Master Data sync's panel add/update/
@@ -58,6 +62,7 @@ describe('LabPanelService.syncPanelsIntoBranch', () => {
     tx: Prisma.TransactionClient,
     params: typeof baseParams,
     testIdMap: Map<string, string>,
+    options: MasterDataSyncOptions,
   ) => Promise<{ created: number; updated: number; deleted: number }>;
 
   beforeEach(() => {
@@ -110,6 +115,7 @@ describe('LabPanelService.syncPanelsIntoBranch', () => {
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
       new Map(),
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 1, updated: 0, deleted: 0 });
@@ -131,6 +137,7 @@ describe('LabPanelService.syncPanelsIntoBranch', () => {
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
       new Map(),
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 1, deleted: 0 });
@@ -170,6 +177,7 @@ describe('LabPanelService.syncPanelsIntoBranch', () => {
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
       new Map(),
+      MASTER_DATA_SYNC_FULL,
     );
 
     const [[findArgs]] = prismaMock.branchLabPanel.findMany.mock.calls as [
@@ -203,6 +211,7 @@ describe('LabPanelService.syncPanelsIntoBranch', () => {
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
       new Map(),
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 0, deleted: 1 });
@@ -241,6 +250,7 @@ describe('LabPanelService.syncPanelsIntoBranch', () => {
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
       new Map(),
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 0, deleted: 1 });
@@ -285,6 +295,7 @@ describe('LabPanelService.syncPanelsIntoBranch', () => {
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
       new Map(),
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result.deleted).toBe(0);
@@ -358,11 +369,16 @@ describe('LabPanelService.syncTenantToBranch', () => {
       events.push(e);
     };
 
-    await service.syncTenantToBranch('tenant-1', 'branch-1', 'actor-1', {
-      onProgress: listener,
-    });
+    await service.syncTenantToBranch(
+      'tenant-1',
+      'branch-1',
+      'actor-1',
+      MASTER_DATA_SYNC_FULL,
+      { onProgress: listener },
+    );
 
-    const [, , passed] = labTestServiceMock.syncTestsIntoBranch.mock
+    // onProgress is now the 4th arg of syncTestsIntoBranch (options is the 3rd).
+    const [, , , passed] = labTestServiceMock.syncTestsIntoBranch.mock
       .calls[0] as unknown[];
     expect(passed).toBe(listener);
     expect(events).toEqual([
@@ -383,12 +399,18 @@ describe('LabPanelService.syncTenantToBranch', () => {
       return Promise.resolve();
     });
 
-    await service.syncTenantToBranch('tenant-1', 'branch-1', 'actor-1', {
-      onProgress: (e) => {
-        if (e.type === 'phase') order.push(e.phase);
+    await service.syncTenantToBranch(
+      'tenant-1',
+      'branch-1',
+      'actor-1',
+      MASTER_DATA_SYNC_FULL,
+      {
+        onProgress: (e) => {
+          if (e.type === 'phase') order.push(e.phase);
+        },
+        beforeCommit,
       },
-      beforeCommit,
-    });
+    );
 
     expect(order).toEqual(['PANELS', 'SAVING', 'beforeCommit']);
   });
@@ -396,9 +418,15 @@ describe('LabPanelService.syncTenantToBranch', () => {
   it('a throwing beforeCommit fails (rolls back) the import', async () => {
     const boom = new Error('job row write failed');
     await expect(
-      service.syncTenantToBranch('tenant-1', 'branch-1', 'actor-1', {
-        beforeCommit: () => Promise.reject(boom),
-      }),
+      service.syncTenantToBranch(
+        'tenant-1',
+        'branch-1',
+        'actor-1',
+        MASTER_DATA_SYNC_FULL,
+        {
+          beforeCommit: () => Promise.reject(boom),
+        },
+      ),
     ).rejects.toBe(boom);
   });
 
