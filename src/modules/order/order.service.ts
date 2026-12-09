@@ -140,7 +140,7 @@ import {
   deriveBillStatus,
   recomputeBillStatusInTx,
 } from './utils/bill-status';
-import { CANCEL_BLOCKING_REPORT_STATUSES } from './utils/cancel-rules.util';
+import { CANCEL_BLOCKING_REPORT_WHERE } from './utils/cancel-rules.util';
 import {
   AgeGateLine,
   AgeGateLookup,
@@ -156,6 +156,10 @@ import {
   toAgeLimit,
 } from '../../common/utils/age-restriction.util';
 import { exactBirthDate } from '../../common/utils/age-dob.util';
+import {
+  effectiveReportStatus,
+  effectiveReportStatusWhere,
+} from '../../common/utils/effective-report-status.util';
 import { BillingGroupBy } from './dto/billing-grouped-query.dto';
 import { BillingDimension } from './dto/billing-query.dto';
 import {
@@ -2256,6 +2260,10 @@ export class OrderService {
     // create, update, cancel, …), all of which funnel through here.
     const invoiceCodes = await this.invoicedOrderCodes(tenantId, [id]);
     const cancelBlocked = await this.cancelBlockedReasons(tenantId, [id]);
+    const removeBlockedItemIds = await this.removeBlockedItemIds(
+      tenantId,
+      order.items.filter((i) => !i.deletedAt).map((i) => i.id),
+    );
     // Authoritative billing rollups — the SAME derivation the Billings list uses
     // (`findAll` → `billingRollups`), so the detail response (and thus the Order
     // Overview) always matches the list. Without these, consumers fall back to a
@@ -2272,6 +2280,7 @@ export class OrderService {
       hasInvoice: invoiceCodes.has(id),
       invoiceCode: invoiceCodes.get(id) ?? null,
       cancelBlockedReason: cancelBlocked.get(id) ?? null,
+      removeBlockedItemIds,
     };
   }
 
@@ -4622,7 +4631,11 @@ export class OrderService {
             deletedAt: null,
             ...COLLECTION_WORKFLOW_ITEM_WHERE,
             labReports: {
-              some: { deletedAt: null, status: query.labReportStatus },
+              some: {
+                deletedAt: null,
+                // a report back in Saved with a live Provisional copy counts as PROVISIONAL here, as in the column
+                ...effectiveReportStatusWhere(query.labReportStatus),
+              },
             },
           },
         },
@@ -4650,7 +4663,11 @@ export class OrderService {
               branchLabPanel: { select: { id: true, isBillOnlyTest: true } },
               labReports: {
                 where: { deletedAt: null },
-                select: { status: true, memberBranchLabTestId: true },
+                select: {
+                  status: true,
+                  memberBranchLabTestId: true,
+                  lastReleasedVersionId: true,
+                },
               },
             },
           },
@@ -6196,7 +6213,7 @@ export class OrderService {
       where: {
         tenantId,
         deletedAt: null,
-        status: { in: CANCEL_BLOCKING_REPORT_STATUSES },
+        ...CANCEL_BLOCKING_REPORT_WHERE,
         orderItem: { orderId: { in: orderIds } },
       },
       select: { orderItem: { select: { orderId: true } } },
@@ -6205,6 +6222,93 @@ export class OrderService {
       reasons.set(r.orderItem.orderId, 'RESULT_DONE');
     }
     return reasons;
+  }
+
+  /**
+   * The order lines that can no longer be removed because a report on them is
+   * already released (Result Done, Provisional, Approved, Published or Error
+   * Reported; a live provisional copy counts even if Edit Report sent the working
+   * copy back to Saved). Same rule as the update guard (`isTestDeletable` +
+   * `effectiveReportStatus`), exposed up front so the edit form can lock the
+   * remove button instead of failing on submit.
+   * @param tenantId tenant scope
+   * @param orderItemIds live order item ids of the order
+   * @returns the ids of the lines whose removal the server would refuse
+   */
+  private async removeBlockedItemIds(
+    tenantId: string,
+    orderItemIds: string[],
+  ): Promise<string[]> {
+    if (orderItemIds.length === 0) return [];
+    const reports = await this.prisma.labReport.findMany({
+      where: { orderItemId: { in: orderItemIds }, tenantId, deletedAt: null },
+      select: { orderItemId: true, status: true, lastReleasedVersionId: true },
+    });
+    const byItem = new Map<string, LabReportStatus[]>();
+    for (const r of reports) {
+      const list = byItem.get(r.orderItemId) ?? [];
+      list.push(effectiveReportStatus(r));
+      byItem.set(r.orderItemId, list);
+    }
+    return orderItemIds.filter(
+      (itemId) => !isTestDeletable(byItem.get(itemId) ?? []),
+    );
+  }
+
+  /**
+   * Guard for Update Order: throw if any of the lines being removed has a report that is
+   * already released (Result Done, Provisional, Approved, Published, Error Reported; a live
+   * provisional copy counts even if Edit Report sent the working copy back to Saved). Called
+   * twice by `update`: first without a lock (fail fast), then inside the transaction after
+   * the lines' reports are locked `FOR UPDATE`.
+   * @param client the Prisma client or the open transaction
+   * @param tenantId tenant scope
+   * @param removeIds the order item ids the update removes
+   * @throws TestNotDeletableAfterReportException (422) the first removed line that is locked
+   */
+  private async assertRemovedItemsDeletable(
+    client: Pick<Prisma.TransactionClient, 'labReport' | 'orderItem'>,
+    tenantId: string,
+    removeIds: string[],
+  ): Promise<void> {
+    const reports = await client.labReport.findMany({
+      where: {
+        orderItemId: { in: removeIds },
+        tenantId,
+        deletedAt: null,
+      },
+      select: {
+        orderItemId: true,
+        status: true,
+        lastReleasedVersionId: true,
+      },
+    });
+    const byItem = new Map<string, LabReportStatus[]>();
+    for (const r of reports) {
+      const list = byItem.get(r.orderItemId) ?? [];
+      // A released Provisional version still out blocks the removal even when Edit Report
+      // sent the working copy back to Saved (CR-04, decision B6-a).
+      list.push(effectiveReportStatus(r));
+      byItem.set(r.orderItemId, list);
+    }
+    for (const removedId of removeIds) {
+      if (!isTestDeletable(byItem.get(removedId) ?? [])) {
+        const li = await client.orderItem.findFirst({
+          where: { id: removedId, tenantId },
+          select: {
+            branchLabTest: { select: { testName: true } },
+            branchLabPanel: { select: { panelName: true } },
+            direct: true,
+          },
+        });
+        const name =
+          li?.branchLabTest?.testName ??
+          li?.branchLabPanel?.panelName ??
+          li?.direct ??
+          null;
+        throw new TestNotDeletableAfterReportException(removedId, name);
+      }
+    }
   }
 
   /**
@@ -7456,38 +7560,15 @@ export class OrderService {
         dto.items as IncomingOrderItem[],
       );
       if (itemDiff.removeIds.length > 0) {
-        const reports = await this.prisma.labReport.findMany({
-          where: {
-            orderItemId: { in: itemDiff.removeIds },
-            tenantId,
-            deletedAt: null,
-          },
-          select: { orderItemId: true, status: true },
-        });
-        const byItem = new Map<string, LabReportStatus[]>();
-        for (const r of reports) {
-          const list = byItem.get(r.orderItemId) ?? [];
-          list.push(r.status);
-          byItem.set(r.orderItemId, list);
-        }
-        for (const removedId of itemDiff.removeIds) {
-          if (!isTestDeletable(byItem.get(removedId) ?? [])) {
-            const li = await this.prisma.orderItem.findFirst({
-              where: { id: removedId, tenantId },
-              select: {
-                branchLabTest: { select: { testName: true } },
-                branchLabPanel: { select: { panelName: true } },
-                direct: true,
-              },
-            });
-            const name =
-              li?.branchLabTest?.testName ??
-              li?.branchLabPanel?.panelName ??
-              li?.direct ??
-              null;
-            throw new TestNotDeletableAfterReportException(removedId, name);
-          }
-        }
+        // Early, cheap check so a refused removal fails before any price loading. It reads
+        // without a lock, so the same check runs again inside the update transaction below,
+        // after the removed lines' reports are locked (a technician's Approve or Release can
+        // commit in the gap between the two).
+        await this.assertRemovedItemsDeletable(
+          this.prisma,
+          tenantId,
+          itemDiff.removeIds,
+        );
       }
     }
 
@@ -7495,6 +7576,18 @@ export class OrderService {
     const { timezone } = await this.tenantService.getLocale(tenantId);
 
     await this.prisma.withTenant(tenantId, async (tx) => {
+      // Re-check the removal rule under a row lock: lock the removed lines' reports (the same
+      // lock a technician's Approve / Release / Validate takes), then read their status. A
+      // lab write that is mid-commit makes this wait and then see its result; one that starts
+      // after is refused by the lab side because the line is removed (assertReportWritable).
+      if (itemDiff && itemDiff.removeIds.length > 0) {
+        await tx.$queryRaw`SELECT lr.id FROM lab_reports lr WHERE lr.order_item_id IN (${Prisma.join(itemDiff.removeIds)}) AND lr.tenant_id = ${tenantId} AND lr.deleted_at IS NULL FOR UPDATE OF lr`;
+        await this.assertRemovedItemsDeletable(
+          tx,
+          tenantId,
+          itemDiff.removeIds,
+        );
+      }
       // Collects the ids of newly-created order items so the sample reconciler
       // knows which items to add samples for when the order is already accessioned.
       const addedItemIds: string[] = [];
@@ -8558,7 +8651,7 @@ export class OrderService {
       where: {
         tenantId,
         deletedAt: null,
-        status: { in: CANCEL_BLOCKING_REPORT_STATUSES },
+        ...CANCEL_BLOCKING_REPORT_WHERE,
         orderItem: { orderId },
       },
       select: { id: true },

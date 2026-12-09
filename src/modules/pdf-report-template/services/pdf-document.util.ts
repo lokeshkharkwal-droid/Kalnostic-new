@@ -434,3 +434,33 @@ ${watermark}
     hasHeaderFooter: header.trim() !== '' || footer.trim() !== '',
   };
 }
+
+/** The red banner text of a provisional page (doc §10). */
+export const PROVISIONAL_BANNER_TEXT = 'PROVISIONAL REPORT — NOT FINAL';
+/** The disclaimer text of a provisional page (doc §10). */
+export const PROVISIONAL_DISCLAIMER_TEXT =
+  'This is a provisional report. Results may change. A final report will follow.';
+
+/**
+ * Page-wide provisional marking (CR-04, decision B8): used for a single provisional report, and for an
+ * all-reports document built from a flat template (no per-test blocks) that has no final test. A Latte
+ * all-reports template gets the same marking inside each provisional test's own block instead
+ * (`wrapProvisionalBlock`), so the other tests' pages stay clean. A red banner is put at the top of the header band and a disclaimer at the bottom of
+ * the footer band (both repeat on every page), and the template's own watermark is replaced by a
+ * "PROVISIONAL" text watermark. The fragments are static HTML with inline styles only, so they pass
+ * through both template engines (flat and Latte) unchanged.
+ *
+ * @param meta a template's normalized meta
+ * @returns a copy of the meta with the marking in it (the stored template is not changed)
+ */
+export function withProvisionalMarking(meta: PdfTemplateMeta): PdfTemplateMeta {
+  const banner = `<div style="border:2px solid #c00000;color:#c00000;font-weight:bold;text-align:center;padding:3px 6px;margin-bottom:4px">${PROVISIONAL_BANNER_TEXT}</div>`;
+  const disclaimer = `<div style="color:#c00000;font-size:8pt;text-align:center;margin-top:4px">${PROVISIONAL_DISCLAIMER_TEXT}</div>`;
+  return {
+    ...meta,
+    header_html: banner + (meta.header_html ?? ''),
+    footer_html: (meta.footer_html ?? '') + disclaimer,
+    watermark_text: 'PROVISIONAL',
+    watermark_image: '',
+  };
+}

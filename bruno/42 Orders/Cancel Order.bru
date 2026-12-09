@@ -71,6 +71,13 @@ docs {
     user is the JWT `person_id`; the creator is `Order.createdBy`. Legacy orders
     with no `createdBy` stay cancellable by anyone.
 
+  Lab lock: a cancel is refused with 409 `ORDER_CANCEL_BLOCKED_RESULT_DONE` while any live
+  report of the order, at any branch, is Result Done, Provisional, Approved, Published or
+  **Error Reported** (a signed report marked wrong stays locked until the lab Re-Runs it, back
+  to Pending), or still has a live released provisional copy. The list rows carry the same
+  rule as `cancelBlockedReason: "RESULT_DONE"`. Pending, Saved, Validation Pending and Result
+  Rejected do not block.
+
   Cancelling an already-cancelled order returns 409 `ORDER_ALREADY_CANCELLED`.
 
   **Invoice lock:** once an invoice has been generated for the order (an active

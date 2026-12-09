@@ -154,6 +154,8 @@ export interface LabTestFlagsRow {
   testName: string;
   isHideInOrderScreen: boolean;
   isEnableCms: boolean;
+  /** CR-04: a Provisional Report may be released for this test. */
+  allowProvisionalReport: boolean;
   /** "Reference test" maps to the preference-test flag. */
   isPreferenceTest: boolean;
   isOutsource: boolean;

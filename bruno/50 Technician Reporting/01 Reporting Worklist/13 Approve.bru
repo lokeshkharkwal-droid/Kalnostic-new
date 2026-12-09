@@ -15,7 +15,11 @@ auth:bearer {
 }
 
 docs {
-  Result Done → Approved (LABORATORY.docx §2.2, §6.6).
+  Result Done | Provisional → Approved (LABORATORY.docx §2.2, §6.6; CR-04).
+
+  Approving a PROVISIONAL report uses the same dialog and signatory selection. Any live released
+  version is marked SUPERSEDED_BY_FINAL and the pointer is cleared, so Registration / B2B print the
+  final report, which carries "This final report supersedes provisional report(s) issued on ...".
 
   If "09 Validate" deferred this report (`reportingDeferredUntil` set, in the
   future), Approve is blocked until that time passes — 422
@@ -23,6 +27,6 @@ docs {
   §5.4/§5.5). `reportingDeferredUntil` is cleared on a successful approve.
 
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409
-  `INVALID_LAB_REPORT_TRANSITION` if the report isn't Result Done. 422
+  `INVALID_LAB_REPORT_TRANSITION` if the report isn't Result Done or Provisional. 422
   `REPORTING_WINDOW_CLOSED` if still deferred to a later Reporting session.
 }

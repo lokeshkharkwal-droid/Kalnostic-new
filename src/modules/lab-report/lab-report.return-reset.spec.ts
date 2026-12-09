@@ -5,7 +5,14 @@ import { LabReportService } from './lab-report.service';
 function firstArg<T>(mock: jest.Mock): T {
   return (mock.mock.calls as unknown[][])[0]?.[0] as T;
 }
-type WithWhere = { where: { status: { in: LabReportStatus[] } } };
+type WithWhere = {
+  where: {
+    OR: Array<{
+      status?: { in: LabReportStatus[] };
+      lastReleasedVersionId?: { not: null };
+    }>;
+  };
+};
 type WithData = { data: Record<string, unknown> };
 
 /**
@@ -52,15 +59,17 @@ describe('LabReportService.canReturnToSender', () => {
     ).resolves.toBe(true);
   });
 
-  it('asks only about Result Done, Approved and Published', async () => {
+  it('asks about Result Done, Provisional, Approved and Published, and about a live released Provisional version (CR-04)', async () => {
     const { service, tx } = build();
     await service.canReturnToSender(tx as never, 't1', ['r1']);
     const { where } = firstArg<WithWhere>(tx.labReport.findFirst);
-    expect(where.status.in).toEqual([
+    expect(where.OR[0]?.status?.in).toEqual([
       LabReportStatus.RESULT_DONE,
+      LabReportStatus.PROVISIONAL,
       LabReportStatus.APPROVED,
       LabReportStatus.PUBLISHED,
     ]);
+    expect(where.OR[1]).toEqual({ lastReleasedVersionId: { not: null } });
   });
 
   it('is false when one report is validated', async () => {

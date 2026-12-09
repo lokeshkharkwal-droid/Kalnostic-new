@@ -967,6 +967,7 @@ export class LabTestService {
           testName: t.testName,
           isHideInOrderScreen: t.isHideInOrderScreen,
           isEnableCms: t.isEnableCms,
+          allowProvisionalReport: t.allowProvisionalReport,
           isPreferenceTest: t.isPreferenceTest,
           isOutsource: t.isOutsource,
           isBillOnlyTest: t.isBillOnlyTest,

@@ -397,6 +397,17 @@ export interface LabReportWorklistRow {
    * item's `deletedAt`, not stored. */
   itemRemoved: boolean;
 
+  /** CR-04: a Provisional Report may be released for this report (the test's "Allow Provisional Report"
+   * switch). Resolved by `LabReportService.attachProvisionalInfo`; false until attached. */
+  provisionalAllowed: boolean;
+  /** CR-04: a released Provisional version is live for this report (Registration / B2B print it). */
+  hasLiveProvisional: boolean;
+  /** CR-04: how many Provisional updates were released so far. */
+  provisionalCount: number;
+  /** CR-04: when the most recent Provisional update was released (even if it was later withdrawn);
+   * null when none was ever released. Used by Export All. */
+  lastProvisionalReleasedAt: Date | null;
+
   /** `LabReport.orderItemId` — the lookup key `attachSampleStatuses` uses to
    * find this row's `OrderSampleTest`(s). Not itself a display field. */
   orderItemId: string;
@@ -615,6 +626,11 @@ export function toWorklistRow(row: LabReportListRow): LabReportWorklistRow {
     labTestId: row.labTestId,
     memberBranchLabTestId: row.memberBranchLabTestId,
 
+    provisionalAllowed: false,
+    hasLiveProvisional: row.lastReleasedVersionId != null,
+    provisionalCount: row.provisionalCount,
+    lastProvisionalReleasedAt: null,
+
     order: order
       ? {
           id: order.id,
@@ -718,6 +734,8 @@ export interface LabReportStatusCounts {
   saved: number;
   validationPending: number;
   resultDone: number;
+  /** CR-04: tests released as Provisional (the tab between Result Done and Approved). */
+  provisional: number;
   approved: number;
   published: number;
   errorReported: number;
@@ -733,16 +751,26 @@ export const LAB_REPORT_ALLOWED_FROM = {
   // APPROVED included per LABORATORY.docx §6.7/§6.10 — Edit Report is a
   // documented "other action" on Approved reports, sending them back to
   // Saved for correction before Publish.
-  editReport: ['VALIDATION_PENDING', 'RESULT_DONE', 'APPROVED'],
-  reject: ['VALIDATION_PENDING'],
+  // PROVISIONAL included (CR-04, doc section 8.1): Edit Report on a Provisional test sends the
+  // working copy back to Saved; the last released version stays printable (it is a stored version).
+  editReport: ['VALIDATION_PENDING', 'RESULT_DONE', 'APPROVED', 'PROVISIONAL'],
+  // PROVISIONAL included (CR-04 decision B5): Reject from Validation Pending and Provisional only.
+  // Result Done keeps today's rule (no Reject), see LABORATORY.docx §2.2 / decision B5-r.
+  reject: ['VALIDATION_PENDING', 'PROVISIONAL'],
   resubmit: ['RESULT_REJECTED', 'ERROR_REPORTED'],
-  approve: ['RESULT_DONE'],
+  // PROVISIONAL included (CR-04, doc section 14): Approve from Provisional makes the FINAL report.
+  approve: ['RESULT_DONE', 'PROVISIONAL'],
+  // CR-04 "Provisional Report": release as a numbered provisional version. Only after Submit
+  // (Validation Pending) or from Result Done; never from Saved / Pending / Partial Pending (doc
+  // section 14). A report already Provisional releases a new update via Edit Report, not here.
+  provisional: ['VALIDATION_PENDING', 'RESULT_DONE'],
   publish: ['APPROVED'],
   errorReported: ['APPROVED', 'PUBLISHED'],
   // Re-Run (manager's rule, 2026-11): only once there is a result to redo that is not signed off —
   // Result Done, or a result sent back (Result Rejected / Error Reported). From Validation Pending
   // the technician rejects the result first; from Approved or Published reports an error first.
-  reRun: ['RESULT_DONE', 'RESULT_REJECTED', 'ERROR_REPORTED'],
+  // PROVISIONAL included (CR-04 decision B5-x): the released versions are marked "withdrawn by Re-Run".
+  reRun: ['RESULT_DONE', 'PROVISIONAL', 'RESULT_REJECTED', 'ERROR_REPORTED'],
 } as const satisfies Record<string, readonly LabReportStatus[]>;
 
 export type LabReportTransitionAction = keyof typeof LAB_REPORT_ALLOWED_FROM;

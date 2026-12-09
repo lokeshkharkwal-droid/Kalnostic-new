@@ -268,6 +268,8 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Access to saved',
         'Access to validation pending',
         'Access to result done',
+        // CR-04 Provisional Report: the worklist tab (like every other status).
+        'Access to provisional',
         'Access to approved',
         'Access to published',
         'Edit report',
@@ -305,6 +307,10 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Do bulk action',
         'Update technician notes',
         'Change abnormal style',
+        // CR-04 Provisional Report: who may release a test as Provisional. Its DEFAULT is
+        // derived (see DERIVED_DEFAULT_PERMISSIONS): on for holders of both
+        // "Access to validation pending" and "Access to result done".
+        'Release provisional report',
       ],
     },
     {
@@ -841,6 +847,8 @@ export const PERMISSION_KEYS = {
   LAB_ACCESS_VALIDATION_PENDING:
     'lab_operations:reporting__access_to_validation_pending',
   LAB_ACCESS_RESULT_DONE: 'lab_operations:reporting__access_to_result_done',
+  /** CR-04: the Provisional worklist tab. */
+  LAB_ACCESS_PROVISIONAL: 'lab_operations:reporting__access_to_provisional',
   LAB_ACCESS_APPROVED: 'lab_operations:reporting__access_to_approved',
   LAB_ACCESS_PUBLISHED: 'lab_operations:reporting__access_to_published',
   LAB_EDIT_REPORT: 'lab_operations:reporting__edit_report',
@@ -879,6 +887,9 @@ export const PERMISSION_KEYS = {
   LAB_UPDATE_TECH_NOTES: 'lab_operations:reporting__update_technician_notes',
   /** Pick any Abnormal Style in the Technician's Highlight dropdown (Abnormal Flag Logic v1.3). */
   LAB_CHANGE_ABNORMAL_STYLE: 'lab_operations:reporting__change_abnormal_style',
+  /** CR-04: release a test as Provisional (default derived, see DERIVED_DEFAULT_PERMISSIONS). */
+  LAB_RELEASE_PROVISIONAL:
+    'lab_operations:reporting__release_provisional_report',
   LAB_SETTINGS_VIEW:
     'lab_operations:laboratory_settings__view_laboratory_settings',
   LAB_SETTINGS_UPDATE:
@@ -1274,6 +1285,48 @@ export const PERMISSION_CATALOG_BY_MODULE: PermissionCatalogModule[] =
       };
     }),
   }));
+
+/**
+ * Permissions whose DEFAULT (when nobody saved an explicit allow/deny for the user or the
+ * branch role) is derived from other permissions instead of coming from the module
+ * baseline. A new key is otherwise granted to everyone who holds its module; this lets
+ * "Release provisional report" start ON only for people who already have BOTH
+ * "Access to validation pending" and "Access to result done" (CR-04, decision B7).
+ * The dependencies must sit in the same module as the key. An explicit override always wins.
+ */
+export const DERIVED_DEFAULT_PERMISSIONS: Readonly<
+  Record<string, readonly string[]>
+> = {
+  [PERMISSION_KEYS.LAB_RELEASE_PROVISIONAL]: [
+    PERMISSION_KEYS.LAB_ACCESS_VALIDATION_PENDING,
+    PERMISSION_KEYS.LAB_ACCESS_RESULT_DONE,
+  ],
+};
+
+/**
+ * The derived default of a permission, or `undefined` when the key has none (use the
+ * module baseline). `effective` answers whether a dependency is allowed for the same
+ * user / branch role AFTER its own overrides, so switching "Access to result done" off
+ * for a role also switches the derived default off.
+ *
+ * The derived default can only NARROW a role's baseline, never widen it: a role whose baseline
+ * does not hold the key (for example the curated B2B Referring Panel baseline) stays without it,
+ * even when it holds both dependencies (found in the CR-04 test pass: B2B could release).
+ *
+ * @param key the permission key being resolved
+ * @param effective whether another permission key is effectively allowed
+ * @param baseline whether the role's own baseline holds this key
+ */
+export function derivedDefaultAllowed(
+  key: string,
+  effective: (permissionKey: string) => boolean,
+  baseline: boolean,
+): boolean | undefined {
+  const dependencies = DERIVED_DEFAULT_PERMISSIONS[key];
+  if (!dependencies) return undefined;
+  if (!baseline) return false;
+  return dependencies.every((dependency) => effective(dependency));
+}
 
 /** Permission keys belonging to a module, in catalogue order. */
 export function modulePermissionKeys(moduleKey: string): string[] {

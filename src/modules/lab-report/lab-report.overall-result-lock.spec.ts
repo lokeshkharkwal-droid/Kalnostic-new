@@ -86,6 +86,7 @@ describe('Overall Result of a finished report is locked', () => {
       [
         'APPROVED',
         'ERROR_REPORTED',
+        'PROVISIONAL',
         'PUBLISHED',
         'RESULT_DONE',
         'RESULT_REJECTED',

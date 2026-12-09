@@ -432,7 +432,7 @@ describe('LabReportService.getShareInfo - how many tests are still pending', () 
       count.mock.calls[1] as [{ where: { status: { in: string[] } } }]
     )[0].where;
     expect([...readyWhere.status.in].sort()).toEqual(
-      ['APPROVED', 'PUBLISHED', 'RESULT_DONE'].sort(),
+      ['APPROVED', 'PROVISIONAL', 'PUBLISHED', 'RESULT_DONE'].sort(),
     );
   });
 });

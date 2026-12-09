@@ -40,6 +40,35 @@ export class ActiveBranchRequiredException extends KaltrosException {
   }
 }
 
+/** What each action is called in the message a person reads ("... so it cannot be <participle>"). */
+const TRANSITION_VERBS: Record<string, string> = {
+  save: 'saved',
+  submit: 'submitted',
+  validate: 'validated',
+  editReport: 'edited',
+  reject: 'rejected',
+  resubmit: 'resubmitted',
+  approve: 'approved',
+  provisional: 'released as provisional',
+  publish: 'published',
+  errorReported: 'marked as an error',
+  reRun: 're-run',
+};
+
+/**
+ * The plain sentence for a refused action. The usual cause is two people working on the same report, so
+ * it names the status the report is in now and tells the person to refresh.
+ */
+function transitionMessage(action: string, currentStatus: string): string {
+  const verb = TRANSITION_VERBS[action] ?? action;
+  const status = currentStatus
+    .toLowerCase()
+    .split('_')
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+  return `This report is now ${status}, so it cannot be ${verb}. Someone else may have just changed it, please refresh the list.`;
+}
+
 /**
  * 409 — the requested action's `from` status doesn't match the report's actual
  * current status (LABORATORY.docx §2.2 transition matrix). Mirrors the old
@@ -54,7 +83,7 @@ export class InvalidLabReportTransitionException extends KaltrosException {
   ) {
     super(
       'INVALID_LAB_REPORT_TRANSITION',
-      `Cannot ${action} a report in status ${currentStatus}`,
+      transitionMessage(action, currentStatus),
       { action, currentStatus, allowedFrom },
       HttpStatus.CONFLICT,
     );
@@ -138,7 +167,7 @@ export class LabReportRerunNotAllowedException extends KaltrosException {
         ? 'Reject the result first, then re-run it.'
         : currentStatus === 'APPROVED' || currentStatus === 'PUBLISHED'
           ? 'Report an error on it first (Error Reported), then re-run it.'
-          : 'A re-run is possible once the result is Result Done, Result Rejected or Error Reported.';
+          : 'A re-run is possible once the result is Result Done, Provisional, Result Rejected or Error Reported.';
     super(
       'LAB_REPORT_RERUN_NOT_ALLOWED',
       `This report cannot be re-run in its current status. ${hint}`,
@@ -605,6 +634,49 @@ export class AbnormalStyleChangeNotAllowedException extends KaltrosException {
       "You don't have permission to change the Abnormal Style. The style from the parameter's setup is used.",
       { resultParamIds },
       HttpStatus.FORBIDDEN,
+    );
+  }
+}
+
+/**
+ * 422 — a Provisional Report was requested for a report whose test does not allow it. The
+ * "Allow Provisional Report" switch on the Lab Test is off, or the report has no single
+ * performing test to read it from (a panel report that is not split per member test).
+ */
+export class ProvisionalReportNotAllowedException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'PROVISIONAL_REPORT_NOT_ALLOWED',
+      'A provisional report cannot be released for this test. Turn on "Allow Provisional Report" on the Lab Test first.',
+      { id },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 409 — the report was changed by someone else (a re-submit, an edit) while the provisional
+ * release was being prepared. Nothing was released; the user reviews the report and tries again.
+ */
+export class ProvisionalReleaseConflictException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'PROVISIONAL_RELEASE_CONFLICT',
+      'The report changed while it was being released. Please check the report and release it again.',
+      { id },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/** 404 — the provisional version number does not exist on this report. */
+export class LabReportVersionNotFoundException extends KaltrosException {
+  constructor(reportId: string, versionNo: number) {
+    super(
+      'LAB_REPORT_VERSION_NOT_FOUND',
+      'That provisional report version was not found',
+      { reportId, versionNo },
+      HttpStatus.NOT_FOUND,
     );
   }
 }

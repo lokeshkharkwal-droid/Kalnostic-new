@@ -15,7 +15,7 @@ auth:bearer {
 }
 
 docs {
-  Validation Pending | Result Done → Saved (LABORATORY.docx §2.2, §6.4, §6.6).
+  Validation Pending | Result Done | Provisional → Saved (LABORATORY.docx §2.2, §6.4, §6.6).
   Sends the report back for correction; Enter → edit values → Submit returns
   it to Validation Pending.
 
@@ -23,6 +23,10 @@ docs {
   the report is back in Saved it is not printable, and the next Validate freezes
   it again under the rules of that day. Error Reported, Re-run and the sample
   return do the same.
+
+  From PROVISIONAL the report goes back to Saved but its last released version stays live: Registration
+  and B2B keep printing that copy (marked provisional) until the report is released again, approved,
+  rejected or re-run (CR-04).
 
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409
   `INVALID_LAB_REPORT_TRANSITION` if the report isn't in an allowed status.
