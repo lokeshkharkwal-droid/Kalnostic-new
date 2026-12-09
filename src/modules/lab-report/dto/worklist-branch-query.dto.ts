@@ -1,3 +1,4 @@
+import { IsRealCalendarDate } from '../../../common/validators/is-real-calendar-date.validator';
 import { IsDateString, IsOptional, Matches } from 'class-validator';
 
 /** A branch id (UUID) or the literal `all`. */
@@ -25,9 +26,11 @@ export class WorklistBranchQueryDto {
    */
   @IsOptional()
   @IsDateString()
+  @IsRealCalendarDate()
   dateFrom?: string;
 
   @IsOptional()
   @IsDateString()
+  @IsRealCalendarDate()
   dateTo?: string;
 }

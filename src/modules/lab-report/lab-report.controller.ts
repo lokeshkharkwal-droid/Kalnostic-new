@@ -183,6 +183,19 @@ export class LabReportController {
   }
 
   /**
+   * Paginated, searchable External Ref. Center options for the Reporting Worklist's
+   * filter row: the partner labs samples were forwarded to (distinct names in use).
+   * Declared before `:id` so it isn't captured as a report id.
+   */
+  @Get('external-center-options')
+  getExternalCenterOptions(
+    @CurrentTenant() tenantId: string,
+    @Query() query: LabReportCatalogueOptionsQueryDto,
+  ) {
+    return this.labReportService.getExternalCenterOptions(tenantId, query);
+  }
+
+  /**
    * TAT analytics summary (SRS §9): counts by band, average net working time
    * and breach rate over the reports the worklist's Approved tab counts. Takes
    * the same filters as `counts` (`status` is ignored — always Approved) and

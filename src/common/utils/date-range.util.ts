@@ -1,3 +1,5 @@
+import { fromBranchLocalInstant } from './tat-working-time.util';
+
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Prisma-compatible bounds for a DateTime column. */
@@ -37,6 +39,41 @@ export function timestampRange(
     } else {
       bounds.lte = new Date(dateTo);
     }
+  }
+  return bounds;
+}
+
+/**
+ * Like {@link timestampRange}, but a plain day (`2026-12-08`) means that day on the LAB's clock in `timeZone`
+ * (an IANA zone such as `Asia/Kolkata`), not the UTC day: 08/12 00:00 to 09/12 00:00 local. A collection at
+ * 00:30 IST therefore belongs to its own day instead of the day before. A value that already carries a time
+ * is a precise instant and is kept as it is. A null / empty zone behaves exactly like {@link timestampRange}.
+ *
+ * @param dateFrom first day (`YYYY-MM-DD`) or an instant
+ * @param dateTo last day (`YYYY-MM-DD`, inclusive) or an instant
+ * @param timeZone the lab's IANA time zone
+ */
+export function timestampRangeInZone(
+  dateFrom: string | undefined,
+  dateTo: string | undefined,
+  timeZone: string | null | undefined,
+): DateRangeBounds | undefined {
+  if (!timeZone) return timestampRange(dateFrom, dateTo);
+  if (!dateFrom && !dateTo) return undefined;
+  const localMidnight = (day: string, plusDays: number): Date => {
+    const wall = new Date(`${day}T00:00:00.000Z`);
+    wall.setUTCDate(wall.getUTCDate() + plusDays);
+    return fromBranchLocalInstant(wall, timeZone);
+  };
+  const bounds: DateRangeBounds = {};
+  if (dateFrom) {
+    bounds.gte = DATE_ONLY.test(dateFrom)
+      ? localMidnight(dateFrom, 0)
+      : new Date(dateFrom);
+  }
+  if (dateTo) {
+    if (DATE_ONLY.test(dateTo)) bounds.lt = localMidnight(dateTo, 1);
+    else bounds.lte = new Date(dateTo);
   }
   return bounds;
 }
