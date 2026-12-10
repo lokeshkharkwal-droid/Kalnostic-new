@@ -801,6 +801,23 @@ export class LabReportController {
     return this.labReportService.listVersions(id, tenantId, profile.branchId);
   }
 
+  /** One released provisional version with its frozen result data, for the version view (staff only). */
+  @Get(':id/versions/:versionNo')
+  @RequirePermission(PERMISSION_KEYS.LAB_ACCESS_PROVISIONAL)
+  getVersion(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+    @Param('versionNo', ParseIntPipe) versionNo: number,
+  ) {
+    return this.labReportService.getVersion(
+      id,
+      versionNo,
+      tenantId,
+      profile.branchId,
+    );
+  }
+
   /** Reprint one released provisional version exactly as it was released (staff only). */
   @Post(':id/versions/:versionNo/print')
   @RequirePermission(PERMISSION_KEYS.LAB_ACCESS_PROVISIONAL)

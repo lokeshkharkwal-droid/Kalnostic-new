@@ -223,6 +223,7 @@ import {
   OUTSOURCE_SENT_BACK_UNLOCKED_STATUSES,
 } from './utils/sent-out-report.util';
 import { VALIDATED_REPORT_WHERE } from './utils/validated-report.util';
+import { reportStatusLabel } from './utils/report-status-label.util';
 import {
   buildVersionSnapshot,
   markAwaitedResults,
@@ -5964,7 +5965,14 @@ export class LabReportService {
         // From the order line (`branchLabPanelId`), so a panel's member reports and
         // an old combined panel report all carry it; a single test does not.
         ...labPanelTags(report.orderItem),
-        report_status: hideResults ? LabReportStatus.PENDING : report.status,
+        // The status in the screen's wording ("Validation Pending", "Approved", ...), for `{report_status}`.
+        report_status: reportStatusLabel(
+          hideResults ? LabReportStatus.PENDING : report.status,
+        ),
+        // `{is_provisional}`: "Yes" on a provisional copy (set below when a released version is printed), always
+        // present and empty otherwise, so the plain tag never prints as literal text on a final report and
+        // `{{#if is_provisional}}` stays false.
+        is_provisional: '',
         useful_for: section('useful_for', report.contentSections.usefulFor),
         interpretation: section(
           'interpretation',
@@ -6136,6 +6144,13 @@ export class LabReportService {
         );
         return {
           ...context,
+          // It is still a provisional copy being printed: the tags must say so, not show the live
+          // status (for example Approved) above a "Result pending" row.
+          variables: {
+            ...context.variables,
+            report_status: reportStatusLabel(LabReportStatus.PROVISIONAL),
+            is_provisional: 'Yes',
+          },
           sections: {
             ...context.sections,
             results: [pendingResultRow(toText(context.variables?.test_name))],
@@ -6154,7 +6169,7 @@ export class LabReportService {
         variables: {
           ...context.variables,
           ...snap.variables,
-          report_status: LabReportStatus.PROVISIONAL,
+          report_status: reportStatusLabel(LabReportStatus.PROVISIONAL),
           // `provisional_banner` asks the PDF for the page-wide red banner, watermark and disclaimer
           // (only used when the whole document is provisional, see `provisionalBannerFor`).
           is_provisional: 'Yes',
@@ -6710,6 +6725,9 @@ export class LabReportService {
         is_lab_panel: '',
         lab_panel_name: '',
         lab_panel_code: '',
+        // Test-scoped as well: the first report being provisional says nothing about the order. Use
+        // `{is_provisional}` / `{report_status}` inside `{{#each reports}}`.
+        is_provisional: '',
       },
       images: firstCtx?.images ?? {},
       sections: {
@@ -6722,6 +6740,8 @@ export class LabReportService {
             lab_panel_name: toText(v.lab_panel_name),
             lab_panel_code: toText(v.lab_panel_code),
             report_status: toText(v.report_status),
+            // "Yes" when this test prints as a provisional copy, else empty (`{{#if is_provisional}}`).
+            is_provisional: rep.is_provisional ? 'Yes' : '',
             sample_collected_date: rep.sample_collected_date,
             sample_received_date: rep.sample_received_date,
             report_prepared_on: rep.report_prepared_on,
@@ -6884,6 +6904,10 @@ export class LabReportService {
     }));
     const test = {
       test_name: toText(v.test_name),
+      // The test's status wording and a real boolean for a provisional copy
+      // (`{if $test->is_provisional}`), like `$report->…` in the all-reports context.
+      report_status: toText(v.report_status),
+      is_provisional: toText(v.is_provisional) !== '',
       // A real boolean so `{if $test->is_lab_panel}` branches; name/code are text.
       is_lab_panel: toText(v.is_lab_panel) !== '',
       lab_panel_name: toText(v.lab_panel_name),
@@ -8049,6 +8073,81 @@ export class LabReportService {
       ...v,
       isCurrent: v.id === report.lastReleasedVersionId,
     }));
+  }
+
+  /**
+   * One released version as the screen shows it: the version facts (note, who, when, how it ended) plus the
+   * frozen copy of what was released (header values, result rows, content sections), read from the version's
+   * snapshot. Never reads the live report values, so a later edit cannot change what an old update shows.
+   * Staff only: the B2B endpoint allow-list does not include it.
+   *
+   * @param id the report id
+   * @param versionNo the update number (1, 2, ...); anything else is "not found"
+   * @param tenantId the active tenant
+   * @param branchId the active branch
+   * @returns the version facts and `view`; `view` is null when the stored snapshot cannot be read
+   */
+  async getVersion(
+    id: string,
+    versionNo: number,
+    tenantId: string,
+    branchId: string | null,
+  ) {
+    this.assertStaffOnly(id);
+    const activeBranchId = this.requireBranch(branchId);
+    if (
+      !Number.isInteger(versionNo) ||
+      versionNo < 1 ||
+      versionNo > 2147483647
+    ) {
+      throw new LabReportVersionNotFoundException(id, versionNo);
+    }
+    const report = await this.requireReport(id, tenantId, activeBranchId, {
+      forRead: true,
+      allowLocked: true,
+    });
+    const version = await this.prisma.labReportVersion.findFirst({
+      where: { labReportId: id, tenantId, versionNo, deletedAt: null },
+    });
+    if (!version) throw new LabReportVersionNotFoundException(id, versionNo);
+    const snap = parseVersionSnapshot(version.snapshot);
+    if (!snap) {
+      this.logger.warn(
+        `Report ${id}: provisional version ${versionNo} has no readable snapshot, shown without data`,
+      );
+    }
+    const text = (v: unknown): string => (typeof v === 'string' ? v : '');
+    return {
+      id: version.id,
+      versionNo: version.versionNo,
+      note: version.note,
+      nextUpdateText: version.nextUpdateText,
+      releasedById: version.releasedById,
+      releasedByName: version.releasedByName,
+      releasedAt: version.releasedAt,
+      endState: version.endState,
+      endedAt: version.endedAt,
+      endNote: version.endNote,
+      isCurrent: version.id === report.lastReleasedVersionId,
+      view: snap
+        ? {
+            variables: snap.variables,
+            results: snap.results.map((r) => ({
+              parameterName: text(r.parameter_name),
+              groupName: text(r.group_name),
+              observed1: text(r.observed1),
+              observed2: text(r.observed2),
+              unit: text(r.unit),
+              methodology: text(r.methodology),
+              referenceDisplay: text(r.reference_display),
+              resultNote: text(r.result_note),
+              overallResult: text(r.overall_result),
+              isObserved1Abnormal: r.is_observed_1_abnormal === true,
+              isObserved2Abnormal: r.is_observed_2_abnormal === true,
+            })),
+          }
+        : null,
+    };
   }
 
   /**

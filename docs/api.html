@@ -3532,6 +3532,12 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <code>SUPERSEDED_BY_FINAL</code> and the final print says "This final report supersedes provisional report(s) issued on …". Reject
   (Validation Pending or Provisional) marks it <code>REJECTED</code>; Re-Run marks it <code>WITHDRAWN_RERUN</code>. A live released copy
   still blocks order cancel, return to sender and test removal, and counts as done in the order status.</p>
+  <p><b>Print template tags.</b> <code>{report_status}</code> prints the report's status in the screen's wording (<code>Pending</code>, <code>Partial Pending</code>, <code>Saved</code>,
+  <code>Validation Pending</code>, <code>Result Done</code>, <code>Provisional Result Done</code>, <code>Approved</code>, <code>Published</code>, <code>Error Reported</code>, <code>Result Rejected</code>);
+  it used to print the raw key (<code>VALIDATION_PENDING</code>). <code>{is_provisional}</code> is always present: <code>Yes</code> when the test prints as a provisional copy, empty otherwise
+  (so <code>{{#if is_provisional}}…{{/if}}</code> works and a plain <code>{is_provisional}</code> never prints literally). In a Lab All Reports template use them per test: <code>{report_status}</code> and
+  <code>{is_provisional}</code> inside <code>{{#each reports}}</code>, or <code>$report->report_status</code> / <code>$report->is_provisional</code> (Latte); in a single-test Latte template
+  <code>$test->report_status</code> / <code>$test->is_provisional</code> (a real boolean), or the flat tokens.</p>
 </div>
 
 <div class="ep" id="lr-versions">
@@ -3540,6 +3546,18 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <p>The released Provisional versions of a report, newest first: <code>{ id, versionNo, note, nextUpdateText, releasedById,
   releasedByName, releasedAt, endState, endedAt, endNote, isCurrent }[]</code>. <code>endState</code> is null for the current copy, else
   <code>REPLACED</code>, <code>SUPERSEDED_BY_FINAL</code>, <code>WITHDRAWN_RERUN</code> or <code>REJECTED</code>. Staff only: B2B sessions get <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>.</p>
+</div>
+
+<div class="ep" id="lr-version-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id/versions/:versionNo</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Access to provisional</span></div>
+  <p>One released version with its frozen data, for the version view on screen: the same fields as a row of <code>GET /lab-reports/:id/versions</code> plus
+  <code>view: { variables, results[] } | null</code>. <code>variables</code> are the header and content values as released (<code>patient_name</code>, <code>patient_age</code>,
+  <code>patient_gender</code>, <code>test_name</code>, <code>order_date_time</code>, <code>useful_for</code>, <code>interpretation</code>, <code>limitations</code>, <code>remarks</code>,
+  <code>references</code>, ...). Each result is <code>{ parameterName, groupName, observed1, observed2, unit, methodology, referenceDisplay, resultNote, overallResult,
+  isObserved1Abnormal, isObserved2Abnormal }</code>; <code>observed1/observed2</code>, <code>resultNote</code> and <code>overallResult</code> are HTML (sanitise before showing). A blank reading is
+  <code>Result awaited</code>. Read from the version's snapshot only, never from the live report. <code>view</code> is null when the stored snapshot cannot be read.
+  Staff only: B2B sessions get <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>. <span class="pill">404 LAB_REPORT_VERSION_NOT_FOUND</span> for an unknown number (also 0, negative, above 2147483647); 400 for a non-integer.</p>
 </div>
 
 <div class="ep" id="lr-version-print">

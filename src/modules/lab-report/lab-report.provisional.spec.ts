@@ -451,7 +451,8 @@ describe('print context around provisional versions', () => {
     const { apply } = printService({ findFirst: VERSION });
     const ctx = await apply(REPORT);
     expect(ctx.variables.patient_name).toBe('Asha (released)');
-    expect(ctx.variables.report_status).toBe('PROVISIONAL');
+    expect(ctx.variables.report_status).toBe('Provisional Result Done');
+    expect(ctx.variables.is_provisional).toBe('Yes');
     expect(ctx.variables.provisional_banner).toBe('Yes');
     const rows = ctx.sections.results;
     expect(rows[0]?.parameter_name).toBe('PROVISIONAL, NOT FINAL');
@@ -501,6 +502,17 @@ describe('print context around provisional versions', () => {
     const ctx = await apply(REPORT);
     expect(ctx.sections.results).toHaveLength(1);
     expect(ctx.sections.results[0]?.observed1).toBe('Result pending');
+  });
+
+  it('a version with an unreadable snapshot still says "Provisional Result Done" / is_provisional, not the live status', async () => {
+    const { apply } = printService({
+      findFirst: { ...VERSION, snapshot: { broken: true } },
+    });
+    const ctx = await apply({ ...REPORT, status: LabReportStatus.APPROVED });
+    expect(ctx.variables.report_status).toBe('Provisional Result Done');
+    expect(ctx.variables.is_provisional).toBe('Yes');
+    // Still no page-wide banner or signatures: it is the same safe "pending" paper as before.
+    expect(ctx.variables.provisional_banner).toBeUndefined();
   });
 
   it('the working copy (used to build a new version) ignores the released one', async () => {
@@ -574,6 +586,168 @@ describe('staff-only actions (B2B Referring Panel sessions are refused)', () => 
     expect(internals.requireReport).not.toHaveBeenCalled();
     expect(findMany).not.toHaveBeenCalled();
     expect(tx.labReportVersion.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('template tags for status and provisional (single-test Latte context)', () => {
+  const latte = (variables: Record<string, string>) =>
+    (
+      Object.create(LabReportService.prototype) as unknown as {
+        buildTestLatteContext: (c: unknown) => {
+          tests: Array<{ report_status: string; is_provisional: boolean }>;
+          report_status: string;
+          is_provisional: string;
+        };
+      }
+    ).buildTestLatteContext({ variables, sections: { results: [] } });
+
+  it('a provisional copy: $test->is_provisional is true and the status reads like the screen', () => {
+    const ctx = latte({
+      report_status: 'Provisional Result Done',
+      is_provisional: 'Yes',
+    });
+    expect(ctx.tests[0]?.is_provisional).toBe(true);
+    expect(ctx.tests[0]?.report_status).toBe('Provisional Result Done');
+    // the flat tokens are there too
+    expect(ctx.is_provisional).toBe('Yes');
+    expect(ctx.report_status).toBe('Provisional Result Done');
+  });
+
+  it('a final report: $test->is_provisional is false, the flat tag is present and empty', () => {
+    const ctx = latte({ report_status: 'Approved', is_provisional: '' });
+    expect(ctx.tests[0]?.is_provisional).toBe(false);
+    expect(ctx.tests[0]?.report_status).toBe('Approved');
+    expect(ctx.is_provisional).toBe('');
+  });
+});
+
+describe('viewing one version (getVersion)', () => {
+  const stored = (over: Record<string, unknown> = {}) => ({
+    id: 'v2',
+    versionNo: 2,
+    note: 'Culture growing',
+    nextUpdateText: 'In 48 hours',
+    releasedById: 'p1',
+    releasedByName: 'Dr A Kumar',
+    releasedAt: new Date('2026-12-07T11:43:00Z'),
+    endState: null,
+    endedAt: null,
+    endNote: null,
+    snapshot: buildVersionSnapshot({ patient_name: 'Asha', test_name: 'LFT' }, [
+      {
+        parameter_name: 'Bilirubin',
+        group_name: 'Liver',
+        observed1: '<b>2.1</b>',
+        observed1_raw: '2.1',
+        unit: 'mg/dL',
+        reference_display: '0.1 - 1.2',
+        is_observed_1_abnormal: true,
+        secret_internal_field: 'must not leak',
+      },
+    ]),
+    ...over,
+  });
+
+  function viewService(row: Record<string, unknown> | null) {
+    const svc = Object.create(LabReportService.prototype) as LabReportService;
+    const findFirst = jest.fn().mockResolvedValue(row);
+    const requireReport = jest
+      .fn()
+      .mockResolvedValue({ id: 'r1', lastReleasedVersionId: 'v2' });
+    Object.assign(svc, {
+      requireBranch: (b: string | null) => b,
+      requireReport,
+      logger: { warn: jest.fn() },
+      prisma: { labReportVersion: { findFirst } },
+    });
+    return { svc, findFirst, requireReport };
+  }
+
+  it('returns the version facts and the frozen result rows, and flags the current copy', async () => {
+    const { svc, findFirst } = viewService(stored());
+    const v = await svc.getVersion('r1', 2, 't1', 'b1');
+    expect(findFirst).toHaveBeenCalledWith({
+      where: {
+        labReportId: 'r1',
+        tenantId: 't1',
+        versionNo: 2,
+        deletedAt: null,
+      },
+    });
+    expect(v).toMatchObject({
+      versionNo: 2,
+      note: 'Culture growing',
+      nextUpdateText: 'In 48 hours',
+      releasedByName: 'Dr A Kumar',
+      endState: null,
+      isCurrent: true,
+    });
+    expect(v.view?.variables.patient_name).toBe('Asha');
+    expect(v.view?.results).toEqual([
+      {
+        parameterName: 'Bilirubin',
+        groupName: 'Liver',
+        observed1: '<b>2.1</b>',
+        observed2: '',
+        unit: 'mg/dL',
+        methodology: '',
+        referenceDisplay: '0.1 - 1.2',
+        resultNote: '',
+        overallResult: '',
+        isObserved1Abnormal: true,
+        isObserved2Abnormal: false,
+      },
+    ]);
+    expect(JSON.stringify(v)).not.toContain('must not leak');
+  });
+
+  it('an older version is not flagged current and keeps how it ended', async () => {
+    const { svc } = viewService(
+      stored({
+        id: 'v1',
+        versionNo: 1,
+        endState: LabReportVersionEndState.REPLACED,
+      }),
+    );
+    const v = await svc.getVersion('r1', 1, 't1', 'b1');
+    expect(v.isCurrent).toBe(false);
+    expect(v.endState).toBe(LabReportVersionEndState.REPLACED);
+  });
+
+  it('a snapshot that cannot be read gives view null, never the live values', async () => {
+    const { svc } = viewService(stored({ snapshot: { nonsense: true } }));
+    const v = await svc.getVersion('r1', 2, 't1', 'b1');
+    expect(v.view).toBeNull();
+    expect(v.note).toBe('Culture growing');
+  });
+
+  it('an unknown version is "not found"', async () => {
+    const { svc } = viewService(null);
+    await expect(svc.getVersion('r1', 9, 't1', 'b1')).rejects.toBeInstanceOf(
+      LabReportVersionNotFoundException,
+    );
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, 2147483648])(
+    'version number %s is "not found" before anything is read',
+    async (n) => {
+      const { svc, findFirst, requireReport } = viewService(stored());
+      await expect(svc.getVersion('r1', n, 't1', 'b1')).rejects.toBeInstanceOf(
+        LabReportVersionNotFoundException,
+      );
+      expect(requireReport).not.toHaveBeenCalled();
+      expect(findFirst).not.toHaveBeenCalled();
+    },
+  );
+
+  it('is refused for a B2B Referring Panel session', async () => {
+    const { svc, requireReport } = viewService(stored());
+    await expect(
+      tenantContext.run({ tenantId: 't1', referralPanelId: 'panel-A' }, () =>
+        svc.getVersion('r1', 2, 't1', 'b1'),
+      ),
+    ).rejects.toBeInstanceOf(ReferralPanelAccessDeniedException);
+    expect(requireReport).not.toHaveBeenCalled();
   });
 });
 

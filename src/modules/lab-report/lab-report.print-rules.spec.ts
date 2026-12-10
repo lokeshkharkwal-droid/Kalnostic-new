@@ -182,9 +182,19 @@ describe('printing: unfinished results print as "Result pending"', () => {
       ]) {
         expect(ctx.variables[k]).toBe('');
       }
-      expect(ctx.variables.report_status).toBe('PENDING');
+      // the readable status of the screen ("Pending"), and the always-present, empty provisional tag
+      expect(ctx.variables.report_status).toBe('Pending');
+      expect(ctx.variables.is_provisional).toBe('');
     },
   );
+
+  it('a finished report prints its status in the screen wording and is not provisional', async () => {
+    const ctx = await ctxFor(reportIn(LabReportStatus.RESULT_DONE), {
+      maskUnfinished: true,
+    });
+    expect(ctx.variables.report_status).toBe('Result Done');
+    expect(ctx.variables.is_provisional).toBe('');
+  });
 
   it('a finished report still gets its File+ uploads, inline and as appended pages', async () => {
     const ctx = await ctxFor(reportIn(LabReportStatus.RESULT_DONE), {
