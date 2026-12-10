@@ -687,10 +687,10 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>GET /finance/settlements/summary</td><td>Business JWT</td><td>intended <code>billing:read</code> — nine summary-card totals (gross/discount/net/paid/due/approved/settled + derived balance + pendingApprovalCount) over the filtered set</td></tr>
   <tr><td>GET /finance/settlements/:id</td><td>Business JWT</td><td>intended <code>billing:read</code> — one settlement + source orders + payout history + approval trail</td></tr>
   <tr><td>GET /finance/settlements/:id/payments</td><td>Business JWT</td><td>intended <code>billing:read</code> — settlement payout history (newest first; append-only)</td></tr>
-  <tr><td>POST /finance/settlements/:id/approve</td><td>Business JWT</td><td>intended <code>billing:manage</code> — approve (confirm/adjust approvedAmount + notes + attachment URL); allowed from PENDING_APPROVAL/REJECTED</td></tr>
+  <tr><td>POST /finance/settlements/:id/approve</td><td>Business JWT</td><td>intended <code>billing:manage</code> — approve (confirms the approvedAmount fixed at creation — read-only, sending <code>approvedAmount</code> → 400; notes + attachment URL); allowed from PENDING_APPROVAL/REJECTED</td></tr>
   <tr><td>POST /finance/settlements/:id/reject</td><td>Business JWT</td><td>intended <code>billing:manage</code> — reject (notes + attachment URL); may be edited and resubmitted</td></tr>
   <tr><td>POST /finance/settlements/:id/settle</td><td>Business JWT</td><td>intended <code>billing:manage</code> — record one payout (amount ≤ balance, payoutMode, reference, attachment URL); accumulates Settled → PARTIALLY_SETTLED/SETTLED</td></tr>
-  <tr><td>PATCH /finance/settlements/:id</td><td>Business JWT</td><td>intended <code>billing:manage</code> — edit (approvedAmount/notes/attachment); changing approvedAmount after approval forces re-approval; never below already-settled</td></tr>
+  <tr><td>PATCH /finance/settlements/:id</td><td>Business JWT</td><td>intended <code>billing:manage</code> — edit notes/attachment only; status unchanged; approvedAmount is read-only after creation (sending it → 400)</td></tr>
 </table>
 
 <h2 id="data-model">Data model — models &amp; tiers</h2>
