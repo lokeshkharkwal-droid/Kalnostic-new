@@ -61,7 +61,7 @@ export class BranchLabTestSyncController {
       this.requireBranch(profile),
       personId,
       BranchListSyncKind.LAB_TEST,
-      dto.listId,
+      dto.listId ? [dto.listId] : undefined,
     );
   }
 

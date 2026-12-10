@@ -94,14 +94,17 @@ export class BranchListSyncJobService implements OnApplicationBootstrap {
    * @param branchId active branch (from JWT)
    * @param actorId person id recorded as created/updated-by (or null)
    * @param kind which branch list to reconcile (lab tests vs lab panels)
-   * @param listId optional target pricing list (omit = the branch's Walk-in list)
+   * @param listIds optional target pricing lists (omit/empty = **all** of the
+   *   branch's lists of this kind — "Import / Sync All List"; a single id is the
+   *   classic one-list Branch Admin sync, and no id at all still syncs the
+   *   branch's Walk-in list)
    */
   async start(
     tenantId: string,
     branchId: string,
     actorId: string | null,
     kind: BranchListSyncKind,
-    listId?: string,
+    listIds?: string[],
   ): Promise<BranchListSyncJobView> {
     await this.expireStale(tenantId, branchId, kind);
     let job: BranchListSyncJob;
@@ -140,8 +143,23 @@ export class BranchListSyncJobService implements OnApplicationBootstrap {
     }
     // Detached on purpose: the request returns 202 now; the run reports its own
     // outcome on the job row and never rejects.
-    void this.run(job.id, tenantId, branchId, actorId, kind, listId);
+    void this.run(job.id, tenantId, branchId, actorId, kind, listIds);
     return toView(job);
+  }
+
+  /** One job of this tenant (any branch) — lets the cross-branch "Import / Sync All
+   * List" modal poll jobs it started for branches other than its active one.
+   * Branch is not part of the filter; the unguessable tenant-scoped id is the
+   * isolation boundary (same tenant guard as every other read). */
+  async getByTenant(
+    jobId: string,
+    tenantId: string,
+  ): Promise<BranchListSyncJobView> {
+    const job = await this.prisma.branchListSyncJob.findFirst({
+      where: { id: jobId, tenantId },
+    });
+    if (!job) throw new BranchListSyncJobNotFoundException(jobId);
+    return toView(await this.interruptIfStale(job));
   }
 
   /**
@@ -211,7 +229,7 @@ export class BranchListSyncJobService implements OnApplicationBootstrap {
     branchId: string,
     actorId: string | null,
     kind: BranchListSyncKind,
-    listId?: string,
+    listIds?: string[],
   ): Promise<void> {
     const progress = initialProgress();
     let writes: Promise<void> = Promise.resolve();
@@ -240,22 +258,45 @@ export class BranchListSyncJobService implements OnApplicationBootstrap {
     };
 
     try {
-      const result =
-        kind === BranchListSyncKind.LAB_TEST
-          ? await this.branchLabTestService.syncFromMasterData(
-              tenantId,
-              branchId,
-              actorId,
-              { listId },
-              onProgress,
-            )
-          : await this.branchLabPanelService.syncFromMasterData(
-              tenantId,
-              branchId,
-              actorId,
-              { listId },
-              onProgress,
-            );
+      // Resolve which lists to reconcile: the given ids, or every list of this
+      // kind for the branch (omit/empty = "all"), falling back to a single
+      // default-list sync when the branch has no lists yet.
+      const targetLists = await this.resolveTargetLists(
+        tenantId,
+        branchId,
+        kind,
+        listIds,
+      );
+      // Reconcile each list in turn, folding its progress events into the one job
+      // and accumulating the counts — one job = the whole branch's bulk sync.
+      const result: BranchListSyncResult = {
+        created: 0,
+        updated: 0,
+        deleted: 0,
+        failed: 0,
+      };
+      for (const listId of targetLists) {
+        const one =
+          kind === BranchListSyncKind.LAB_TEST
+            ? await this.branchLabTestService.syncFromMasterData(
+                tenantId,
+                branchId,
+                actorId,
+                { listId },
+                onProgress,
+              )
+            : await this.branchLabPanelService.syncFromMasterData(
+                tenantId,
+                branchId,
+                actorId,
+                { listId },
+                onProgress,
+              );
+        result.created += one.created;
+        result.updated += one.updated;
+        result.deleted += one.deleted;
+        result.failed += one.failed;
+      }
       progress.phase = 'DONE';
       progress.currentBatch = 0;
       await writes;
@@ -300,6 +341,33 @@ export class BranchListSyncJobService implements OnApplicationBootstrap {
     } finally {
       await writes;
     }
+  }
+
+  /**
+   * Resolve the lists a run should reconcile. Explicit `listIds` are used as-is;
+   * otherwise every list of this kind for the branch is reconciled. When the
+   * branch has no lists at all, returns `[undefined]` — a single sync whose
+   * `syncFromMasterData` ensures (and then syncs) the branch's Walk-in list.
+   */
+  private async resolveTargetLists(
+    tenantId: string,
+    branchId: string,
+    kind: BranchListSyncKind,
+    listIds?: string[],
+  ): Promise<(string | undefined)[]> {
+    const explicit = [...new Set((listIds ?? []).filter(Boolean))];
+    if (explicit.length > 0) return explicit;
+    const rows =
+      kind === BranchListSyncKind.LAB_TEST
+        ? await this.prisma.branchLabTestList.findMany({
+            where: { tenantId, branchId, deletedAt: null },
+            select: { id: true },
+          })
+        : await this.prisma.branchLabPanelList.findMany({
+            where: { tenantId, branchId, deletedAt: null },
+            select: { id: true },
+          });
+    return rows.length > 0 ? rows.map((r) => r.id) : [undefined];
   }
 
   /** Mark this branch+kind's dead RUNNING rows INTERRUPTED (frees the one-running slot). */

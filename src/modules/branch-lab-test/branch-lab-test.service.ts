@@ -28,6 +28,7 @@ import { BranchLabTestListService } from '../branch-lab-test-list/branch-lab-tes
 import { LabTestWithChildren } from '../lab-test/entities/lab-test.entity';
 import { MasterDataSyncProgressListener } from '../lab-test/master-data-sync-progress';
 import { ImportBranchLabTestsDto } from './dto/import-branch-lab-tests.dto';
+import { BulkImportBranchLabTestsDto } from './dto/bulk-import-branch-lab-tests.dto';
 import { SyncBranchLabTestsDto } from './dto/sync-branch-lab-tests.dto';
 import { ListBranchLabTestsQueryDto } from './dto/list-branch-lab-tests-query.dto';
 import { UpdateBranchLabTestDto } from './dto/update-branch-lab-test.dto';
@@ -52,6 +53,21 @@ import {
 /** Result of a bulk-edit: the number of branch lab tests updated. */
 export interface BranchLabTestBulkEditResult {
   updated: number;
+}
+
+/** Per-list outcome of an "Import / Sync All List" → Import into one list. */
+export interface BulkImportListResult {
+  listId: string;
+  /** Rows newly created in this list. */
+  copied: number;
+  /** Sources NOT newly added here (already present, or not a real Master Data test). */
+  skipped: number;
+}
+
+/** Aggregate outcome of importing into several lists of one branch. */
+export interface BulkImportIntoListsResult {
+  results: BulkImportListResult[];
+  totals: { copied: number; skipped: number };
 }
 
 /**
@@ -360,7 +376,7 @@ export class BranchLabTestService implements OnModuleInit {
         category: dto.category,
         subCategory: dto.subCategory,
       },
-      targetList.id,
+      [targetList.id],
     );
     const matches = await this.prisma.labTest.findMany({
       where,
@@ -386,6 +402,113 @@ export class BranchLabTestService implements OnModuleInit {
       updated += plan.toUpdate.length;
     }
     return { copied, updated, skipped: 0 };
+  }
+
+  /**
+   * "Import / Sync All List" → Import: copy the chosen Master Data lab tests into
+   * several of this branch's pricing lists in one call. Each list is topped up
+   * only with the sources it is **missing** — existing rows are never touched
+   * (that is Sync's job), so importing into {A, B} when a test already lives in B
+   * creates it in A and leaves B unchanged. The per-list copies are independent
+   * `BranchLabTest` rows, so there is no cross-list duplication.
+   * @param tenantId tenant scope
+   * @param branchId resolved target branch (validated by the controller)
+   * @param actorId person id recorded as created-by (or null)
+   * @param dto the target `listIds` plus either explicit `labTestIds` or a `filter`
+   * @returns per-list and total `{ copied, skipped }`
+   * @throws MasterDataNotMappedToBranchException if the branch has no master data
+   * @throws BranchLabTestListNotFoundException if any `listId` isn't this branch's
+   */
+  async bulkImportIntoLists(
+    tenantId: string,
+    branchId: string,
+    actorId: string | null,
+    dto: BulkImportBranchLabTestsDto,
+  ): Promise<BulkImportIntoListsResult> {
+    const masterData = await this.masterDataService.findByBranch(
+      branchId,
+      tenantId,
+    );
+    const lists = [...new Set(dto.listIds)];
+    // Validate every target list belongs to this branch up front, so a bad id
+    // fails before any list is written (no partial import).
+    for (const listId of lists) {
+      await this.listService.findById(listId, tenantId, branchId);
+    }
+
+    // Resolve the source Master Data lab-test ids: explicit grid picks, or every
+    // row the union-availability grid would show for these lists.
+    let sourceIds: string[];
+    if (dto.labTestIds?.length) {
+      sourceIds = [...new Set(dto.labTestIds)];
+    } else {
+      const where = await this.masterDataService.buildImportableLabTestWhere(
+        masterData.id,
+        tenantId,
+        dto.filter?.search,
+        {
+          department: dto.filter?.department,
+          category: dto.filter?.category,
+          subCategory: dto.filter?.subCategory,
+        },
+        lists,
+      );
+      const matches = await this.prisma.labTest.findMany({
+        where,
+        select: { id: true },
+      });
+      sourceIds = matches.map((m) => m.id);
+    }
+
+    if (sourceIds.length === 0) {
+      return {
+        results: lists.map((listId) => ({ listId, copied: 0, skipped: 0 })),
+        totals: { copied: 0, skipped: 0 },
+      };
+    }
+
+    // One membership query across all target lists → which sources each already
+    // holds, so we only create the missing ones (create-only, existing untouched).
+    const existing = await this.prisma.branchLabTest.findMany({
+      where: {
+        tenantId,
+        branchId,
+        listId: { in: lists },
+        deletedAt: null,
+        sourceLabTestId: { in: sourceIds },
+      },
+      select: { listId: true, sourceLabTestId: true },
+    });
+    const membership = new Map<string, Set<string>>();
+    for (const r of existing) {
+      if (!r.listId || !r.sourceLabTestId) continue;
+      const set = membership.get(r.listId) ?? new Set<string>();
+      set.add(r.sourceLabTestId);
+      membership.set(r.listId, set);
+    }
+
+    const results: BulkImportListResult[] = [];
+    let totalCopied = 0;
+    let totalSkipped = 0;
+    for (const listId of lists) {
+      const present = membership.get(listId) ?? new Set<string>();
+      const missing = sourceIds.filter((id) => !present.has(id));
+      let copied = 0;
+      if (missing.length > 0) {
+        // Only missing ids are passed, so the import plan is all-create (no
+        // re-snapshot of existing rows).
+        const r = await this.importFromMasterData(tenantId, branchId, actorId, {
+          labTestIds: missing,
+          listId,
+        });
+        copied = r.copied;
+      }
+      const skipped = sourceIds.length - copied;
+      results.push({ listId, copied, skipped });
+      totalCopied += copied;
+      totalSkipped += skipped;
+    }
+    return { results, totals: { copied: totalCopied, skipped: totalSkipped } };
   }
 
   /**
