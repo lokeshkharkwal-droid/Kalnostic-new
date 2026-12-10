@@ -19,6 +19,7 @@ import type { ActiveProfile } from '../auth/decorators/current-profile.decorator
 import { Audit } from '../../common/decorators/audit.decorator';
 import { ImportBranchLabPanelsDto } from './dto/import-branch-lab-panels.dto';
 import { ImportBranchLabPanelsByFilterDto } from './dto/import-branch-lab-panels-by-filter.dto';
+import { BulkImportBranchLabPanelsDto } from './dto/bulk-import-branch-lab-panels.dto';
 import { SyncBranchLabPanelsDto } from './dto/sync-branch-lab-panels.dto';
 import { ListBranchLabPanelsQueryDto } from './dto/list-branch-lab-panels-query.dto';
 import { ListBranchLabPanelsForBranchQueryDto } from './dto/list-branch-lab-panels-for-branch-query.dto';
@@ -47,6 +48,23 @@ export class BranchLabPanelController {
       throw new ActiveBranchRequiredException();
     }
     return profile.branchId;
+  }
+
+  /**
+   * Resolve the target branch for a cross-branch write ("Import / Sync All List").
+   * An explicit `branchId` is validated against the caller's tenant; omitted = the
+   * caller's active branch. See the lab-test controller for the governance note.
+   */
+  private async resolveTargetBranch(
+    profile: ActiveProfile,
+    tenantId: string,
+    branchId?: string,
+  ): Promise<string> {
+    if (branchId) {
+      await this.branchService.findById(branchId, tenantId);
+      return branchId;
+    }
+    return this.requireBranch(profile);
   }
 
   /**
@@ -92,6 +110,36 @@ export class BranchLabPanelController {
     return this.branchLabPanelService.importFromMasterDataByFilter(
       tenantId,
       this.requireBranch(profile),
+      personId,
+      dto,
+    );
+  }
+
+  /**
+   * "Import / Sync All List" → Import: copy the chosen Master Data lab panels into
+   * several of one branch's panel lists at once (create-only per list). Branch is
+   * explicit (validated) or the caller's active branch. Declared before `:id`.
+   */
+  @Post('bulk-import')
+  @Audit({
+    module: AuditModule.LAB_PANEL,
+    action: AuditAction.CREATE,
+    description: 'Bulk-imported lab panels into multiple branch lists',
+  })
+  async bulkImport(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Body() dto: BulkImportBranchLabPanelsDto,
+  ) {
+    const branchId = await this.resolveTargetBranch(
+      profile,
+      tenantId,
+      dto.branchId,
+    );
+    return this.branchLabPanelService.bulkImportIntoLists(
+      tenantId,
+      branchId,
       personId,
       dto,
     );

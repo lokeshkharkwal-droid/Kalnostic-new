@@ -82,7 +82,8 @@ export class MasterDataController {
         category: query.category,
         subCategory: query.subCategory,
       },
-      query.excludeListId,
+      query.excludeListIds ??
+        (query.excludeListId ? [query.excludeListId] : undefined),
     );
   }
 
@@ -105,7 +106,8 @@ export class MasterDataController {
         department: query.department,
         category: query.category,
       },
-      query.excludeListId,
+      query.excludeListIds ??
+        (query.excludeListId ? [query.excludeListId] : undefined),
     );
   }
 
