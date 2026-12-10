@@ -1,5 +1,11 @@
-import { Injectable } from '@nestjs/common';
-import { BranchLabTest, DayOfWeek, Prisma, TatUnit } from '@prisma/client';
+import { Injectable, OnModuleInit } from '@nestjs/common';
+import {
+  BranchLabTest,
+  DayOfWeek,
+  LabTest,
+  Prisma,
+  TatUnit,
+} from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   ListPricingConfig,
@@ -10,7 +16,14 @@ import {
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { MasterDataService } from '../master-data/master-data.service';
-import { LabTestService } from '../lab-test/lab-test.service';
+import {
+  BRANCH_EDITABLE_TEST_KEYS,
+  LabTestService,
+} from '../lab-test/lab-test.service';
+import {
+  pickTat,
+  shouldInheritTat,
+} from '../../common/utils/tat-inheritance.util';
 import { BranchLabTestListService } from '../branch-lab-test-list/branch-lab-test-list.service';
 import { LabTestWithChildren } from '../lab-test/entities/lab-test.entity';
 import { MasterDataSyncProgressListener } from '../lab-test/master-data-sync-progress';
@@ -151,13 +164,101 @@ const BRANCH_TEST_DROP_KEYS = [
  * the per-op RLS GUC, which a `withTenant` connection does not expose to them).
  */
 @Injectable()
-export class BranchLabTestService {
+export class BranchLabTestService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly masterDataService: MasterDataService,
     private readonly labTestService: LabTestService,
     private readonly listService: BranchLabTestListService,
   ) {}
+
+  /**
+   * Hook this service into the Business Admin → Branch Master Data propagation
+   * (`LabTestService.propagateTestToAllBranches`) so an edit also reaches the
+   * Lab Test List. Registered here (not injected the other way) because this
+   * service already depends on `LabTestService`.
+   */
+  onModuleInit(): void {
+    this.labTestService.registerBranchListRefresher((p) =>
+      this.refreshListCopiesFromBranchTest(p),
+    );
+  }
+
+  /**
+   * Refresh EVERY Lab Test List row of a branch (all lists, user duplicates
+   * included) that was copied from a Branch Master Data test just updated by a
+   * Business Admin edit. Same snapshot rules as {@link syncFromMasterData}
+   * (`buildSyncData`: business-owned scalars + `configSnapshot` re-snapshotted),
+   * except branch customisations survive, mirroring the Master Data propagation:
+   * - the branch-editable fields ({@link BRANCH_EDITABLE_TEST_KEYS}) are kept;
+   *   TAT follows the existing inherit rule (taken only when not customised);
+   * - `listPrice` is recomputed per the list's pricing type (Walk-in → MSRP,
+   *   PERCENTAGE → formula; CUSTOMIZED lists never touched) but only if the row
+   *   still holds the price the previous Master Data produced (not customised);
+   * - `isActive` follows Business Admin only when it actually changed there, so a
+   *   branch that disabled a row isn't silently re-enabled by an unrelated edit.
+   * @returns how many list rows were updated
+   */
+  async refreshListCopiesFromBranchTest(params: {
+    tenantId: string;
+    branchId: string;
+    branchMasterDataId: string;
+    branchTestId: string;
+    prevCopy: LabTest;
+    actorId: string | null;
+  }): Promise<number> {
+    const { tenantId, branchId, branchMasterDataId, branchTestId, prevCopy } =
+      params;
+    // Composed BEFORE opening the tx (nested reads need the per-op RLS GUC).
+    const source = await this.labTestService.findById(
+      branchMasterDataId,
+      branchTestId,
+      tenantId,
+    );
+    const rows = await this.prisma.branchLabTest.findMany({
+      where: {
+        tenantId,
+        branchId,
+        sourceLabTestId: branchTestId,
+        deletedAt: null,
+      },
+      include: { list: true },
+    });
+    if (rows.length === 0) return 0;
+
+    const prevScalars = this.extractScalars(
+      prevCopy as unknown as LabTestWithChildren,
+    ).scalars as unknown as SourcePriceColumns;
+    const prevTat = pickTat(prevCopy);
+    const nextTat = pickTat(source);
+    const editable = new Set<string>(BRANCH_EDITABLE_TEST_KEYS);
+
+    const updates = rows.flatMap((row) => {
+      const { list } = row;
+      if (!list) return [];
+      const data = this.buildSyncData(source, params.actorId, list);
+      for (const key of Object.keys(data)) {
+        if (editable.has(key)) delete (data as Record<string, unknown>)[key];
+      }
+      if (shouldInheritTat(pickTat(row), prevTat, nextTat)) {
+        Object.assign(data, nextTat);
+      }
+      const prevListPrice = resolveSyncListPrice(prevScalars, list);
+      if (prevListPrice !== null && row.listPrice !== prevListPrice) {
+        delete data.listPrice; // branch customised this list price — keep it
+      }
+      if (source.isActive === prevCopy.isActive) delete data.isActive;
+      return [{ id: row.id, data }];
+    });
+    if (updates.length === 0) return 0;
+
+    await this.prisma.withTenant(tenantId, async (tx) => {
+      for (const { id, data } of updates) {
+        await tx.branchLabTest.update({ where: { id }, data });
+      }
+    });
+    return updates.length;
+  }
 
   /**
    * Persist-import the selected Master Data lab tests into the active branch's
