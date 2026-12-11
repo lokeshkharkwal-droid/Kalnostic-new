@@ -15,6 +15,7 @@ import { ToBoolean } from '../../../common/decorators/to-boolean.decorator';
  * - `search` — case-insensitive match against the referral panel `name`.
  * - `branchId` — restrict to a single branch (strict; records with no branch
  *   are excluded). The active branch is supplied by the caller.
+ * - `includeInactive` — also list inactive (never deleted) panels.
  * - `page` / `limit` (inherited) — **opt-in** offset pagination. When `page` is
  *   omitted the endpoint returns the full `{ id, name }[]` array; when `page` is
  *   supplied it returns a paginated `{ data, total, page, limit }` envelope.
