@@ -51,6 +51,9 @@ describe('LabTestService age-bound validation', () => {
     service = new LabTestService(
       {} as unknown as PrismaService,
       {} as unknown as MasterDataService,
+      {} as never,
+      {} as never,
+      {} as never,
     );
     const s = service as unknown as {
       assertParam: (p: unknown) => void;

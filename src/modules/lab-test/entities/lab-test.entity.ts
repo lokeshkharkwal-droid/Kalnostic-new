@@ -80,6 +80,9 @@ export interface LabTestDefaultRow {
   id: string;
   testName: string;
   testCode: string;
+  /** AKA ("also known as") exactly as stored — one free-text field, which may
+   * hold several names (e.g. "CBC, Haemogram"); null when unset. */
+  aka: string | null;
   departmentName: string | null;
   priceMsrp: number;
   tatMaxValue: number | null;

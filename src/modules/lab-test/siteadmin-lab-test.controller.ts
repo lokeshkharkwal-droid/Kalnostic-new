@@ -26,7 +26,9 @@ import { Audit } from '../../common/decorators/audit.decorator';
  * SiteAdmin global lab-test **template** management
  * (`/siteadmin/lab-tests`). Templates carry `source = SITE_ADMIN` and no
  * tenant/branch/master data — businesses adopt them by cloning (see
- * `LabTestOptionsController`).
+ * `LabTestOptionsController`). A template's department / category /
+ * sub-category reference the SITE_ADMIN catalogue templates; on adoption they are
+ * re-pointed at the business's own rows.
  *
  * `@Public()` opts out of the global *business* JwtAuthGuard; auth here is the
  * SiteAdmin token validated by `SiteAdminPermissionGuard`. Template content is
