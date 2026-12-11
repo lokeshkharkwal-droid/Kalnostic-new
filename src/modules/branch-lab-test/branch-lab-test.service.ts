@@ -1,5 +1,11 @@
-import { Injectable } from '@nestjs/common';
-import { BranchLabTest, DayOfWeek, Prisma, TatUnit } from '@prisma/client';
+import { Injectable, OnModuleInit } from '@nestjs/common';
+import {
+  BranchLabTest,
+  DayOfWeek,
+  LabTest,
+  Prisma,
+  TatUnit,
+} from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   ListPricingConfig,
@@ -10,11 +16,19 @@ import {
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { MasterDataService } from '../master-data/master-data.service';
-import { LabTestService } from '../lab-test/lab-test.service';
+import {
+  BRANCH_EDITABLE_TEST_KEYS,
+  LabTestService,
+} from '../lab-test/lab-test.service';
+import {
+  pickTat,
+  shouldInheritTat,
+} from '../../common/utils/tat-inheritance.util';
 import { BranchLabTestListService } from '../branch-lab-test-list/branch-lab-test-list.service';
 import { LabTestWithChildren } from '../lab-test/entities/lab-test.entity';
 import { MasterDataSyncProgressListener } from '../lab-test/master-data-sync-progress';
 import { ImportBranchLabTestsDto } from './dto/import-branch-lab-tests.dto';
+import { BulkImportBranchLabTestsDto } from './dto/bulk-import-branch-lab-tests.dto';
 import { SyncBranchLabTestsDto } from './dto/sync-branch-lab-tests.dto';
 import { ListBranchLabTestsQueryDto } from './dto/list-branch-lab-tests-query.dto';
 import { UpdateBranchLabTestDto } from './dto/update-branch-lab-test.dto';
@@ -39,6 +53,21 @@ import {
 /** Result of a bulk-edit: the number of branch lab tests updated. */
 export interface BranchLabTestBulkEditResult {
   updated: number;
+}
+
+/** Per-list outcome of an "Import / Sync All List" → Import into one list. */
+export interface BulkImportListResult {
+  listId: string;
+  /** Rows newly created in this list. */
+  copied: number;
+  /** Sources NOT newly added here (already present, or not a real Master Data test). */
+  skipped: number;
+}
+
+/** Aggregate outcome of importing into several lists of one branch. */
+export interface BulkImportIntoListsResult {
+  results: BulkImportListResult[];
+  totals: { copied: number; skipped: number };
 }
 
 /**
@@ -151,13 +180,101 @@ const BRANCH_TEST_DROP_KEYS = [
  * the per-op RLS GUC, which a `withTenant` connection does not expose to them).
  */
 @Injectable()
-export class BranchLabTestService {
+export class BranchLabTestService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly masterDataService: MasterDataService,
     private readonly labTestService: LabTestService,
     private readonly listService: BranchLabTestListService,
   ) {}
+
+  /**
+   * Hook this service into the Business Admin → Branch Master Data propagation
+   * (`LabTestService.propagateTestToAllBranches`) so an edit also reaches the
+   * Lab Test List. Registered here (not injected the other way) because this
+   * service already depends on `LabTestService`.
+   */
+  onModuleInit(): void {
+    this.labTestService.registerBranchListRefresher((p) =>
+      this.refreshListCopiesFromBranchTest(p),
+    );
+  }
+
+  /**
+   * Refresh EVERY Lab Test List row of a branch (all lists, user duplicates
+   * included) that was copied from a Branch Master Data test just updated by a
+   * Business Admin edit. Same snapshot rules as {@link syncFromMasterData}
+   * (`buildSyncData`: business-owned scalars + `configSnapshot` re-snapshotted),
+   * except branch customisations survive, mirroring the Master Data propagation:
+   * - the branch-editable fields ({@link BRANCH_EDITABLE_TEST_KEYS}) are kept;
+   *   TAT follows the existing inherit rule (taken only when not customised);
+   * - `listPrice` is recomputed per the list's pricing type (Walk-in → MSRP,
+   *   PERCENTAGE → formula; CUSTOMIZED lists never touched) but only if the row
+   *   still holds the price the previous Master Data produced (not customised);
+   * - `isActive` follows Business Admin only when it actually changed there, so a
+   *   branch that disabled a row isn't silently re-enabled by an unrelated edit.
+   * @returns how many list rows were updated
+   */
+  async refreshListCopiesFromBranchTest(params: {
+    tenantId: string;
+    branchId: string;
+    branchMasterDataId: string;
+    branchTestId: string;
+    prevCopy: LabTest;
+    actorId: string | null;
+  }): Promise<number> {
+    const { tenantId, branchId, branchMasterDataId, branchTestId, prevCopy } =
+      params;
+    // Composed BEFORE opening the tx (nested reads need the per-op RLS GUC).
+    const source = await this.labTestService.findById(
+      branchMasterDataId,
+      branchTestId,
+      tenantId,
+    );
+    const rows = await this.prisma.branchLabTest.findMany({
+      where: {
+        tenantId,
+        branchId,
+        sourceLabTestId: branchTestId,
+        deletedAt: null,
+      },
+      include: { list: true },
+    });
+    if (rows.length === 0) return 0;
+
+    const prevScalars = this.extractScalars(
+      prevCopy as unknown as LabTestWithChildren,
+    ).scalars as unknown as SourcePriceColumns;
+    const prevTat = pickTat(prevCopy);
+    const nextTat = pickTat(source);
+    const editable = new Set<string>(BRANCH_EDITABLE_TEST_KEYS);
+
+    const updates = rows.flatMap((row) => {
+      const { list } = row;
+      if (!list) return [];
+      const data = this.buildSyncData(source, params.actorId, list);
+      for (const key of Object.keys(data)) {
+        if (editable.has(key)) delete (data as Record<string, unknown>)[key];
+      }
+      if (shouldInheritTat(pickTat(row), prevTat, nextTat)) {
+        Object.assign(data, nextTat);
+      }
+      const prevListPrice = resolveSyncListPrice(prevScalars, list);
+      if (prevListPrice !== null && row.listPrice !== prevListPrice) {
+        delete data.listPrice; // branch customised this list price — keep it
+      }
+      if (source.isActive === prevCopy.isActive) delete data.isActive;
+      return [{ id: row.id, data }];
+    });
+    if (updates.length === 0) return 0;
+
+    await this.prisma.withTenant(tenantId, async (tx) => {
+      for (const { id, data } of updates) {
+        await tx.branchLabTest.update({ where: { id }, data });
+      }
+    });
+    return updates.length;
+  }
 
   /**
    * Persist-import the selected Master Data lab tests into the active branch's
@@ -259,7 +376,7 @@ export class BranchLabTestService {
         category: dto.category,
         subCategory: dto.subCategory,
       },
-      targetList.id,
+      [targetList.id],
     );
     const matches = await this.prisma.labTest.findMany({
       where,
@@ -285,6 +402,113 @@ export class BranchLabTestService {
       updated += plan.toUpdate.length;
     }
     return { copied, updated, skipped: 0 };
+  }
+
+  /**
+   * "Import / Sync All List" → Import: copy the chosen Master Data lab tests into
+   * several of this branch's pricing lists in one call. Each list is topped up
+   * only with the sources it is **missing** — existing rows are never touched
+   * (that is Sync's job), so importing into {A, B} when a test already lives in B
+   * creates it in A and leaves B unchanged. The per-list copies are independent
+   * `BranchLabTest` rows, so there is no cross-list duplication.
+   * @param tenantId tenant scope
+   * @param branchId resolved target branch (validated by the controller)
+   * @param actorId person id recorded as created-by (or null)
+   * @param dto the target `listIds` plus either explicit `labTestIds` or a `filter`
+   * @returns per-list and total `{ copied, skipped }`
+   * @throws MasterDataNotMappedToBranchException if the branch has no master data
+   * @throws BranchLabTestListNotFoundException if any `listId` isn't this branch's
+   */
+  async bulkImportIntoLists(
+    tenantId: string,
+    branchId: string,
+    actorId: string | null,
+    dto: BulkImportBranchLabTestsDto,
+  ): Promise<BulkImportIntoListsResult> {
+    const masterData = await this.masterDataService.findByBranch(
+      branchId,
+      tenantId,
+    );
+    const lists = [...new Set(dto.listIds)];
+    // Validate every target list belongs to this branch up front, so a bad id
+    // fails before any list is written (no partial import).
+    for (const listId of lists) {
+      await this.listService.findById(listId, tenantId, branchId);
+    }
+
+    // Resolve the source Master Data lab-test ids: explicit grid picks, or every
+    // row the union-availability grid would show for these lists.
+    let sourceIds: string[];
+    if (dto.labTestIds?.length) {
+      sourceIds = [...new Set(dto.labTestIds)];
+    } else {
+      const where = await this.masterDataService.buildImportableLabTestWhere(
+        masterData.id,
+        tenantId,
+        dto.filter?.search,
+        {
+          department: dto.filter?.department,
+          category: dto.filter?.category,
+          subCategory: dto.filter?.subCategory,
+        },
+        lists,
+      );
+      const matches = await this.prisma.labTest.findMany({
+        where,
+        select: { id: true },
+      });
+      sourceIds = matches.map((m) => m.id);
+    }
+
+    if (sourceIds.length === 0) {
+      return {
+        results: lists.map((listId) => ({ listId, copied: 0, skipped: 0 })),
+        totals: { copied: 0, skipped: 0 },
+      };
+    }
+
+    // One membership query across all target lists → which sources each already
+    // holds, so we only create the missing ones (create-only, existing untouched).
+    const existing = await this.prisma.branchLabTest.findMany({
+      where: {
+        tenantId,
+        branchId,
+        listId: { in: lists },
+        deletedAt: null,
+        sourceLabTestId: { in: sourceIds },
+      },
+      select: { listId: true, sourceLabTestId: true },
+    });
+    const membership = new Map<string, Set<string>>();
+    for (const r of existing) {
+      if (!r.listId || !r.sourceLabTestId) continue;
+      const set = membership.get(r.listId) ?? new Set<string>();
+      set.add(r.sourceLabTestId);
+      membership.set(r.listId, set);
+    }
+
+    const results: BulkImportListResult[] = [];
+    let totalCopied = 0;
+    let totalSkipped = 0;
+    for (const listId of lists) {
+      const present = membership.get(listId) ?? new Set<string>();
+      const missing = sourceIds.filter((id) => !present.has(id));
+      let copied = 0;
+      if (missing.length > 0) {
+        // Only missing ids are passed, so the import plan is all-create (no
+        // re-snapshot of existing rows).
+        const r = await this.importFromMasterData(tenantId, branchId, actorId, {
+          labTestIds: missing,
+          listId,
+        });
+        copied = r.copied;
+      }
+      const skipped = sourceIds.length - copied;
+      results.push({ listId, copied, skipped });
+      totalCopied += copied;
+      totalSkipped += skipped;
+    }
+    return { results, totals: { copied: totalCopied, skipped: totalSkipped } };
   }
 
   /**

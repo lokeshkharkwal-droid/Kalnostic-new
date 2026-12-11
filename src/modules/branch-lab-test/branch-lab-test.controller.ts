@@ -19,6 +19,7 @@ import type { ActiveProfile } from '../auth/decorators/current-profile.decorator
 import { Audit } from '../../common/decorators/audit.decorator';
 import { ImportBranchLabTestsDto } from './dto/import-branch-lab-tests.dto';
 import { ImportBranchLabTestsByFilterDto } from './dto/import-branch-lab-tests-by-filter.dto';
+import { BulkImportBranchLabTestsDto } from './dto/bulk-import-branch-lab-tests.dto';
 import { SyncBranchLabTestsDto } from './dto/sync-branch-lab-tests.dto';
 import { ListBranchLabTestsQueryDto } from './dto/list-branch-lab-tests-query.dto';
 import { ListBranchLabTestsForBranchQueryDto } from './dto/list-branch-lab-tests-for-branch-query.dto';
@@ -47,6 +48,25 @@ export class BranchLabTestController {
       throw new ActiveBranchRequiredException();
     }
     return profile.branchId;
+  }
+
+  /**
+   * Resolve the target branch for a cross-branch write ("Import / Sync All List").
+   * An explicit `branchId` (Business Admin, operating across its tenant's
+   * branches) is validated to belong to the caller's tenant via `BranchService`
+   * (throws otherwise) — the governance-correct "explicit id, tenant-checked"
+   * path (CLAUDE.md §4.7). Omitted = the caller's active branch (Branch Admin).
+   */
+  private async resolveTargetBranch(
+    profile: ActiveProfile,
+    tenantId: string,
+    branchId?: string,
+  ): Promise<string> {
+    if (branchId) {
+      await this.branchService.findById(branchId, tenantId);
+      return branchId;
+    }
+    return this.requireBranch(profile);
   }
 
   /**
@@ -92,6 +112,38 @@ export class BranchLabTestController {
     return this.branchLabTestService.importFromMasterDataByFilter(
       tenantId,
       this.requireBranch(profile),
+      personId,
+      dto,
+    );
+  }
+
+  /**
+   * "Import / Sync All List" → Import: copy the chosen Master Data lab tests into
+   * several of one branch's pricing lists at once (create-only per list). The
+   * branch is explicit (`dto.branchId`, validated — Business Admin cross-branch)
+   * or the caller's active branch. Declared before `:id` so `bulk-import` isn't
+   * matched as an id.
+   */
+  @Post('bulk-import')
+  @Audit({
+    module: AuditModule.LAB_TEST,
+    action: AuditAction.CREATE,
+    description: 'Bulk-imported lab tests into multiple branch lists',
+  })
+  async bulkImport(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Body() dto: BulkImportBranchLabTestsDto,
+  ) {
+    const branchId = await this.resolveTargetBranch(
+      profile,
+      tenantId,
+      dto.branchId,
+    );
+    return this.branchLabTestService.bulkImportIntoLists(
+      tenantId,
+      branchId,
       personId,
       dto,
     );

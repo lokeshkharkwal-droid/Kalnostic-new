@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import {
   AbnormalFlag,
   AgeUnit,
@@ -249,7 +249,7 @@ const META_KEYS = [
  * Fields named in the spec with no column today (B2B price, CPT, outsource
  * price, pregnancy/gender/high-risk restriction) are simply absent.
  */
-const BRANCH_EDITABLE_TEST_KEYS = [
+export const BRANCH_EDITABLE_TEST_KEYS = [
   // (a) Branch Details
   'reportTemplateId',
   'pdfSettingsId',
@@ -334,12 +334,37 @@ interface PreviousRangeSettings {
   isDefault: boolean;
 }
 
+/**
+ * Refreshes a branch's Lab Test List rows (`BranchLabTest`) from a Branch Master
+ * Data test that a Business Admin edit just propagated into. Registered by
+ * `BranchLabTestService` (which owns the list snapshot logic and already depends
+ * on this service — a direct injection here would be circular).
+ */
+export type BranchListRefresher = (params: {
+  tenantId: string;
+  branchId: string;
+  branchMasterDataId: string;
+  /** The Branch Master Data test (already updated) whose list copies to refresh. */
+  branchTestId: string;
+  /** The Branch Master Data test as it was BEFORE this propagation. */
+  prevCopy: LabTest;
+  actorId: string | null;
+}) => Promise<number>;
+
 @Injectable()
 export class LabTestService {
+  private readonly logger = new Logger(LabTestService.name);
+  private branchListRefresher: BranchListRefresher | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly masterDataService: MasterDataService,
   ) {}
+
+  /** Wire the Lab Test List refresh step into the Tenant→Branch propagation. */
+  registerBranchListRefresher(refresher: BranchListRefresher): void {
+    this.branchListRefresher = refresher;
+  }
 
   /**
    * Create a lab test inside a master data, with its samples and result
@@ -1958,7 +1983,12 @@ export class LabTestService {
     masterDataId: string,
     tenantLabTestId: string,
     actorId: string | null,
-  ): Promise<{ branchesUpdated: number; branchesDeleted: number }> {
+  ): Promise<{
+    branchesUpdated: number;
+    branchesDeleted: number;
+    listCopiesUpdated: number;
+    listRefreshFailures: number;
+  }> {
     // Look the source up INCLUDING soft-deleted so a Business Admin delete can
     // cascade; scoped to the given (tenant-level) master data.
     const source = await this.prisma.labTest.findFirst({
@@ -1974,6 +2004,8 @@ export class LabTestService {
     });
     let branchesUpdated = 0;
     let branchesDeleted = 0;
+    let listCopiesUpdated = 0;
+    let listRefreshFailures = 0;
     for (const { id: branchId } of branches) {
       const branchMd = await this.masterDataService.findBranchMasterData(
         tenantId,
@@ -1990,10 +2022,36 @@ export class LabTestService {
           actorId,
         }),
       );
-      if (outcome === 'updated') branchesUpdated += 1;
-      else if (outcome === 'deleted') branchesDeleted += 1;
+      if (outcome.result === 'updated') {
+        branchesUpdated += 1;
+        // Carry the edit on into the branch's Lab Test List rows (every list,
+        // duplicates included). Runs after the branch's Master Data tx commits
+        // (source children are read outside a tx) and is isolated per branch.
+        if (this.branchListRefresher) {
+          try {
+            listCopiesUpdated += await this.branchListRefresher({
+              tenantId,
+              branchId,
+              branchMasterDataId: branchMd.id,
+              branchTestId: outcome.copyId,
+              prevCopy: outcome.prevCopy,
+              actorId,
+            });
+          } catch (e) {
+            listRefreshFailures += 1;
+            this.logger.error(
+              `Lab Test List refresh failed for branch ${branchId}, test ${outcome.copyId}: ${(e as Error).message}`,
+            );
+          }
+        }
+      } else if (outcome.result === 'deleted') branchesDeleted += 1;
     }
-    return { branchesUpdated, branchesDeleted };
+    return {
+      branchesUpdated,
+      branchesDeleted,
+      listCopiesUpdated,
+      listRefreshFailures,
+    };
   }
 
   /**
@@ -2013,7 +2071,11 @@ export class LabTestService {
       isDeleted: boolean;
       actorId: string | null;
     },
-  ): Promise<'updated' | 'deleted' | 'skipped'> {
+  ): Promise<
+    | { result: 'skipped' }
+    | { result: 'deleted' }
+    | { result: 'updated'; copyId: string; prevCopy: LabTest }
+  > {
     const {
       tenantId,
       branchId,
@@ -2040,7 +2102,7 @@ export class LabTestService {
         },
       }));
     if (!copy) {
-      return 'skipped';
+      return { result: 'skipped' };
     }
 
     if (isDeleted) {
@@ -2052,8 +2114,9 @@ export class LabTestService {
         branchId,
         [copy.id],
         now,
+        { allLists: true },
       );
-      return 'deleted';
+      return { result: 'deleted' };
     }
 
     // Business-owned fields win; branch-editable preserved. Close the open
@@ -2096,7 +2159,7 @@ export class LabTestService {
         next: pickTat(source),
       },
     ]);
-    return 'updated';
+    return { result: 'updated', copyId: copy.id, prevCopy: copy };
   }
 
   /**
@@ -2117,7 +2180,24 @@ export class LabTestService {
     branchId: string,
     orphanSourceIds: string[],
     now: Date,
+    opts: { allLists?: boolean } = {},
   ): Promise<void> {
+    // `allLists` (Business Admin delete propagation): remove the copies from
+    // EVERY list of the branch, user duplicates included — the whole variant
+    // group goes, so no sibling promotion is needed. Default (orphan cleanup
+    // during import) stays Walk-in-only, non-duplicates only.
+    if (opts.allLists) {
+      await tx.branchLabTest.updateMany({
+        where: {
+          tenantId,
+          branchId,
+          deletedAt: null,
+          sourceLabTestId: { in: orphanSourceIds },
+        },
+        data: { deletedAt: now },
+      });
+      return;
+    }
     const walkIn = await tx.branchLabTestList.findFirst({
       where: { tenantId, branchId, isDefault: true, deletedAt: null },
       select: { id: true },
@@ -4613,8 +4693,7 @@ export class LabTestService {
     dto.rowLabel = rowLabel;
     dto.testName = at(0);
     dto.testDisplayName = this.coerceCellValue('testDisplayName', at(1)) as
-      | string
-      | undefined;
+      string | undefined;
     dto.testCode = at(2);
     dto.aka = this.coerceCellValue('aka', at(3)) as string | undefined;
     // Department/Category/Sub Category are resolved name→id AFTER this
@@ -4623,14 +4702,11 @@ export class LabTestService {
     dto.categoryId = at(5) || undefined;
     dto.subCategoryId = at(6) || undefined;
     dto.processMethod = this.coerceCellValue('processMethod', at(7)) as
-      | ProcessMethod
-      | undefined;
+      ProcessMethod | undefined;
     dto.approvalWorkflow = this.coerceCellValue('approvalWorkflow', at(8)) as
-      | ApprovalWorkflow
-      | undefined;
+      ApprovalWorkflow | undefined;
     dto.isMandatoryTest = this.coerceCellValue('isMandatoryTest', at(9)) as
-      | boolean
-      | undefined;
+      boolean | undefined;
     // "Mandatory for  Department"/"Mandatory for Category"/"Mandatory for
     // Sub-Category" (added on top of the reference file's 117 columns — see
     // the doc comment on `ImportXlsxTestRowDto`) are resolved name→id AFTER
@@ -4659,8 +4735,7 @@ export class LabTestService {
       at(17),
     ) as boolean | undefined;
     dto.clinicalTags = this.coerceCellValue('clinicalTags', at(18)) as
-      | string[]
-      | undefined;
+      string[] | undefined;
     dto.icdCode = at(19) || undefined;
     dto.loincCode = at(20) || undefined;
     dto.reportTemplateId = at(21) || undefined;
@@ -4671,62 +4746,45 @@ export class LabTestService {
     dto.pdfSettingsId = at(23) || undefined;
     dto.imageSettingsId = at(24) || undefined;
     dto.isEnableCms = this.coerceCellValue('isEnableCms', at(25)) as
-      | boolean
-      | undefined;
+      boolean | undefined;
     dto.priceMsrp = this.coerceCellValue('priceMsrp', at(26)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.priceMaximum = this.coerceCellValue('priceMaximum', at(27)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.priceMinimum = this.coerceCellValue('priceMinimum', at(28)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.priceOriginal = this.coerceCellValue('priceOriginal', at(29)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.franchisePrice = this.coerceCellValue('franchisePrice', at(30)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.emergencyPrice = this.coerceCellValue('emergencyPrice', at(31)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.isAllowPriceOverride = this.coerceCellValue(
       'isAllowPriceOverride',
       at(32),
     ) as boolean | undefined;
     dto.discountCapPct = this.coerceCellValue('discountCapPct', at(33)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.tatMinValue = this.coerceCellValue('tatMinValue', at(34)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.tatMinUnit = this.coerceCellValue('tatMinUnit', at(35)) as
-      | TatUnit
-      | undefined;
+      TatUnit | undefined;
     dto.tatMaxValue = this.coerceCellValue('tatMaxValue', at(36)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.tatMaxUnit = this.coerceCellValue('tatMaxUnit', at(37)) as
-      | TatUnit
-      | undefined;
+      TatUnit | undefined;
     dto.scheduleDays = this.coerceCellValue('scheduleDays', at(38)) as
-      | DayOfWeek[]
-      | undefined;
+      DayOfWeek[] | undefined;
     dto.scheduleFrom = at(39) ? this.to24Hour(at(39)) : undefined;
     dto.scheduleTo = at(40) ? this.to24Hour(at(40)) : undefined;
     dto.procTimeMinValue = this.coerceCellValue('procTimeMinValue', at(41)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.procTimeMinUnit = this.coerceCellValue('procTimeMinUnit', at(42)) as
-      | TatUnit
-      | undefined;
+      TatUnit | undefined;
     dto.procTimeMaxValue = this.coerceCellValue('procTimeMaxValue', at(43)) as
-      | number
-      | undefined;
+      number | undefined;
     dto.procTimeMaxUnit = this.coerceCellValue('procTimeMaxUnit', at(44)) as
-      | TatUnit
-      | undefined;
+      TatUnit | undefined;
     dto.approvalDurationMinValue = this.coerceCellValue(
       'approvalDurationMinValue',
       at(45),
@@ -4746,23 +4804,17 @@ export class LabTestService {
     dto.reportingTimeFrom = at(49) ? this.to24Hour(at(49)) : undefined;
     dto.reportingTimeTo = at(50) ? this.to24Hour(at(50)) : undefined;
     dto.isBillOnlyTest = this.coerceCellValue('isBillOnlyTest', at(51)) as
-      | boolean
-      | undefined;
+      boolean | undefined;
     dto.isAllowDiscounts = this.coerceCellValue('isAllowDiscounts', at(52)) as
-      | boolean
-      | undefined;
+      boolean | undefined;
     dto.isOutsource = this.coerceCellValue('isOutsource', at(53)) as
-      | boolean
-      | undefined;
+      boolean | undefined;
     dto.isPreferenceTest = this.coerceCellValue('isPreferenceTest', at(54)) as
-      | boolean
-      | undefined;
+      boolean | undefined;
     dto.isSampleFlow = this.coerceCellValue('isSampleFlow', at(55)) as
-      | boolean
-      | undefined;
+      boolean | undefined;
     dto.isActive = this.coerceCellValue('isActive', at(56)) as
-      | boolean
-      | undefined;
+      boolean | undefined;
     dto.usefulFor = at(112) || undefined;
     dto.interpretationOfResults = at(113) || undefined;
     dto.limitations = at(114) || undefined;
@@ -4915,11 +4967,9 @@ export class LabTestService {
           v[COL.parameterType] ?? '',
         ) as ParameterType | undefined;
         dto.isNabl = this.coerceCellValue('isNabl', v[COL.nabl] ?? '') as
-          | boolean
-          | undefined;
+          boolean | undefined;
         dto.isCap = this.coerceCellValue('isCap', v[COL.cap] ?? '') as
-          | boolean
-          | undefined;
+          boolean | undefined;
         dto.resultRoundingType = this.coerceCellValue(
           'resultRoundingType',
           v[COL.resultRoundingType] ?? '',
@@ -5000,8 +5050,7 @@ export class LabTestService {
           v[COL.rangeAgeFromUnit] ?? '',
         ) as AgeUnit | undefined;
         range.ageTo = this.coerceCellValue('ageTo', v[COL.rangeAgeTo] ?? '') as
-          | number
-          | undefined;
+          number | undefined;
         range.ageToUnit = this.coerceCellValue(
           'ageToUnit',
           v[COL.rangeAgeToUnit] ?? '',
@@ -5045,8 +5094,7 @@ export class LabTestService {
           v[COL.valueAgeFromUnit] ?? '',
         ) as AgeUnit | undefined;
         value.ageTo = this.coerceCellValue('ageTo', v[COL.valueAgeTo] ?? '') as
-          | number
-          | undefined;
+          number | undefined;
         value.ageToUnit = this.coerceCellValue(
           'ageToUnit',
           v[COL.valueAgeToUnit] ?? '',

@@ -946,6 +946,14 @@ export const PERMISSION_KEYS = {
   BA_MD_DUPLICATE_THE_PANEL: 'business_admin:master_data__duplicate_the_panel',
   BA_MD_DELETE_THE_PANEL: 'business_admin:master_data__delete_the_panel',
 
+  // Lab Test / Lab Panel List — cross-branch "Import / Sync All List". Business
+  // Admin is view-only per-branch, but this one modal imports/syncs master data
+  // into many lists across many branches. business_admin bypasses the guard, so
+  // this gates only delegated business roles (future-proofing).
+  BA_LTL_IMPORT_SYNC_ALL: 'business_admin:lab_test_list__import_sync_all_lists',
+  BA_LPL_IMPORT_SYNC_ALL:
+    'business_admin:lab_panel_list__import_sync_all_lists',
+
   BA_DOC_ADD: 'business_admin:document_management__add_document',
   BA_DOC_UPDATE: 'business_admin:document_management__update_document',
   BA_DOC_DELETE: 'business_admin:document_management__delete_document',
