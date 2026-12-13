@@ -4,7 +4,7 @@ export const B2B_ROLE_KEY = 'b2b_referring_panel';
 /**
  * Default-deny path allow-list for B2B Referring Panel tokens. A request whose
  * path (after the global `/api/v1` prefix is stripped) does not start with one
- * of these prefixes is rejected with 403. Covers the five B2B features plus the
+ * of these prefixes is rejected with 403. Covers the six B2B features plus the
  * shared infrastructure endpoints the app shell needs after login.
  */
 export const B2B_ALLOWED_PATH_PREFIXES: readonly string[] = [
@@ -18,6 +18,7 @@ export const B2B_ALLOWED_PATH_PREFIXES: readonly string[] = [
   '/invoices', //         Finance → Invoices
   '/payments', //         order payments (billing)
   '/finance/payments', // Finance → Payments ledger
+  '/b2b-lab-lists', //    Finance → Lab List (the panel's own assigned lists, read-only)
   '/lab-reports', //      Technician → Reporting
   '/pdf-report-templates', //             print-template picker + config (bill/trf/report print)
   '/accession/order-samples/order', //  Order Console overview: an order's samples (own panel only, checked in the service)
