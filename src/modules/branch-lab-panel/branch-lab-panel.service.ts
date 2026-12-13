@@ -868,11 +868,17 @@ export class BranchLabPanelService {
 
   /**
    * List the branch's Lab Panel List (paginated + search + status).
+   * @param tenantId tenant scope
+   * @param branchId active branch
+   * @param query pagination + filters
+   * @param options `isDefaultOnly` keeps only each group's default row — the one
+   *   order creation uses (B2B Lab List view); omitted = every row (branch admin)
    */
   async findAll(
     tenantId: string,
     branchId: string,
     query: ListBranchLabPanelsQueryDto,
+    options: { isDefaultOnly?: boolean } = {},
   ): Promise<PaginatedResult<BranchLabPanelListRow>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
@@ -881,6 +887,9 @@ export class BranchLabPanelService {
       branchId,
       deletedAt: null,
     };
+    if (options.isDefaultOnly) {
+      where.isDefault = true;
+    }
     // Scope to a specific pricing list (a tab). Omitted = the branch's Walk-in list.
     where.listId =
       query.listId ?? (await this.resolveListId(tenantId, branchId));

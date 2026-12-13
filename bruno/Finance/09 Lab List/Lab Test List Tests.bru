@@ -1,0 +1,56 @@
+meta {
+  name: Lab Test List Tests
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{baseUrl}}/b2b-lab-lists/test-lists/{{b2bLabTestListId}}/tests?page=1&limit=20
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 20
+  ~search: cbc
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  # Lab Test List Tests — GET /b2b-lab-lists/test-lists/:listId/tests
+
+  The tests of the caller's assigned Lab Test List, read-only. Run **Assigned
+  Lab Test Lists** first to set `{{b2bLabTestListId}}`.
+
+  **Query:** `page` (≥1, default 1), `limit` (1–100, default 20), `search`
+  (optional, ≤255 chars, case-insensitive on test name / code).
+
+  Rows are the list's **orderable** rows only: active, and the default row of
+  each test group (the one Create Order uses), sorted by test name. Each row is
+  an explicit projection — no clinical snapshot, tenant/branch or source ids:
+
+  ```json
+  {
+    "id": "<branch_lab_tests uuid>",
+    "testName": "Complete Blood Count", "testDisplayName": null,
+    "testCode": "CBC01", "aka": "Haemogram",
+    "departmentName": "Haematology", "categoryName": "Blood", "subCategoryName": null,
+    "sampleSummary": "Blood (EDTA)",
+    "scheduleDays": ["MON", "TUE"],
+    "priceMsrp": 500, "priceMinimum": 300, "priceMaximum": 600,
+    "priceOriginal": 450, "franchisePrice": 350,
+    "listPrice": 400, "commissionPrice": 50,
+    "tatMinValue": 2, "tatMinUnit": "HOURS", "tatMaxValue": 4, "tatMaxUnit": "HOURS"
+  }
+  ```
+
+  `meta` carries `total / page / limit / totalPages`.
+
+  **Errors:** 404 `B2B_LAB_LIST_NOT_FOUND` when `:listId` is not the panel's
+  assigned (live) Lab Test List; 403 as Assigned Lab Test Lists; 400 on an
+  invalid `page` / `limit`.
+}
