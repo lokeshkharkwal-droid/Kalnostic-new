@@ -75,6 +75,23 @@ export class LabTestCodeConflictException extends KaltrosException {
 }
 
 /**
+ * 409 — adopting a SITE_ADMIN template lab test into a tenant had to copy its
+ * department / category / sub-category template into the tenant, and that copy
+ * clashes with a different tenant row (e.g. the same short name). Without this,
+ * the unique violation would be misreported as a lab-test name clash.
+ */
+export class LabTestClassificationConflictException extends KaltrosException {
+  constructor(label: 'department' | 'category' | 'sub-category') {
+    super(
+      'LAB_TEST_CLASSIFICATION_CONFLICT',
+      `Could not add this test's ${label} to the business: a ${label} with the same name or short name already exists`,
+      { classification: label },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
  * 422 — a lab test was created (or its samples cleared on update) without at
  * least one `LabTestSample`. Every lab test must carry a sample so the order flow
  * can generate its `OrderSample` rows (one per test × sample).

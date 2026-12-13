@@ -51,6 +51,9 @@ describe('LabTestService.importTemplates', () => {
     service = new LabTestService(
       prismaMock as unknown as PrismaService,
       masterDataMock as unknown as MasterDataService,
+      {} as never,
+      {} as never,
+      {} as never,
     );
   });
 
@@ -222,6 +225,9 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     service = new LabTestService(
       prismaMock as unknown as PrismaService,
       masterDataMock as unknown as MasterDataService,
+      {} as never,
+      {} as never,
+      {} as never,
     );
   });
 

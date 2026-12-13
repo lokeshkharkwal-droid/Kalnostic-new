@@ -4,6 +4,7 @@ import {
   computeTrendFlag,
   isObservedAbnormal,
   parseComparableNumber,
+  toRangeLimits,
 } from './reference-range.util';
 
 describe('abnormalFlagStyle', () => {
@@ -152,5 +153,41 @@ describe('parseComparableNumber stays fast on hostile input', () => {
     ]) {
       expect(parseComparableNumber(bad)).toBeNull();
     }
+  });
+});
+
+describe('toRangeLimits (the numbers the Technician screens colour a value by)', () => {
+  const dec = (v: string) => ({ toString: () => v });
+
+  it('returns every bound as the stored decimal text', () => {
+    expect(
+      toRangeLimits({
+        lowerLimit: dec('0.6'),
+        upperLimit: dec('1.3'),
+        criticalMin: dec('0.2'),
+        criticalMax: dec('10'),
+      }),
+    ).toEqual({
+      lowerLimit: '0.6',
+      upperLimit: '1.3',
+      criticalMin: '0.2',
+      criticalMax: '10',
+    });
+  });
+
+  it('a bound that is not set is null, and a real 0 stays "0"', () => {
+    expect(
+      toRangeLimits({
+        lowerLimit: dec('0'),
+        upperLimit: null,
+        criticalMin: null,
+        criticalMax: null,
+      }),
+    ).toEqual({
+      lowerLimit: '0',
+      upperLimit: null,
+      criticalMin: null,
+      criticalMax: null,
+    });
   });
 });
