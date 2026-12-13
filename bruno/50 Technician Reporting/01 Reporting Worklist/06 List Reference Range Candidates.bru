@@ -36,11 +36,20 @@ docs {
     candidates: [
       {
         id, labAdapterId, labAdapterName,
-        method, unit, isDefault, lowerLimit, upperLimit, referenceDisplay
+        method, unit, isDefault, lowerLimit, upperLimit,
+        criticalMin, criticalMax, referenceDisplay, ageMatch
       }
     ]
   }
   ```
+
+  `lowerLimit` / `upperLimit` / `criticalMin` / `criticalMax` are the range's
+  stored decimals as TEXT (`"0.6"`, `"400.5"`), `null` when that bound is not
+  set. `criticalMin` / `criticalMax` are the range's Critical Min / Critical Max
+  (Master Data → Reference Range). The Test Entry grid colours an Observed
+  value by them: below `criticalMin` or above `criticalMax` = red (critical,
+  always wins); otherwise below or within the range = blue, above = amber.
+  Strict comparisons: a value exactly on a limit is not beyond it.
 
   Picking a candidate in the dropdown should set Unit/Method/Range together
   (apply the picked row's own fields client-side), then re-submit via Upsert

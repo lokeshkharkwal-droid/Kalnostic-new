@@ -3736,6 +3736,29 @@ length of the matching notes list.</p>
   <code>externalCenterName</code>. Bruno: request 39.</p>
 </div>
 
+<div class="ep" id="technician-observed-colour-limits">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id · /lab-reports/:id/reference-range/candidates · /lab-reports/:id/trend</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Range numbers for colouring an Observed value (Test Entry / Patient Entry grid, Report View, Trend Report). Each
+  bound is the range's stored decimal as TEXT (<code>"0.6"</code>, <code>"400.5"</code>), <code>null</code> when not set:</p>
+  <ul>
+    <li><code>GET /lab-reports/:id/reference-range/candidates</code>: every candidate also has <code>criticalMin</code> /
+    <code>criticalMax</code> (the range's Critical Min / Critical Max, Master Data → Reference Range) next to
+    <code>lowerLimit</code> / <code>upperLimit</code>. Bruno: request 06.</li>
+    <li><code>GET /lab-reports/:id</code>: every <code>resultValues[]</code> entry has
+    <code>rangeLimits: { lowerLimit, upperLimit, criticalMin, criticalMax } | null</code>, the range it was saved with
+    (<code>referenceRangeId</code>, read by id even if that range was deleted since). <code>null</code> with no range, or for a
+    Semi-Quantitative / Qualitative reference value. Bruno: request 03.</li>
+    <li><code>GET /lab-reports/:id/trend?resultParamId=</code>: every point has the same <code>rangeLimits</code>. Its
+    <code>flag</code> word is unchanged (<code>Low</code> / <code>Normal</code> / <code>High</code> / <code>null</code>, no critical
+    tier). Bruno: request 40.</li>
+  </ul>
+  <p>Screen rule: below <code>criticalMin</code> or above <code>criticalMax</code> = red (always wins); otherwise above the range =
+  amber, below or within = blue. Strict comparisons (a value exactly on a limit is not beyond it). Blank or non-numeric readings,
+  and values with no range, are not coloured. The printed report does NOT use the critical bounds: it keeps the
+  parameter's Abnormal Flag Logic.</p>
+</div>
+
 <h2 id="accession-settings">Accession — Module Settings</h2>
 <div class="note">Per-branch Accession Module Settings (Master Data lists, Sample/Order Barcode settings, acceptance
 rules). Business-authenticated; tenant from the JWT, branch from the active profile. Bruno:

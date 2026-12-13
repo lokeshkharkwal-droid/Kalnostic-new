@@ -16,6 +16,7 @@ import {
 } from '@prisma/client';
 import { ageFromDob } from '../../../common/utils/patient-label.util';
 import type { NoteSectionKey } from '../utils/note-sections.util';
+import type { RangeLimits } from '../utils/reference-range.util';
 import type { NoteCounts } from '../../../common/utils/lab-report-note.util';
 
 /**
@@ -224,9 +225,13 @@ export type LabReportDetailWithContent = LabReportDetail & {
  * flattened rather than reusing `LabReportDetailWithContent` as-is. */
 export type LabReportDetailApiResponse = LabReportWorklistRow &
   Pick<LabReportDetail, 'notes' | 'attachments' | 'multiStepProcess'> & {
-    /** Each stored value; one an analyzer filled also carries that analyzer's name. */
+    /** Each stored value; one an analyzer filled also carries that analyzer's name. `rangeLimits` is the
+     * saved range's limits + Critical Min / Max (`null` with no numeric range) — the screen colours the value by it. */
     resultValues: Array<
-      LabReportDetail['resultValues'][number] & { analyzerName?: string | null }
+      LabReportDetail['resultValues'][number] & {
+        analyzerName?: string | null;
+        rangeLimits: RangeLimits | null;
+      }
     >;
     contentSections: LabReportContentSections;
     /** Which Notes sections print, and whether the technician may choose. */
