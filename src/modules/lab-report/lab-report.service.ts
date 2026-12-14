@@ -183,7 +183,9 @@ import {
   genderMatches,
   isExactAgeMatch,
   rangeAgeMatch,
+  type RangeLimits,
   sortRangesByAgeSpecificity,
+  toRangeLimits,
 } from './utils/reference-range.util';
 import {
   buildResultPrintSnapshot,
@@ -3645,6 +3647,49 @@ export class LabReportService {
   }
 
   /**
+   * Add `rangeLimits` to each stored value: the reference limits and Critical Min / Critical
+   * Max of the range the value was saved with (`referenceRangeId`), so the Technician screens
+   * can colour it (blue / amber / red) the moment the report opens. One batched lookup, none
+   * when no value has a range. Same join as print and the Trend Report: by id, without a
+   * `deletedAt` filter, so a value keeps the range it was entered against. `null` when the
+   * value has no range, or its id is a Semi-Quantitative / Qualitative reference VALUE (those
+   * have no numeric bounds).
+   *
+   * @param values the report's stored result values
+   * @returns the same values, each with `rangeLimits`
+   */
+  private async attachRangeLimits<
+    T extends { referenceRangeId: string | null },
+  >(values: T[]): Promise<Array<T & { rangeLimits: RangeLimits | null }>> {
+    const ids = [
+      ...new Set(
+        values
+          .map((v) => v.referenceRangeId)
+          .filter((rid): rid is string => rid != null),
+      ),
+    ];
+    const ranges = ids.length
+      ? await this.prisma.labTestReferenceRange.findMany({
+          where: { id: { in: ids } },
+          select: {
+            id: true,
+            lowerLimit: true,
+            upperLimit: true,
+            criticalMin: true,
+            criticalMax: true,
+          },
+        })
+      : [];
+    const limitsById = new Map(ranges.map((r) => [r.id, toRangeLimits(r)]));
+    return values.map((v) => ({
+      ...v,
+      rangeLimits: v.referenceRangeId
+        ? (limitsById.get(v.referenceRangeId) ?? null)
+        : null,
+    }));
+  }
+
+  /**
    * Flattens `findById`'s raw nested tree into the same flat branch/
    * department/order/patient/referredByDoctor/referralPanel/test shape the
    * list endpoint (`findAll` -> `toWorklistRow` + attach* resolvers) already
@@ -3683,9 +3728,8 @@ export class LabReportService {
 
     return {
       ...worklistRow,
-      resultValues: await this.attachAnalyzerNames(
-        tenantId,
-        report.resultValues,
+      resultValues: await this.attachRangeLimits(
+        await this.attachAnalyzerNames(tenantId, report.resultValues),
       ),
       notes: report.notes,
       attachments: report.attachments,
@@ -5209,6 +5253,9 @@ export class LabReportService {
       isDefault: boolean;
       lowerLimit: string | null;
       upperLimit: string | null;
+      /** The range's Critical Min / Critical Max as text (`null` = not set); the screen shows a value beyond one in red. */
+      criticalMin: string | null;
+      criticalMax: string | null;
       referenceDisplay: string | null;
       /** `match`/`unknown`: may be picked automatically. `partial`: the patient's stored age is too coarse to be sure, so it is listed but never picked automatically. */
       ageMatch: 'match' | 'partial' | 'unknown';
@@ -5285,8 +5332,7 @@ export class LabReportService {
       method: r.method,
       unit: r.unit,
       isDefault: r.isDefault,
-      lowerLimit: r.lowerLimit?.toString() ?? null,
-      upperLimit: r.upperLimit?.toString() ?? null,
+      ...toRangeLimits(r),
       referenceDisplay:
         r.displayOfReferenceRange ??
         `${r.lowerLimit?.toString() ?? ''} - ${r.upperLimit?.toString() ?? ''}`.trim(),
@@ -5316,8 +5362,10 @@ export class LabReportService {
    * computed by joining each value's already-resolved `referenceRangeId` back
    * to its numeric `lowerLimit`/`upperLimit` (no re-run of `resolveReferenceRange`'s
    * age/gender/methodology matching — that already happened once, at entry
-   * time). No critical tier (`criticalMin`/`criticalMax` unused) — v1 is
-   * intentionally just Normal/High/Low, by product decision. `flag` is `null`,
+   * time). The `flag` WORD has no critical tier — it is intentionally just
+   * Normal/High/Low, by product decision. Each point also carries `rangeLimits`
+   * (that range's limits plus Critical Min / Critical Max, `null` with no range)
+   * only so the screen can colour a critical reading red. `flag` is `null`,
    * never guessed, whenever there's no matched range or `observed1` isn't a
    * finite number (qualitative results always fall into this case, since they
    * resolve through `LabTestReferenceValue`, which has no numeric bounds at all).
@@ -5359,7 +5407,13 @@ export class LabReportService {
         ? []
         : await this.prisma.labTestReferenceRange.findMany({
             where: { id: { in: rangeIds } },
-            select: { id: true, lowerLimit: true, upperLimit: true },
+            select: {
+              id: true,
+              lowerLimit: true,
+              upperLimit: true,
+              criticalMin: true,
+              criticalMax: true,
+            },
           });
     const rangeById = new Map(ranges.map((r) => [r.id, r]));
 
@@ -5376,6 +5430,9 @@ export class LabReportService {
         unit: v.unit,
         referenceDisplay: v.referenceDisplay,
         flag,
+        // The range's numbers incl. Critical Min / Max, so the chart can colour a critical
+        // reading red (the `flag` word itself stays Low / Normal / High).
+        rangeLimits: range ? toRangeLimits(range) : null,
       };
     });
   }

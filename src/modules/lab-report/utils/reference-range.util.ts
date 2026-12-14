@@ -116,6 +116,48 @@ export function computeTrendFlag(
 }
 
 /**
+ * The numbers of one `LabTestReferenceRange` row the Technician screens colour an observed
+ * value by: its reference limits and its Critical Min / Critical Max (Master Data →
+ * Reference Range). Each is the stored decimal as text (`"0.6"`, `"110"`), or `null` when
+ * that bound is not set — the same text form the range candidates already use for
+ * `lowerLimit`/`upperLimit`, so a decimal is never rounded on its way to the screen.
+ * Read-only display data: the printed report's styling does not use the critical bounds.
+ */
+export interface RangeLimits {
+  lowerLimit: string | null;
+  upperLimit: string | null;
+  criticalMin: string | null;
+  criticalMax: string | null;
+}
+
+/** A stored decimal bound as text, or `null` when it is not set. */
+const boundText = (
+  value: { toString(): string } | null | undefined,
+): string | null =>
+  value === null || value === undefined ? null : value.toString();
+
+/**
+ * Turn a reference range row into the {@link RangeLimits} sent to the Technician screens.
+ * Pure — no DB.
+ *
+ * @param row the range's `lowerLimit`/`upperLimit`/`criticalMin`/`criticalMax` (Prisma decimals or null)
+ * @returns the four bounds as text, each `null` when not set
+ */
+export function toRangeLimits(row: {
+  lowerLimit: { toString(): string } | null;
+  upperLimit: { toString(): string } | null;
+  criticalMin: { toString(): string } | null;
+  criticalMax: { toString(): string } | null;
+}): RangeLimits {
+  return {
+    lowerLimit: boundText(row.lowerLimit),
+    upperLimit: boundText(row.upperLimit),
+    criticalMin: boundText(row.criticalMin),
+    criticalMax: boundText(row.criticalMax),
+  };
+}
+
+/**
  * Whether one observed reading is out of its reference range for report display. True
  * only for a QUANTITATIVE parameter whose reading is a comparable number below the lower
  * limit or above the upper limit of its resolved range (via {@link computeTrendFlag}).

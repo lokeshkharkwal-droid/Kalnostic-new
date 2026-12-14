@@ -610,6 +610,7 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>DELETE /branch-lab-panel-lists/:id</td><td>Business JWT</td><td>soft-delete a panel list + rows/members (blocked for default Walk-in)</td></tr>
   <tr><td>GET /referral-lists/resolve</td><td>Business JWT</td><td>resolve an order's pricing lists from referrals + PT category (priority PANEL→PT_CATEGORY→DOCTOR→INTERNAL→EXTERNAL→Walk-in)</td></tr>
   <tr><td>GET /referral-panels</td><td>Business JWT</td><td>paginated referral panels (search name/panel code, clientType, status, branchId; newest first) — each row also carries <code>hasActiveOrder</code>, <code>labTestList</code>/<code>labPanelList</code>, <code>lastOrderCreatedAt</code> (ISO <code>createdAt</code> of the latest non-deleted order using it, drafts &amp; quotations excluded; <code>null</code> when none) and <code>isB2bLoginEnabled</code> (the panel's B2B login exists and its user can sign in)</td></tr>
+  <tr><td>GET /referral-panels/options</td><td>Business JWT</td><td>lightweight <code>{id, name}</code> options for the Referring Panel selectors (non-deleted, ordered by name; <code>search</code> on name/panel code/contact mobiles; omit <code>page</code> for the full array). Active only by default; <code>includeInactive=true</code> also lists inactive panels. <code>branchId</code> is a strict branch match (no-branch panels excluded). The Order Console Ref. Panel filter sends <code>branchId</code> + <code>includeInactive=true</code></td></tr>
   <tr><td>GET /referral-doctors</td><td>Business JWT</td><td>paginated referral doctors (search name/mobile, departmentId, categoryId, status, branchId; newest first) — each row also carries <code>hasActiveOrder</code>, <code>labTestList</code>/<code>labPanelList</code>, <code>lastOrderCreatedAt</code> (ISO <code>createdAt</code> of the latest non-deleted order using it, drafts &amp; quotations excluded; <code>null</code> when none) and <code>isB2bLoginEnabled</code> (always false: only panels have B2B logins)</td></tr>
   <tr><td>GET /external-referrals</td><td>Business JWT</td><td>paginated external referrals (search name/organisation/mobile/code, status, branchId; newest first) — each row also carries <code>hasActiveOrder</code>, <code>labTestList</code>/<code>labPanelList</code>, <code>lastOrderCreatedAt</code> (ISO <code>createdAt</code> of the latest non-deleted order using it, drafts &amp; quotations excluded; <code>null</code> when none) and <code>isB2bLoginEnabled</code> (always false: only panels have B2B logins)</td></tr>
   <tr><td>GET /internal-referrals</td><td>Business JWT</td><td>paginated internal referrals (search name/mobile, status, branchId; newest first) — each row also carries <code>hasActiveOrder</code>, <code>labTestList</code>/<code>labPanelList</code>, <code>lastOrderCreatedAt</code> (ISO <code>createdAt</code> of the latest non-deleted order using it, drafts &amp; quotations excluded; <code>null</code> when none) and <code>isB2bLoginEnabled</code> (always false: only panels have B2B logins)</td></tr>
@@ -681,6 +682,10 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>POST /invoices/:id/cancel</td><td>Business JWT</td><td>intended <code>billing:manage</code> — cancel with a mandatory reason (blocked once payments exist; number never reused)</td></tr>
   <tr><td>POST /invoices/:id/print</td><td>Business JWT</td><td><code>FIN_INVOICE_LIST</code> — render a <b>B2B</b> invoice as a Referral Invoice PDF (binary <code>application/pdf</code>, not enveloped). Body <code>{ templateId? }</code> (a <code>referral_invoice</code> template; omitted = Configuration default). Answers <b>200</b>, <code>inline; filename="invoice-&lt;invoice number&gt;.pdf"</code>. The tenant logo is fetched server-side (5 s, 2 MB, http(s) only; private hosts skipped in production) and left out if it cannot be loaded. 422 <code>INVOICE_PRINT_BLOCKED_CANCELLED</code> / <code>INVOICE_PRINT_PARTY_NOT_SUPPORTED</code> / <code>INVOICE_PRINT_TEMPLATE_TYPE_MISMATCH</code> / <code>INVOICE_PRINT_TEMPLATE_EMPTY</code> / <code>INVOICE_PRINT_TEMPLATE_INACTIVE</code> / <code>INVOICE_PRINT_ORDERS_MISSING</code> (a source order was deleted). Template tags added: <code>invoice_round_off_formatted</code>, <code>invoice_has_tds</code>.</td></tr>
   <tr><td>GET /finance/payments</td><td>Business JWT</td><td>intended <code>billing:read</code> — consolidated payment ledger (order <code>PaymentDetails</code> + <code>InvoicePayment</code> merged, paginated, newest first); filters: branchId/dateFrom/dateTo/search/mode/type(DIRECT|INVOICE)/status(COMPLETED|CANCELLED|REFUNDED)/referral ids/userId. Status derived (REFUND row → REFUNDED; parent cancelled → CANCELLED)</td></tr>
+  <tr><td>GET /b2b-lab-lists/test-lists</td><td>Business JWT · B2B Referring Panel only · <code>FIN_NAV_LAB_LIST</code></td><td>Finance → Lab List: the Lab Test List assigned to the caller's referral panel (JWT <code>referral_panel_id</code> + active branch, via <code>referral_list_assignments</code> PANEL) — <code>[]</code> or one <code>{ id, name, isDefault, priceType, copyPriceFrom, copyPercentage, itemCount }</code> (itemCount = active, default rows). No Walk-in fallback. Non-B2B session → 403 <code>B2B_LAB_LIST_ACCESS_DENIED</code> (admins included)</td></tr>
+  <tr><td>GET /b2b-lab-lists/panel-lists</td><td>Business JWT · B2B Referring Panel only · <code>FIN_NAV_LAB_LIST</code></td><td>same, for the panel's assigned Lab Panel List</td></tr>
+  <tr><td>GET /b2b-lab-lists/test-lists/:listId/tests</td><td>Business JWT · B2B Referring Panel only · <code>FIN_NAV_LAB_LIST</code></td><td>read-only tests of the assigned list (paginated; <code>search</code> on name/code; active + default rows only). Explicit projection: names, code, aka, dept/category/sub-category, samples, schedule days, MSRP/min/max/original/franchise/list/commission prices, TAT — no clinical snapshot or internal ids. A list that is not the panel's assigned live list → 404 <code>B2B_LAB_LIST_NOT_FOUND</code></td></tr>
+  <tr><td>GET /b2b-lab-lists/panel-lists/:listId/panels</td><td>Business JWT · B2B Referring Panel only · <code>FIN_NAV_LAB_LIST</code></td><td>read-only panels of the assigned list (paginated + search) with the same price/TAT columns, age group, gender and <code>memberTests</code> (names, panel order); 404 as above</td></tr>
   <tr><td>GET /finance/payments/summary</td><td>Business JWT</td><td>intended <code>billing:read</code> — KPI totals (cash/upi/bankTransfer/debitCard/creditCard + cancelled/refunded count+amount) over the same filters, ignoring mode/status; wallet/privilege/loyalty excluded</td></tr>
   <tr><td>POST /finance/settlements</td><td>Business JWT</td><td>intended <code>billing:manage</code> — create a settlement from selected Collection-report PAYMENT records (each collection row = one collected payment; server re-derives party + money from <code>sourcePaymentIds</code>; basis = each payment's REMAINING collected amount, so partial re-settlement across multiple settlements is allowed until fully settled; same-party enforced; enters PENDING_APPROVAL, proposed approvedAmount = remaining, capped at it)</td></tr>
   <tr><td>GET /finance/settlements</td><td>Business JWT</td><td>intended <code>billing:read</code> — list settlements (branch-scoped; filters: search/settlementType/status/partyId/date range)</td></tr>
@@ -1722,6 +1727,7 @@ tests never appear regardless of status.</div>
   <p class="lbl">200 response (DEFAULT view)</p>
   <pre>{ "success": true, "data": [
   { "id":"…","testName":"Complete Blood Count","testCode":"CBC",
+    "aka":"Full Blood Count, Haemogram",
     "departmentName":"Haematology","priceMsrp":700,
     "tatMaxValue":24,"tatMaxUnit":"HOURS",
     "defaultSample":{ "id":"…","containerType":"EDTA_TUBE_PURPLE_TOP", … },
@@ -3772,6 +3778,29 @@ length of the matching notes list.</p>
   case or surrounding spaces are one option). Query: <code>search</code> (name contains, case-insensitive), <code>page</code>,
   <code>limit</code>. Returns <code>{ data: [{ id, name }], total, page, limit }</code>; <code>id</code> is the name itself, to send as
   <code>externalCenterName</code>. Bruno: request 39.</p>
+</div>
+
+<div class="ep" id="technician-observed-colour-limits">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id · /lab-reports/:id/reference-range/candidates · /lab-reports/:id/trend</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Range numbers for colouring an Observed value (Test Entry / Patient Entry grid, Report View, Trend Report). Each
+  bound is the range's stored decimal as TEXT (<code>"0.6"</code>, <code>"400.5"</code>), <code>null</code> when not set:</p>
+  <ul>
+    <li><code>GET /lab-reports/:id/reference-range/candidates</code>: every candidate also has <code>criticalMin</code> /
+    <code>criticalMax</code> (the range's Critical Min / Critical Max, Master Data → Reference Range) next to
+    <code>lowerLimit</code> / <code>upperLimit</code>. Bruno: request 06.</li>
+    <li><code>GET /lab-reports/:id</code>: every <code>resultValues[]</code> entry has
+    <code>rangeLimits: { lowerLimit, upperLimit, criticalMin, criticalMax } | null</code>, the range it was saved with
+    (<code>referenceRangeId</code>, read by id even if that range was deleted since). <code>null</code> with no range, or for a
+    Semi-Quantitative / Qualitative reference value. Bruno: request 03.</li>
+    <li><code>GET /lab-reports/:id/trend?resultParamId=</code>: every point has the same <code>rangeLimits</code>. Its
+    <code>flag</code> word is unchanged (<code>Low</code> / <code>Normal</code> / <code>High</code> / <code>null</code>, no critical
+    tier). Bruno: request 40.</li>
+  </ul>
+  <p>Screen rule: below <code>criticalMin</code> or above <code>criticalMax</code> = red (always wins); otherwise above the range =
+  amber, below or within = blue. Strict comparisons (a value exactly on a limit is not beyond it). Blank or non-numeric readings,
+  and values with no range, are not coloured. The printed report does NOT use the critical bounds: it keeps the
+  parameter's Abnormal Flag Logic.</p>
 </div>
 
 <h2 id="accession-settings">Accession — Module Settings</h2>

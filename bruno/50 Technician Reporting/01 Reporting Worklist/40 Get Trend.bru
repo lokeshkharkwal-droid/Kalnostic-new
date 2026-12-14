@@ -1,0 +1,53 @@
+meta {
+  name: 40 Get Trend
+  type: http
+  seq: 40
+}
+
+get {
+  url: {{baseUrl}}/lab-reports/{{labReportId}}/trend?resultParamId={{resultParamId}}
+  body: none
+  auth: bearer
+}
+
+params:query {
+  resultParamId: {{resultParamId}}
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Trend Report (LABORATORY.docx §5.10): this report's patient's full history of
+  observed values for ONE result parameter, oldest first (including this
+  report's own value). Permission `lab_operations:reporting__view_trend_report`.
+
+  Query: `resultParamId` (UUID, required) — the `LabTestResultParam.id` to trend.
+
+  Returns an array:
+  ```
+  [
+    {
+      labReportId, date, observed1, observed2, unit, referenceDisplay,
+      flag,          // "Low" | "Normal" | "High" | null
+      rangeLimits    // { lowerLimit, upperLimit, criticalMin, criticalMax } | null
+    }
+  ]
+  ```
+
+  `flag` classifies `observed1` only, against the numeric `lowerLimit` /
+  `upperLimit` of the range the value was saved with. It is `null` when the value
+  has no range or `observed1` is not a plain number. The word has no critical
+  tier: a critical reading is still "Low" / "High".
+
+  `rangeLimits` holds that range's numbers, each the stored decimal as TEXT or
+  `null` when not set, including its Critical Min / Critical Max. It is `null`
+  when the value has no range. The screen uses it to colour each reading:
+  beyond a critical bound = red (always wins); otherwise above the range =
+  amber, below or within = blue. Strict comparisons: a value exactly on a limit
+  is not beyond it.
+
+  404 `LAB_REPORT_NOT_FOUND` if the report is missing / other-tenant /
+  other-branch. 400 if `resultParamId` is not a UUID.
+}
