@@ -1,0 +1,40 @@
+meta {
+  name: Registration Report Summary By User
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/registration-reports/billing/summary/by-user
+  body: none
+  auth: bearer
+}
+
+params:query {
+  ~dateFrom: 2026-12-01
+  ~dateTo: 2026-12-14
+  ~search: john
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The Userwise summary panel: **one row — the caller** — with the same totals as
+  the report's summary (metric cards), or `[]` when the caller has no records.
+
+  ```json
+  [
+    {
+      "userId": "<person id>", "userName": "Anita Sharma", "orderCount": 12,
+      "gross": 0, "discount": 0, "net": 0, "paid": 0, "due": 0, "tds": 0,
+      "cash": 0, "upi": 0, "bankTransfer": 0, "debitCard": 0, "creditCard": 0,
+      "refundAmount": 0, "cancelAmount": 0
+    }
+  ]
+  ```
+
+  `orderCount` counts orders (on `collection`, the orders the caller's receipts
+  belong to). Not paginated.
+}

@@ -776,6 +776,10 @@ export const PERMISSION_KEYS = {
     'registration:appointments__add_phlebotomist_configuration',
   REG_UPDATE_PHLEBOTOMIST_CONFIG:
     'registration:appointments__update_phlebotomist_configuration',
+  //    Registration › Reports (Billing / Collection / Outstanding / Refund /
+  //    Cancel, Userwise only): the caller's OWN records at the active branch.
+  //    Guards every `/registration-reports/*` route.
+  REG_REPORTS_VIEW_USERS: 'registration:reports__view_reports_of_users',
 
   // ── Accession — In-House sample lifecycle (route-guarded 1:1) ──
   ACC_IH_COLLECT: 'accession:in_house_order__collect_the_sample',
