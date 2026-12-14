@@ -11,6 +11,7 @@ import {
 import { B2B_BASELINE_PERMISSION_KEYS } from '../../modules/permissions/constants/module-permissions.constant';
 import { AccessionController } from '../../modules/accession/accession.controller';
 import { AuthController } from '../../modules/auth/auth.controller';
+import { B2bLabListController } from '../../modules/b2b-lab-list/b2b-lab-list.controller';
 import { BranchController } from '../../modules/branch/branch.controller';
 import { ModulesController } from '../../modules/branch-catalogue/modules.controller';
 import { FinancePaymentsController } from '../../modules/finance-payments/finance-payments.controller';
@@ -75,6 +76,7 @@ describe('B2B-reachable write routes — audit', () => {
   const controllers = [
     AccessionController,
     AuthController,
+    B2bLabListController,
     BranchController,
     ModulesController,
     FinancePaymentsController,

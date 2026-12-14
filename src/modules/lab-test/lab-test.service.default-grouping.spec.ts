@@ -15,6 +15,9 @@ describe('LabTestService — one Default per analyzer + method + unit + gender +
   const service = new LabTestService(
     {} as unknown as PrismaService,
     {} as unknown as MasterDataService,
+    {} as never,
+    {} as never,
+    {} as never,
   );
   const priv = service as unknown as {
     assertParam: (p: unknown) => void;

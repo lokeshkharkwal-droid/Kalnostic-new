@@ -87,7 +87,13 @@ describe('LabTestService.importXlsx — Sample Name', () => {
     const masterData = {
       findById: jest.fn(() => Promise.resolve({ id: 'md1', branchId: null })),
     };
-    service = new LabTestService(prisma as never, masterData as never);
+    service = new LabTestService(
+      prisma as never,
+      masterData as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
     const internals = service as unknown as Internals;
     jest.spyOn(internals, 'namesToIds').mockResolvedValue(new Map());
     jest.spyOn(internals, 'assertCatalogueRefs').mockResolvedValue(undefined);

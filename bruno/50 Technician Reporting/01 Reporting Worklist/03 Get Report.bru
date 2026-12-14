@@ -45,6 +45,17 @@ docs {
   parameters whose Note the technician wrote for THIS report (rich-text HTML, may be empty = "no note on this report",
   saved with `PATCH .../parameter-note/:resultParamId`); a parameter with no entry shows its configured Note.
 
+  Each `resultValues[]` entry also carries `rangeLimits`: the numbers of the
+  range the value was saved with (`referenceRangeId`) —
+  `{ lowerLimit, upperLimit, criticalMin, criticalMax }`, each the stored
+  decimal as TEXT or `null` when not set. `rangeLimits` itself is `null` when
+  the value has no range, or its range is a Semi-Quantitative / Qualitative
+  reference VALUE (no numeric bounds). The range is read by id, including a
+  range deleted since (the value keeps the range it was entered against). The
+  Test Entry grid and Report View colour the value by it (critical = red,
+  above = amber, below / within = blue). Print does not use the critical
+  bounds.
+
   404 `LAB_REPORT_NOT_FOUND` if missing/other-tenant/other-branch.
 
   **TAT after a transfer (Phase 2).** The limit (Max TAT, processing window, schedule) comes from the entry the holding

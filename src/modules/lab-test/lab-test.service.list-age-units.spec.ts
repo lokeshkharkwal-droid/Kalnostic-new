@@ -18,6 +18,9 @@ describe('LabTestService list views — age units', () => {
   const service = new LabTestService(
     prisma as unknown as PrismaService,
     {} as MasterDataService,
+    {} as never,
+    {} as never,
+    {} as never,
   );
   const project = (view: LabTestListView) =>
     (

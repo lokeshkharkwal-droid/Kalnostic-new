@@ -1,0 +1,40 @@
+meta {
+  name: Assigned Lab Panel Lists
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/b2b-lab-lists/panel-lists
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().data;
+  if (Array.isArray(data) && data[0] && data[0].id) bru.setEnvVar("b2bLabPanelListId", data[0].id);
+}
+
+docs {
+  # Assigned Lab Panel Lists — GET /b2b-lab-lists/panel-lists
+
+  Same as **Assigned Lab Test Lists**, for the panel's Lab Panel List.
+  `itemCount` = active, default (orderable) panels in the list.
+
+  ```json
+  {
+    "success": true,
+    "data": [
+      { "id": "<uuid>", "name": "Corporate Panels", "isDefault": false,
+        "priceType": "CUSTOMIZED", "copyPriceFrom": null, "copyPercentage": null,
+        "itemCount": 4 }
+    ]
+  }
+  ```
+
+  **Errors:** as Assigned Lab Test Lists.
+}

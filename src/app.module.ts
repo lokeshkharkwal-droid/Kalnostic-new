@@ -96,6 +96,7 @@ import { PermissionsModule } from './modules/permissions/permissions.module';
 import { InvoiceModule } from './modules/invoice/invoice.module';
 import { SettlementModule } from './modules/settlement/settlement.module';
 import { FinancePaymentsModule } from './modules/finance-payments/finance-payments.module';
+import { B2bLabListModule } from './modules/b2b-lab-list/b2b-lab-list.module';
 import { CommunicationModule } from './modules/communication/communication.module';
 import { MessagingReportModule } from './modules/messaging-report/messaging-report.module';
 import { EmiModule } from './modules/emi/emi.module';
@@ -205,6 +206,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     UserPreferenceModule,
     PaymentDetailsModule,
     FinancePaymentsModule,
+    B2bLabListModule,
     CommunicationModule,
     MessagingReportModule,
     BillingSettingsModule,

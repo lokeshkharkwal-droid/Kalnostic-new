@@ -47,6 +47,9 @@ function build(existing: Array<Fields> = []) {
   const service = new LabTestService(
     {} as unknown as PrismaService,
     {} as unknown as MasterDataService,
+    {} as never,
+    {} as never,
+    {} as never,
   );
   const priv = service as unknown as {
     upsertParamsByCode: (...a: unknown[]) => Promise<void>;

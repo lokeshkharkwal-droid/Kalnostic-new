@@ -1,0 +1,50 @@
+meta {
+  name: Lab Panel List Panels
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/b2b-lab-lists/panel-lists/{{b2bLabPanelListId}}/panels?page=1&limit=20
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 20
+  ~search: lipid
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  # Lab Panel List Panels — GET /b2b-lab-lists/panel-lists/:listId/panels
+
+  The panels of the caller's assigned Lab Panel List, read-only. Run **Assigned
+  Lab Panel Lists** first to set `{{b2bLabPanelListId}}`.
+
+  **Query:** `page`, `limit` (1–100), `search` (panel name / code).
+
+  Orderable rows only (active + each group's default), sorted by panel name:
+
+  ```json
+  {
+    "id": "<branch_lab_panels uuid>",
+    "panelName": "Lipid Profile", "panelCode": "LIP01",
+    "departmentName": "Biochemistry", "categoryName": null,
+    "sampleSummary": "Serum",
+    "applicableAgeGroup": "ALL", "applicableGender": "ALL",
+    "priceMsrp": 900, "priceMinimum": 700, "priceMaximum": 1000,
+    "priceOriginal": 850, "franchisePrice": 750,
+    "listPrice": 800, "commissionPrice": null,
+    "tatMinValue": null, "tatMinUnit": null, "tatMaxValue": 24, "tatMaxUnit": "HOURS",
+    "memberTests": ["Total Cholesterol", "HDL", "LDL"]   // panel order
+  }
+  ```
+
+  **Errors:** 404 `B2B_LAB_LIST_NOT_FOUND` when `:listId` is not the panel's
+  assigned (live) Lab Panel List; 403 as above.
+}
