@@ -1,0 +1,42 @@
+meta {
+  name: 86 Registration Reports
+  seq: 86
+}
+
+docs {
+  # Registration › Reports
+
+  The five Registration reports (`/registration/reports/{billing,collection,outstanding,refund,cancel}`)
+  are the Finance › Reports **Userwise** view of the caller's **own** records at the
+  caller's **active branch**. The figures come from the same `OrderService` report
+  methods as Finance (`/orders/<report>-records|summary|summary/by-user`); only the
+  scope differs, and the server enforces it:
+
+  | Report | "Own" record = the caller is the … | Column |
+  |---|---|---|
+  | `billing` | order creator (`orders.created_by`) | Order Created By |
+  | `outstanding` | order creator | Order Created By |
+  | `collection` | payment collector, per receipt (`payment_details.collected_by`, else the order creator) | Collected By |
+  | `refund` | collector of the latest REFUND entry, else the order's last editor | Refunded By |
+  | `cancel` | the order's last editor (`orders.updated_by`) | Cancelled By |
+
+  - **Person** = JWT `person_id`. **Branch** = JWT active profile's branch; a
+    tenant-level profile (no branch) gets `400 ACTIVE_BRANCH_REQUIRED`.
+  - Any `branchId`, `userId`, `status` or `statuses` the client sends is **ignored**
+    (overwritten). Statuses are what Finance sends: `ORDER,APPOINTMENT,CANCELLED`
+    (`cancel`: `CANCELLED`). The tab is always Userwise: a Finance `dimension`
+    query param is accepted on `summary` / `records` but ignored.
+  - Collection: records are one row per receipt the caller collected (money
+    prorated like Finance); the cards / by-user row total the caller's share of each
+    order (paid + payment modes = their receipts; gross/discount/net/TDS/due
+    prorated by that share — identical to Finance when every receipt is theirs).
+  - Permission: `registration:reports__view_reports_of_users` (on by default for
+    roles holding the Registration module). No finance permission is needed.
+  - `:report` must be one of the five values, else `400`.
+
+  Same filters as Finance: `dateFrom`/`dateTo`, `search`, `referralPanelId`,
+  `referredByDoctorId`, `externalReferralId`, `internalReferralId`, `departmentId`,
+  `categoryId`, `subCategoryId`, `branchLabTestId`, `branchLabPanelId`,
+  `paymentMode`, `isBillGenerated`, `isUrgent`, `isHomeVisit`, `isOutsource`,
+  `page`/`limit` (records, `limit` ≤ 100).
+}
