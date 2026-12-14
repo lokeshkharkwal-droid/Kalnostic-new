@@ -6,6 +6,7 @@ import {
 import { LabReportService } from './lab-report.service';
 import {
   AbnormalStyleChangeNotAllowedException,
+  InvalidReferenceRangeException,
   InvalidResultParamException,
   LabReportValueChangedException,
 } from './exceptions/lab-report.exceptions';
@@ -129,6 +130,8 @@ function build(stored: StoredRow[] = [], ranges: RangeRow[] = []) {
     },
     // Rows already saved, read before the transaction (only to let an unchanged saved style through).
     labReportResultValue: { findMany: jest.fn().mockResolvedValue([]) },
+    // Reads which parameter a sent range id belongs to (nothing found = nothing to refuse).
+    labTestReferenceRange: { findMany: jest.fn().mockResolvedValue([]) },
     withTenant: jest.fn((_t: string, fn: (t: typeof tx) => unknown) => fn(tx)),
   };
   const deps = Array(11).fill(undefined) as unknown[];
@@ -394,6 +397,40 @@ describe('upsertResultValues — ordinary saves are unchanged', () => {
       ]),
     ).rejects.toBeInstanceOf(InvalidResultParamException);
     expect(m.prisma.withTenant).not.toHaveBeenCalled();
+  });
+
+  it('refuses a reference range that belongs to another parameter and writes nothing', async () => {
+    const m = build();
+    m.prisma.labTestReferenceRange.findMany.mockResolvedValue([
+      { id: 'range-of-p2', paramId: P2 },
+    ]);
+    await expect(
+      save(m, [
+        {
+          resultParamId: P1,
+          observed1: '100',
+          referenceRangeId: 'range-of-p2',
+        },
+      ]),
+    ).rejects.toBeInstanceOf(InvalidReferenceRangeException);
+    expect(m.prisma.withTenant).not.toHaveBeenCalled();
+  });
+
+  it("accepts the parameter's own range, and a range id that no longer exists in the table (replaced in Master Data)", async () => {
+    const m = build();
+    m.prisma.labTestReferenceRange.findMany.mockResolvedValue([
+      { id: 'range-of-p1', paramId: P1 },
+    ]);
+    await expect(
+      save(m, [
+        {
+          resultParamId: P1,
+          observed1: '100',
+          referenceRangeId: 'range-of-p1',
+        },
+        { resultParamId: P2, observed1: '5', referenceRangeId: 'gone-range' },
+      ]),
+    ).resolves.toBeDefined();
   });
 
   it('recomputes calculated values after the save as before', async () => {

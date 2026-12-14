@@ -45,6 +45,12 @@ docs {
   parameters whose Note the technician wrote for THIS report (rich-text HTML, may be empty = "no note on this report",
   saved with `PATCH .../parameter-note/:resultParamId`); a parameter with no entry shows its configured Note.
 
+  On a FINISHED report (Result Done, Approved or Published) `resultParams[]` also lists, with `isRemoved: true`, any
+  parameter that was removed from the test (or whose test was deleted) after the report was finished but that still has
+  a saved result on THIS report, in Master Data order, so the screen shows the same result the printout shows. Only
+  parameters of this report's own test with a saved result on this report are added. Reports still being worked on
+  list live parameters only (entry, save and submit need them).
+
   404 `LAB_REPORT_NOT_FOUND` if missing/other-tenant/other-branch.
 
   **TAT after a transfer (Phase 2).** The limit (Max TAT, processing window, schedule) comes from the entry the holding

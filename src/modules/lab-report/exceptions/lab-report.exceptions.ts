@@ -505,6 +505,26 @@ export class InvalidResultParamException extends KaltrosException {
   }
 }
 
+/**
+ * 422 — `PATCH .../:id/results` was sent a `referenceRangeId` that belongs to a DIFFERENT result
+ * parameter than the value it is saved with. Reports (Trend Report, printout) flag a result
+ * against the range saved with it, so another parameter's range would give a wrong Low/High.
+ */
+export class InvalidReferenceRangeException extends KaltrosException {
+  constructor(
+    labReportId: string,
+    resultParamId: string,
+    referenceRangeId: string,
+  ) {
+    super(
+      'INVALID_REFERENCE_RANGE',
+      'One of the submitted reference ranges does not belong to its parameter',
+      { labReportId, resultParamId, referenceRangeId },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
 /** 404 — a worklist entry (Re-Run/Critical Alert/Out of Range/Delta Check/Scheduled Test) was not found. */
 export class WorklistEntryNotFoundException extends KaltrosException {
   constructor(worklist: string, id: string) {

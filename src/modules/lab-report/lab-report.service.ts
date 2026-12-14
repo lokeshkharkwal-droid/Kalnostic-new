@@ -162,6 +162,7 @@ import {
   ProvisionalReportNotAllowedException,
   LabReportValueChangedException,
   LabTestCatalogueMissingException,
+  InvalidReferenceRangeException,
   InvalidResultParamException,
   LabReportAlreadyLockedException,
   LabReportNotLockedException,
@@ -430,6 +431,29 @@ function flagChoiceData(value: {
         : null,
   };
 }
+
+const RESULT_PARAM_SELECT = {
+  id: true,
+  parameterName: true,
+  parameterCode: true,
+  resultType: true,
+  reportingUnit: true,
+  method: true,
+  sortOrder: true,
+  createdAt: true,
+  parameterType: true,
+  calculationFormula: true,
+  decimalPlaces: true,
+  resultSuggestions: true,
+  defaultValue: true,
+  groupName: true,
+  overallResultGroups: true,
+  // The parameter's Abnormal Flag Logic (v1.3): the Technician's Highlight dropdown starts on it.
+  abnormalFlagLogic: true,
+  // The configured Note: the default the Notes icon shows (and prints) until
+  // the technician writes their own for this report.
+  notes: true,
+} satisfies Prisma.LabTestResultParamSelect;
 
 @Injectable()
 export class LabReportService {
@@ -3524,8 +3548,50 @@ export class LabReportService {
       contentSections,
       overallResults,
       parameterNotes,
-      resultParams,
+      resultParams: await this.withRemovedResultParams(report, resultParams),
     };
+  }
+
+  /**
+   * A FINISHED report is shown from what was saved and frozen when it was validated (the printout
+   * already is), so a parameter removed from the test since then (or the whole test deleted) must
+   * still show its saved result on screen. Adds the soft-deleted parameters of this report's OWN test
+   * that have a saved result on THIS report, each marked `isRemoved`, in Master Data order. Costs one
+   * query, and only when a saved result has no live parameter. Reports still being worked on keep the
+   * live list, because entry, save and submit rules need live parameters.
+   */
+  private async withRemovedResultParams(
+    report: {
+      tenantId: string;
+      status: LabReportStatus;
+      labTestId: string | null;
+      resultValues: Array<{ resultParamId: string }>;
+    },
+    live: LabReportResultParam[],
+  ): Promise<LabReportResultParam[]> {
+    if (!report.labTestId || !isReportPrintable(report.status)) return live;
+    const liveIds = new Set(live.map((p) => p.id));
+    const missing = [
+      ...new Set(report.resultValues.map((v) => v.resultParamId)),
+    ].filter((id) => !liveIds.has(id));
+    if (missing.length === 0) return live;
+    const removed = await this.prisma.labTestResultParam.findMany({
+      where: {
+        id: { in: missing },
+        labTestId: report.labTestId,
+        tenantId: report.tenantId,
+        deletedAt: { not: null },
+      },
+      select: RESULT_PARAM_SELECT,
+    });
+    // Defensive: a parameter already in the live list is never listed a second time.
+    const extra = removed.filter((p) => !liveIds.has(p.id));
+    if (extra.length === 0) return live;
+    return [...live, ...extra.map((p) => ({ ...p, isRemoved: true }))].sort(
+      (a, b) =>
+        a.sortOrder - b.sortOrder ||
+        a.createdAt.getTime() - b.createdAt.getTime(),
+    );
   }
 
   /**
@@ -4192,28 +4258,7 @@ export class LabReportService {
   ): Promise<LabReportResultParam[]> {
     return this.prisma.labTestResultParam.findMany({
       where: { labTestId, deletedAt: null },
-      select: {
-        id: true,
-        parameterName: true,
-        parameterCode: true,
-        resultType: true,
-        reportingUnit: true,
-        method: true,
-        sortOrder: true,
-        createdAt: true,
-        parameterType: true,
-        calculationFormula: true,
-        decimalPlaces: true,
-        resultSuggestions: true,
-        defaultValue: true,
-        groupName: true,
-        overallResultGroups: true,
-        // The parameter's Abnormal Flag Logic (v1.3): the Technician's Highlight dropdown starts on it.
-        abnormalFlagLogic: true,
-        // The configured Note: the default the Notes icon shows (and prints) until
-        // the technician writes their own for this report.
-        notes: true,
-      },
+      select: RESULT_PARAM_SELECT,
       // Test Entry must list parameters in the SAME order the admin configured
       // them in Master Data's "Add Result" section — i.e. the catalogue's
       // `sortOrder` (persisted from that grid's row order, and also what the
@@ -4528,6 +4573,38 @@ export class LabReportService {
     for (const value of dto.values) {
       if (!validParamIds.has(value.resultParamId)) {
         throw new InvalidResultParamException(id, value.resultParamId);
+      }
+    }
+
+    // A saved reference range must be one of THAT parameter's own ranges: the Trend Report and the
+    // printout flag a result against the range saved with it, so another parameter's range (a stray
+    // or tampered id) would show a wrong Low/High. Only a range that exists and belongs to a
+    // different parameter is refused (a range replaced in Master Data since the screen loaded is
+    // only soft-deleted and still passes). No query when no range id is sent.
+    const sentRangeIds = [
+      ...new Set(
+        dto.values
+          .map((v) => v.referenceRangeId?.trim())
+          .filter((rangeId): rangeId is string => !!rangeId),
+      ),
+    ];
+    if (sentRangeIds.length > 0) {
+      const sentRanges = await this.prisma.labTestReferenceRange.findMany({
+        where: { id: { in: sentRangeIds } },
+        select: { id: true, paramId: true },
+      });
+      const paramOfRange = new Map(sentRanges.map((r) => [r.id, r.paramId]));
+      for (const value of dto.values) {
+        const rangeId = value.referenceRangeId?.trim();
+        if (!rangeId) continue;
+        const owner = paramOfRange.get(rangeId);
+        if (owner !== undefined && owner !== value.resultParamId) {
+          throw new InvalidReferenceRangeException(
+            id,
+            value.resultParamId,
+            rangeId,
+          );
+        }
       }
     }
 

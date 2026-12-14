@@ -1,0 +1,32 @@
+meta {
+  name: 40 Trend Report Template
+  type: http
+  seq: 40
+}
+
+get {
+  url: {{baseUrl}}/lab-reports/{{labReportId}}/trend-report/template
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Trend Report on Test Entry, part 1: the table rows. Needs "View trend report". The report must be
+  Approved or Published (the Trend icon is hidden in every other status).
+
+  Returns `{ reportId, testName, patient: { name, uhid }, timezone, parameters }`. `timezone` is the lab's
+  IANA time zone: show every date on that clock. Each parameter: `{ resultParamId, name, code, groupName,
+  resultType, unit, isNumeric, isRemoved }` in Master Data order. `isNumeric` is true only for QUANTITATIVE (the only
+  kind that gets a chart and a system flag). `isRemoved` is true for a parameter that was removed from the test (or
+  whose whole test was deleted) but that this patient still has saved results for in this history: its old results
+  stay visible (a removed parameter with no result for this patient is not listed). The test name is still returned
+  when the test was deleted. No results and no reference ranges here.
+
+  Errors: 404 `LAB_REPORT_NOT_FOUND` (not in your branch, or another panel's report for a B2B session),
+  409 `TREND_REPORT_NOT_AVAILABLE` (not Approved or Published), 409 `TREND_REPORT_NO_TEST` (report is not
+  linked to a catalogue test), 403 without the permission, 422 `ACTIVE_BRANCH_REQUIRED`.
+}

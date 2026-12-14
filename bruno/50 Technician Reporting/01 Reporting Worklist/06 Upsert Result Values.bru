@@ -44,6 +44,11 @@ docs {
   A formula that can't be computed yet (blank/non-numeric input, division by
   zero) blanks that slot rather than failing the save.
 
+  **Reference range check.** A `referenceRangeId` must be one of THAT parameter's own ranges. A range that
+  exists but belongs to another parameter is refused with 422 `INVALID_REFERENCE_RANGE` and nothing is written
+  (reports flag a result against the range saved with it). A range replaced in Master Data since the screen
+  loaded (soft-deleted) is still accepted.
+
   **Analyzer (machine) values.** A value an analyzer filled (`source = ADAPTER`,
   `enteredBy` = the analyzer's id) ALWAYS stays the analyzer's record: a Save never
   changes its source, analyzer id or the time the analyzer sent it, whoever edits it.

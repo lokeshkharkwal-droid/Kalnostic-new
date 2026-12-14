@@ -195,6 +195,12 @@ export interface LabReportResultParam {
    * technician's own text for this report (`LabReportParameterNote`) replaces it
    * on this report. Never written from the technician screen. */
   notes: string | null;
+  /**
+   * Set (true) only on a FINISHED report's detail, for a parameter that was removed from the test (or
+   * whose test was deleted) after the report was finished but that still has a saved result on this
+   * report. It lets the screen show that result like the printout does. Absent otherwise.
+   */
+  isRemoved?: boolean;
 }
 
 /** Full detail response: the report plus its (possibly all-null) content
