@@ -3506,6 +3506,10 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   before this feature and not yet backfilled) prints with the live rules and logs a warning;
   <code>pnpm backfill:print-snapshots</code> (dry run by default, <code>-- --apply</code> to write) freezes those once, with
   the rules they printed with before.</p>
+  <p><b>Resubmit reopens for correction.</b> <code>POST /lab-reports/:id/resubmit</code> moves a Result Rejected or Error
+  Reported report to <b>Saved</b> (not Validation Pending), so its values, Overall Result and notes can be corrected; the normal
+  <code>POST /lab-reports/:id/submit</code> then sends it to Validation Pending. The status is re-checked under the row lock
+  (<span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span> if it changed) and any frozen print is dropped.</p>
   <p>Picking a Highlight style other than the parameter's own (Bold and Red when the parameter has no style) needs the
   <b>Change abnormal style</b> permission (<code>lab_operations:reporting__change_abnormal_style</code>, granted by default
   to every role that has the Reporting (lab_operations) module); re-saving a style already saved on that row does not. Without the permission →

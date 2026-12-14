@@ -762,6 +762,8 @@ export const LAB_REPORT_ALLOWED_FROM = {
   // PROVISIONAL included (CR-04 decision B5): Reject from Validation Pending and Provisional only.
   // Result Done keeps today's rule (no Reject), see LABORATORY.docx §2.2 / decision B5-r.
   reject: ['VALIDATION_PENDING', 'PROVISIONAL'],
+  // Resubmit reopens a rejected / error-reported result for correction: it lands in SAVED (values editable
+  // again), and the technician's normal Submit then sends it to Validation Pending.
   resubmit: ['RESULT_REJECTED', 'ERROR_REPORTED'],
   // PROVISIONAL included (CR-04, doc section 14): Approve from Provisional makes the FINAL report.
   approve: ['RESULT_DONE', 'PROVISIONAL'],
