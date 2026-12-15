@@ -1,4 +1,10 @@
-import { AbnormalFlag, ResultFlagOption, ResultType } from '@prisma/client';
+import {
+  AbnormalFlag,
+  LabReportFreezeSource,
+  ParameterType,
+  ResultFlagOption,
+  ResultType,
+} from '@prisma/client';
 import {
   PRINT_SNAPSHOT_VERSION,
   buildResultPrintSnapshot,
@@ -128,5 +134,101 @@ describe('parseResultPrintSnapshot', () => {
   it('keeps only the known fields (an extra key is dropped)', () => {
     const s = parseResultPrintSnapshot({ ...good, evil: '<script>' });
     expect(s).not.toHaveProperty('evil');
+  });
+});
+
+/**
+ * W2: version 1 grew four OPTIONAL fields (src, at, code, ptype). The version number stays 1 so an application
+ * version that does not know them keeps reading new snapshots, and new code keeps reading old ones.
+ */
+describe('snapshot metadata (W2) and version 1 compatibility', () => {
+  const at = new Date('2026-12-15T06:30:00.000Z');
+  const withMeta = () =>
+    buildResultPrintSnapshot(
+      param({ parameterCode: 'GLU', parameterType: ParameterType.CALCULATED }),
+      val(),
+      RANGE,
+      { src: LabReportFreezeSource.VALIDATE, at },
+    );
+  /** A snapshot written BEFORE W2: exactly the version 1 fields, nothing else. */
+  const oldShape = () => {
+    const { src, at: _at, code, ptype, ...rest } = withMeta();
+    void src;
+    void _at;
+    void code;
+    void ptype;
+    return rest;
+  };
+
+  it('writes version 1 with the source, the time, the parameter code and the parameter type', () => {
+    expect(withMeta()).toMatchObject({
+      v: 1,
+      src: LabReportFreezeSource.VALIDATE,
+      at: '2026-12-15T06:30:00.000Z',
+      code: 'GLU',
+      ptype: ParameterType.CALCULATED,
+    });
+    expect(PRINT_SNAPSHOT_VERSION).toBe(1);
+  });
+
+  it('a snapshot built without provenance or code carries none of the new fields (old callers are unchanged)', () => {
+    const s = buildResultPrintSnapshot(param(), val(), RANGE);
+    for (const key of ['src', 'at', 'code', 'ptype']) {
+      expect(s).not.toHaveProperty(key);
+    }
+  });
+
+  it('an old-shape snapshot (no new fields) still parses, with the new fields simply absent', () => {
+    const s = parseResultPrintSnapshot(oldShape());
+    expect(s).not.toBeNull();
+    expect(s).toMatchObject({ v: 1, name: 'Glucose', group: 'Chemistry' });
+    for (const key of ['src', 'at', 'code', 'ptype']) {
+      expect(s).not.toHaveProperty(key);
+    }
+  });
+
+  it('a new snapshot round-trips through JSON with its metadata', () => {
+    expect(
+      parseResultPrintSnapshot(JSON.parse(JSON.stringify(withMeta()))),
+    ).toEqual(withMeta());
+  });
+
+  it('what an OLDER application version reads is unchanged: every old field is present with the same value', () => {
+    // An old reader rebuilds from the version 1 fields only. Prove that all of them are still there and equal.
+    const fresh = withMeta() as unknown as Record<string, unknown>;
+    const old = oldShape() as unknown as Record<string, unknown>;
+    for (const key of Object.keys(old)) {
+      expect(fresh[key]).toEqual(old[key]);
+    }
+  });
+
+  it('an unrecognised metadata value is dropped, never makes the snapshot invalid (the print must not break)', () => {
+    const s = parseResultPrintSnapshot({
+      ...withMeta(),
+      src: 'SOMETHING_NEW',
+      at: 'not a date',
+      code: 5,
+      ptype: 'MAGIC',
+    });
+    expect(s).not.toBeNull();
+    for (const key of ['src', 'at', 'code', 'ptype']) {
+      expect(s).not.toHaveProperty(key);
+    }
+  });
+
+  it('a valid source from the other writer is kept', () => {
+    const s = parseResultPrintSnapshot({
+      ...withMeta(),
+      src: LabReportFreezeSource.RELEASE_PROVISIONAL,
+    });
+    expect(s?.src).toBe(LabReportFreezeSource.RELEASE_PROVISIONAL);
+  });
+
+  it('a snapshot with no source is read as "origin unknown": nothing claims it is genuine', () => {
+    expect(parseResultPrintSnapshot(oldShape())?.src).toBeUndefined();
+  });
+
+  it('another version is still refused, metadata or not (no incompatible version is introduced)', () => {
+    expect(parseResultPrintSnapshot({ ...withMeta(), v: 2 })).toBeNull();
   });
 });

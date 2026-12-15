@@ -58,4 +58,6 @@ docs {
   (`NONE | PARTIALLY_REFUNDED | FULLY_REFUNDED`) is also updated, so the billing /
   refund lists fold the refund state into the Status label ("Refunded" /
   "Partially Refunded") instead of showing "Not Paid".
+
+  `ORDER_ALREADY_INVOICED` (409) when the order is on a live invoice (cancel the invoice first).
 }

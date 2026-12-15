@@ -33,6 +33,16 @@ function firstWhere(fn: jest.Mock): WhereArg {
   return (fn.mock.calls[0] as [{ where: WhereArg }])[0].where;
 }
 
+/** The `where` of the value query that looks for REMOVED parameters (the only one with `distinct`): the template also reads
+ * the opened report's frozen snapshots, so it is not the first value query. */
+function removedLookupWhere(fn: jest.Mock): WhereArg {
+  const call = (
+    fn.mock.calls as Array<[{ where: WhereArg; distinct?: unknown }]>
+  ).find(([arg]) => arg.distinct);
+  if (!call) throw new Error('no removed-parameter lookup was made');
+  return call[0].where;
+}
+
 /** The first parameter of a results response (fails the test when there is none). */
 function firstParam(out: TrendResultsResponse): TrendParameterResult {
   const p = out.parameters[0];
@@ -50,6 +60,7 @@ function build() {
     labTest: { findFirst: jest.fn() },
     labTestResultParam: { findMany: jest.fn() },
     labReportResultValue: { findMany: jest.fn().mockResolvedValue([]) },
+    labReportFrozenContent: { findFirst: jest.fn().mockResolvedValue(null) },
     labTestReferenceRange: { findMany: jest.fn() },
     orderSampleTest: { findMany: jest.fn() },
   };
@@ -94,6 +105,7 @@ const param = (
   groupName: null,
   resultType,
   reportingUnit: 'mg/dL',
+  notes: null,
 });
 
 /** A soft-deleted parameter row as the trend reads it (the order columns let it merge into Master Data order). */
@@ -224,6 +236,120 @@ describe('TrendReportService', () => {
         labTestId: TEST_ID,
         tenantId: TENANT,
         deletedAt: null,
+      });
+    });
+
+    describe('names as they were when the report was validated', () => {
+      /** A valid print snapshot (version 1) that froze this name, group and order. */
+      const snap = (name: string, group: string, order: number) => ({
+        v: 1,
+        o1: { style: null, label: null, abnormal: false },
+        o2: { style: null, label: null, abnormal: false },
+        name,
+        group,
+        order,
+        type: 'QUANTITATIVE',
+        note: null,
+      });
+
+      it('labels each row with its frozen name, group and order, not the live Master Data one', async () => {
+        const { service, prisma } = build();
+        prisma.labReport.findFirst.mockResolvedValue(openedRow());
+        prisma.labTest.findFirst.mockResolvedValue({
+          testName: 'Hemoglobin RENAMED TEST',
+          testDisplayName: null,
+        });
+        prisma.labTestResultParam.findMany.mockResolvedValue([
+          { ...param('a'), parameterName: 'Hemoglobin RENAMED', sortOrder: 1 },
+          { ...param('b'), parameterName: 'Platelets', sortOrder: 2 },
+        ]);
+        prisma.labReportFrozenContent.findFirst.mockResolvedValue({
+          testName: 'Hemoglobin Test',
+          src: 'VALIDATE',
+          frozenAt: new Date(),
+        });
+        prisma.labReportResultValue.findMany.mockResolvedValue([
+          { resultParamId: 'a', printSnapshot: snap('Hemoglobin', 'CBC', 2) },
+          { resultParamId: 'b', printSnapshot: snap('Platelets', 'CBC', 1) },
+        ]);
+        const out = await service.getTemplate('r-open', TENANT, BRANCH);
+        expect(out.testName).toBe('Hemoglobin Test');
+        // frozen order wins too: b (frozen order 1) now comes before a (frozen order 2)
+        expect(
+          out.parameters.map((p) => [p.resultParamId, p.name, p.groupName]),
+        ).toEqual([
+          ['b', 'Platelets', 'CBC'],
+          ['a', 'Hemoglobin', 'CBC'],
+        ]);
+      });
+
+      it('an old report with no frozen copy keeps the live names', async () => {
+        const { service, prisma } = build();
+        prisma.labReport.findFirst.mockResolvedValue(openedRow());
+        prisma.labTest.findFirst.mockResolvedValue({
+          testName: 'Live Test Name',
+          testDisplayName: null,
+        });
+        prisma.labTestResultParam.findMany.mockResolvedValue([
+          { ...param('a'), parameterName: 'Live Name' },
+        ]);
+        // no frozen-content row, and a reading with no snapshot
+        prisma.labReportResultValue.findMany.mockResolvedValue([
+          { resultParamId: 'a', printSnapshot: null },
+        ]);
+        const out = await service.getTemplate('r-open', TENANT, BRANCH);
+        expect(out.testName).toBe('Live Test Name');
+        expect(out.parameters.map((p) => p.name)).toEqual(['Live Name']);
+      });
+
+      it('an empty frozen test name falls back to the live name (a header with no name helps nobody)', async () => {
+        const { service, prisma } = build();
+        prisma.labReport.findFirst.mockResolvedValue(openedRow());
+        prisma.labTest.findFirst.mockResolvedValue({
+          testName: 'Live Test Name',
+          testDisplayName: null,
+        });
+        prisma.labTestResultParam.findMany.mockResolvedValue([param('a')]);
+        prisma.labReportFrozenContent.findFirst.mockResolvedValue({
+          testName: null,
+          src: 'VALIDATE',
+          frozenAt: new Date(),
+        });
+        const out = await service.getTemplate('r-open', TENANT, BRANCH);
+        expect(out.testName).toBe('Live Test Name');
+      });
+
+      it('only reads the OPENED report frozen content and readings (never another report)', async () => {
+        const { service, prisma } = build();
+        prisma.labReport.findFirst.mockResolvedValue(openedRow());
+        prisma.labTest.findFirst.mockResolvedValue({
+          testName: 'T',
+          testDisplayName: null,
+        });
+        prisma.labTestResultParam.findMany.mockResolvedValue([param('a')]);
+        await service.getTemplate('r-open', TENANT, BRANCH);
+        expect(
+          (
+            prisma.labReportFrozenContent.findFirst.mock.calls[0] as [
+              { where: WhereArg },
+            ]
+          )[0].where,
+        ).toMatchObject({
+          labReportId: 'r-open',
+          tenantId: TENANT,
+          deletedAt: null,
+        });
+        expect(
+          (
+            prisma.labReportResultValue.findMany.mock.calls[0] as [
+              { where: WhereArg },
+            ]
+          )[0].where,
+        ).toMatchObject({
+          labReportId: 'r-open',
+          tenantId: TENANT,
+          deletedAt: null,
+        });
       });
     });
   });
@@ -594,7 +720,7 @@ describe('TrendReportService', () => {
           Promise.resolve(args.distinct ? [{ resultParamId: 'b' }] : []),
       );
       await service.getTemplate('r-open', TENANT, BRANCH);
-      const candidate = firstWhere(
+      const candidate = removedLookupWhere(
         prisma.labReportResultValue.findMany,
       ) as Loose;
       expect(candidate).toMatchObject({
@@ -722,7 +848,7 @@ describe('TrendReportService', () => {
       mockParams(prisma, [removedParam('a', 1)], []);
       await service.getTemplate('r-open', TENANT, BRANCH);
       const where = JSON.stringify(
-        firstWhere(prisma.labReportResultValue.findMany),
+        removedLookupWhere(prisma.labReportResultValue.findMany),
       );
       expect(where).toContain('"referralPanelId":"panel-9"');
     });

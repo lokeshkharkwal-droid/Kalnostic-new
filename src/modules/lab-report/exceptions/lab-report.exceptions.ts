@@ -325,6 +325,23 @@ export class LabReportValueChangedException extends KaltrosException {
 }
 
 /**
+ * 409 — the test's parameter definition changed after the technician's screen loaded it (a parameter was added, removed or
+ * replaced, or a formula, decimal places, parameter code, parameter type or result type changed). Saving that screen would let
+ * the server recalculate the typed numbers with the new definition and store something the technician never saw, so nothing is
+ * written. The screen keeps what was typed, shows what changed, and the technician saves again after reviewing it.
+ */
+export class LabReportDefinitionChangedException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'LAB_REPORT_DEFINITION_CHANGED',
+      "This test's parameters or formulas were changed while this screen was open. The report was not saved. Review what changed, then save again.",
+      { id },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
  * 409 — safety net, not reachable through the real app today. Every genuine
  * `LabReport` is only ever created by `OrderSampleService
  * .ensureLabReportsForAcceptedSample`, which runs after the sample it's for

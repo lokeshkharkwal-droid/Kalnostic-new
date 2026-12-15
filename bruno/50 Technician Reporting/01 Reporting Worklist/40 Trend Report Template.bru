@@ -26,6 +26,10 @@ docs {
   stay visible (a removed parameter with no result for this patient is not listed). The test name is still returned
   when the test was deleted. No results and no reference ranges here.
 
+  `testName` and each parameter's `name` / `groupName` / order are the ones frozen on the opened report when it was
+  validated (the same as its screen and print), so a rename in Master Data afterwards does not change them. An old
+  report with no frozen copy keeps the live names; an empty frozen test name falls back to the live one.
+
   Errors: 404 `LAB_REPORT_NOT_FOUND` (not in your branch, or another panel's report for a B2B session),
   409 `TREND_REPORT_NOT_AVAILABLE` (not Approved or Published), 409 `TREND_REPORT_NO_TEST` (report is not
   linked to a catalogue test), 403 without the permission, 422 `ACTIVE_BRANCH_REQUIRED`.

@@ -668,6 +668,10 @@ export const ORDER_LIST_INCLUDE = {
       reference: true,
       paymentDate: true,
       createdAt: true,
+      // Set on a row the system wrote to carry an invoice receipt onto this order. Its
+      // `tdsDeduction` is the TDS part of that share: it settles the order but is not
+      // cash collected (see `OrderService.orderLevelFigures`).
+      invoicePaymentId: true,
       // The staff Person who recorded this ledger row — the Finance Collection
       // report shows the collector, and the Refund report the refunder.
       collectedBy: true,

@@ -320,8 +320,14 @@ describe('approval freezes the default (and never overwrites a real choice)', ()
         update,
         // the approval looks for a live provisional copy to supersede (none here)
         findFirst: jest.fn().mockResolvedValue({ lastReleasedVersionId: null }),
+        // the under-lock status recheck of Approve (W7 follow-up) reads the report's status again
+        findUnique: jest.fn().mockResolvedValue({ status: 'RESULT_DONE' }),
       },
       labReportNote: { create: jest.fn() },
+      // Approve copies the signatories onto the report's frozen-content row (none here = an old report).
+      labReportFrozenContent: {
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
     };
     const base = makeService({
       switches: opts.switches,
@@ -341,6 +347,8 @@ describe('approval freezes the default (and never overwrites a real choice)', ()
         hasChosenNotePrint: opts.chosen,
       }),
       resolveSignatoryColumns: jest.fn().mockResolvedValue({}),
+      resolveStoredSignatories: jest.fn().mockResolvedValue([]),
+      resolveApprovingDoctor: jest.fn().mockResolvedValue(null),
       tatService: {
         buildApprovalSnapshot: jest.fn().mockResolvedValue({
           tatStartAt: null,

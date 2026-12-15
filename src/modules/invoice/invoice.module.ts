@@ -5,6 +5,7 @@ import { OrderModule } from '../order/order.module';
 import { PdfReportTemplateModule } from '../pdf-report-template/pdf-report-template.module';
 import { TenantModule } from '../tenant/tenant.module';
 import { InvoiceController } from './invoice.controller';
+import { InvoiceAllocationService } from './invoice-allocation.service';
 import { InvoiceService } from './invoice.service';
 
 /**
@@ -24,7 +25,7 @@ import { InvoiceService } from './invoice.service';
     TenantModule,
   ],
   controllers: [InvoiceController],
-  providers: [InvoiceService],
-  exports: [InvoiceService],
+  providers: [InvoiceService, InvoiceAllocationService],
+  exports: [InvoiceService, InvoiceAllocationService],
 })
 export class InvoiceModule {}

@@ -63,6 +63,17 @@ docs {
   kept" when only the range or unit changed (the analyzer's number is never cleared
   or converted by a range change), "Value and range edited" for both. The same
   confirmed change sent twice writes one entry.
+
+  **Changes after validation are recorded.** When the report was validated before (it was reopened with
+  "10 Edit Report", so `validatedAt` is set), a Save that changes a parameter's value, unit, reference text
+  or method writes one Audit Trail entry per changed parameter (action `RESULT_EDITED_AFTER_VALIDATION`,
+  status unchanged, actor = the person saving): "Result edited after validation — <param>: <old> → <new>"
+  (with "; reference <old> → <new>" / "; method <old> → <new>" when those changed, "<value> kept" when
+  only those changed, "(recalculated)" for a re-derived calculated value), or "Result added after
+  validation — <param>: <value>" for a first value. An analyzer value the technician overwrote keeps its own
+  entry above and is not written twice. The first entry after Edit Report holds the value that had been
+  issued; each further save adds its own. A report never validated writes none, and saving an unchanged value
+  writes none. No new table or column: it is `lab_report_history.notes`. Request and response are unchanged.
   - `overridesAnalyzer` (optional boolean): the technician confirmed overwriting the
     analyzer's value or changing its range. It only matters when the number changed or
     the range / unit really differs from what is stored; sent on its own with nothing
@@ -74,6 +85,19 @@ docs {
     skip the check.
   Both fields are optional; older clients that omit them keep working. Unknown
   fields are rejected (400), so deploy the backend before a frontend that sends them.
+
+  **Stale screen guard (`definitionFingerprint`).** The body may also carry
+  `definitionFingerprint` (optional string, max 64): the value `GET /lab-reports/:id` returned
+  as `definitionFingerprint` when the screen loaded. It is a hash of the test's LIVE parameters
+  (id, parameter code, parameter type, result type, formula, decimal places). If the test's
+  definition has changed since (a parameter added, removed or replaced, or one of those fields
+  edited), the save is refused with 409 `LAB_REPORT_DEFINITION_CHANGED` and NOTHING is written
+  (the server would otherwise recalculate the typed values with the new formula). The check runs
+  before the unknown-parameter check (a retired parameter gives this 409, not 422) and again under
+  the report lock. Names, units, methods, sort order, notes and reference ranges are not part of it.
+  Omit it to skip the check (older clients keep working).
+  A value that names a parameter removed from the test is still refused (422
+  `INVALID_RESULT_PARAM`): a removed parameter is shown read-only and is never saved.
 
   **Default / Highlight / Not Highlight (all three result types).** The Test Entry
   grid lets the technician choose, per parameter, how its observed value(s) print:
@@ -99,4 +123,5 @@ docs {
 
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED` if the report is locked.
   409 `LAB_REPORT_VALUE_CHANGED` if an analyzer value changed since `loadedUpdatedAt`.
+  409 `LAB_REPORT_DEFINITION_CHANGED` if the test's parameters or formulas changed since the screen loaded (`definitionFingerprint`).
 }

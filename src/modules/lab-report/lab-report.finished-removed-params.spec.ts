@@ -1,12 +1,14 @@
 import { LabReportStatus } from '@prisma/client';
 import { LabReportService } from './lab-report.service';
 import type { LabReportResultParam } from './entities/lab-report.entity';
+import { definitionFingerprint } from './utils/definition-fingerprint.util';
 
 /**
  * A FINISHED report is shown from what was saved and frozen when it was validated (the printout already
  * is). A parameter removed from the test since then, or the whole test deleted, must still show its saved
  * result on screen: `GET /lab-reports/:id` adds those soft-deleted parameters of the report's OWN test,
- * marked `isRemoved`. Reports still being worked on keep the live list.
+ * marked `isRemoved`. Since W1 a report still being worked on lists them too (read-only on screen; the
+ * server still validates a save against the live list only, see lab-report.removed-param-save.spec.ts).
  */
 
 const TENANT = 't1';
@@ -35,6 +37,8 @@ function build(removedRows: unknown[] = []) {
     },
     labReportOverallResult: { findMany: jest.fn().mockResolvedValue([]) },
     labReportParameterNote: { findMany: jest.fn().mockResolvedValue([]) },
+    // W3: a finished report reads its frozen content (none here = an old report that follows Master Data)
+    labReportFrozenContent: { findFirst: jest.fn().mockResolvedValue(null) },
   };
   const svc = Object.create(LabReportService.prototype) as LabReportService;
   const getResultParams = jest.fn();
@@ -68,7 +72,10 @@ const detail = (svc: LabReportService) =>
         id: string,
         tenantId: string,
         branchId: string | null,
-      ) => Promise<{ resultParams: LabReportResultParam[] }>;
+      ) => Promise<{
+        resultParams: LabReportResultParam[];
+        definitionFingerprint: string;
+      }>;
     }
   ).loadReportDetail('r1', TENANT, 'b1');
 
@@ -118,16 +125,20 @@ describe('LabReportService.loadReportDetail - a finished report keeps its remove
   it.each([
     LabReportStatus.PENDING,
     LabReportStatus.PARTIAL_PENDING,
+    LabReportStatus.SAVED,
     LabReportStatus.VALIDATION_PENDING,
   ])(
-    'does not add removed parameters to a report still being worked on (%s)',
+    'W1: a report still being worked on (%s) lists the removed parameter too, marked isRemoved, so its saved value stays visible',
     async (status) => {
       const { svc, prisma, getResultParams } = build([removedRow('gone', 2)]);
       prisma.labReport.findFirst.mockResolvedValue(reportRow({ status }));
       getResultParams.mockResolvedValue([live('a', 1)]);
       const out = await detail(svc);
-      expect(prisma.labTestResultParam.findMany).not.toHaveBeenCalled();
-      expect(out.resultParams.map((p) => p.id)).toEqual(['a']);
+      expect(prisma.labTestResultParam.findMany).toHaveBeenCalledTimes(1);
+      expect(out.resultParams.map((p) => [p.id, p.isRemoved])).toEqual([
+        ['a', undefined],
+        ['gone', true],
+      ]);
     },
   );
 
@@ -174,5 +185,44 @@ describe('LabReportService.loadReportDetail - a finished report keeps its remove
     getResultParams.mockResolvedValue([live('a', 1)]);
     const out = await detail(svc);
     expect(out.resultParams.map((p) => p.id)).toEqual(['a']);
+  });
+});
+
+describe('LabReportService.loadReportDetail - definitionFingerprint (W8)', () => {
+  const liveParam = (id: string) =>
+    ({
+      ...live(id, 1),
+      parameterCode: id.toUpperCase(),
+      parameterType: 'MEASURED',
+      resultType: 'QUANTITATIVE',
+      calculationFormula: null,
+      decimalPlaces: 2,
+    }) as LabReportResultParam;
+
+  it('is the fingerprint of the LIVE definition only: a removed parameter shown for display never enters it', async () => {
+    const { svc, prisma, getResultParams } = build([removedRow('gone', 2)]);
+    prisma.labReport.findFirst.mockResolvedValue(reportRow());
+    getResultParams.mockResolvedValue([liveParam('a')]);
+    const out = await detail(svc);
+    expect(out.resultParams.map((p) => p.id)).toEqual(['a', 'gone']);
+    expect(out.definitionFingerprint).toBe(
+      definitionFingerprint([liveParam('a')]),
+    );
+  });
+
+  it('changes when a live parameter is added', async () => {
+    const one = build();
+    one.prisma.labReport.findFirst.mockResolvedValue(
+      reportRow({ resultValues: [] }),
+    );
+    one.getResultParams.mockResolvedValue([liveParam('a')]);
+    const two = build();
+    two.prisma.labReport.findFirst.mockResolvedValue(
+      reportRow({ resultValues: [] }),
+    );
+    two.getResultParams.mockResolvedValue([liveParam('a'), liveParam('b')]);
+    expect((await detail(one.svc)).definitionFingerprint).not.toBe(
+      (await detail(two.svc)).definitionFingerprint,
+    );
   });
 });

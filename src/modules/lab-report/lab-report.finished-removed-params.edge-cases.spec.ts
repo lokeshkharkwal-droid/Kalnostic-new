@@ -32,6 +32,8 @@ function build(removedRows: unknown[] = []) {
     labTestResultParam: { findMany: jest.fn().mockResolvedValue(removedRows) },
     labReportOverallResult: { findMany: jest.fn().mockResolvedValue([]) },
     labReportParameterNote: { findMany: jest.fn().mockResolvedValue([]) },
+    // W3: a finished report reads its frozen content (none here = an old report that follows Master Data)
+    labReportFrozenContent: { findFirst: jest.fn().mockResolvedValue(null) },
   };
   const svc = Object.create(LabReportService.prototype) as LabReportService;
   const getResultParams = jest.fn();
@@ -71,14 +73,18 @@ const detail = (svc: LabReportService) =>
 
 describe('finished report: removed parameters, adversarial cases', () => {
   it.each(Object.values(LabReportStatus))(
-    'status %s: removed parameters are added exactly when the report is printable',
+    'status %s: a removed parameter with a saved result is listed (W1: finished AND unfinished reports), marked isRemoved',
     async (status) => {
       const { svc, prisma, getResultParams } = build([removedRow('gone')]);
       prisma.labReport.findFirst.mockResolvedValue(reportRow({ status }));
       getResultParams.mockResolvedValue([live('a')]);
       const out = await detail(svc);
-      const added = out.resultParams.some((p) => p.id === 'gone');
-      expect(added).toBe(isReportPrintable(status));
+      const gone = out.resultParams.find((p) => p.id === 'gone');
+      expect(gone?.isRemoved).toBe(true);
+      // The live parameter is never marked.
+      expect(
+        out.resultParams.find((p) => p.id === 'a')?.isRemoved,
+      ).toBeUndefined();
     },
   );
 

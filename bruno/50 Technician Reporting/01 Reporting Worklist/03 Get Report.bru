@@ -40,16 +40,41 @@ docs {
   linked LabTest (a panel item, a direct/free-text entry, or a branch-only
   test with no tenant catalogue source).
 
+  **Frozen wording (W3/W4).** When a report is VALIDATED, the test name and the five texts above are frozen (technician's
+  own text first, else the master text; a text that was empty stays empty, never refilled from today's master). While the
+  report is Result Done, Provisional, Approved or Published, `contentSections` is read from that frozen copy, not from
+  Master Data, and the printed report uses the same copy. Three more fields tell which case applies:
+  `contentFrozen` (boolean), `contentFrozenAt` (ISO time or null) and `frozenTestName` (the test name at validation, or
+  null). A report finished BEFORE this feature has no frozen copy (never back-filled): `contentFrozen: false`,
+  `contentFrozenAt: null`, `frozenTestName: null`, and it keeps showing the CURRENT Master Data wording; use the live test
+  name. `contentFrozen` is also `false` on every report that is not finished yet. The technician's own Notes stay live. Edit
+  Report, Reject (from Provisional), Error Reported, Re-run and a return for repeat clear the frozen copy; the next
+  Validate freezes the content of that day.
+
+  **Parameter rows of a finished report.** While the report is Result Done, Provisional, Approved or Published, each
+  `resultParams[]` row that has a reading with a frozen print snapshot shows the parameter as it was when the report was
+  validated: `parameterName`, `groupName`, `sortOrder` and `notes` (the configured Note) come from the snapshot, the same
+  fields the printed report reads, so a Master Data rename, regroup, re-order or re-note afterwards changes neither. A single
+  test is listed in the frozen order; a panel report keeps its member order. A row with no usable snapshot (a report finished
+  before the freeze existed, never back-filled) shows the live parameter, exactly as before. `resultType`, the formula, the
+  decimal places and `definitionFingerprint` always follow the LIVE definition, and an unfinished report is never changed.
+
   Each `resultParams[]` entry also carries `notes`: the parameter's CONFIGURED Note (Master Data > Add Test > Add
   Result > Notes), plain text or null. It is only the default. `parameterNotes: [{ resultParamId, content }]` lists the
   parameters whose Note the technician wrote for THIS report (rich-text HTML, may be empty = "no note on this report",
   saved with `PATCH .../parameter-note/:resultParamId`); a parameter with no entry shows its configured Note.
 
-  On a FINISHED report (Result Done, Approved or Published) `resultParams[]` also lists, with `isRemoved: true`, any
-  parameter that was removed from the test (or whose test was deleted) after the report was finished but that still has
-  a saved result on THIS report, in Master Data order, so the screen shows the same result the printout shows. Only
-  parameters of this report's own test with a saved result on this report are added. Reports still being worked on
-  list live parameters only (entry, save and submit need them).
+  `resultParams[]` also lists, with `isRemoved: true`, any parameter that was removed from the test (or whose test was
+  deleted) after a result was saved on THIS report, in Master Data order. On a FINISHED report (Result Done, Approved or
+  Published) this shows the same result the printout shows; on a report still being worked on (Pending, Partial Pending,
+  Saved, Validation Pending) it keeps the saved value visible, READ-ONLY: it cannot be edited or saved (a save that names it is
+  refused 422) and it is not a live parameter. Only parameters of this report's own test with a saved result on this report
+  are added.
+
+  `definitionFingerprint` (string): a hash of the test's LIVE parameters (id, parameter code, parameter type, result type,
+  formula, decimal places; removed parameters are not part of it). Send it back as `definitionFingerprint` on
+  `PATCH /lab-reports/:id/results` so a definition change while the screen was open is refused (409
+  `LAB_REPORT_DEFINITION_CHANGED`) instead of silently recalculating the typed values.
 
   Each `resultValues[]` entry also carries `rangeLimits`: the numbers of the
   range the value was saved with (`referenceRangeId`) —

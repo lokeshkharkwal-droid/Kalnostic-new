@@ -5209,11 +5209,16 @@ export class OrderService {
     let creditCard = 0;
     let wallet = 0;
     let refundAmount = 0;
+    // TDS part of the shares the system wrote from invoice receipts: it settles the
+    // order but is not cash received, so it stays out of the payment-mode buckets.
+    let invoiceTdsShare = 0;
     for (const p of order.payments) {
       tds += toNum(p.tdsDeduction);
       // REFUND rows carry `refundAmount` (0 on PAYMENT rows) — Σ = total refunded.
       refundAmount += toNum(p.refundAmount);
-      const a = toNum(p.paidAmount);
+      const rowTdsShare = p.invoicePaymentId ? toNum(p.tdsDeduction) : 0;
+      invoiceTdsShare += rowTdsShare;
+      const a = toNum(p.paidAmount) - rowTdsShare;
       switch (p.paymentMode) {
         case PaymentMode.CASH:
           cash += a;
@@ -5236,13 +5241,20 @@ export class OrderService {
       }
     }
     const receipts = cash + upi + bankTransfer + debitCard + creditCard;
-    const paid = report === 'collection' ? receipts : receipts + wallet;
+    // Outstanding counts the invoice TDS share as paid (it settles the order);
+    // Collection counts only money actually received, but must not show that share as
+    // still due.
+    const paid =
+      report === 'collection' ? receipts : receipts + wallet + invoiceTdsShare;
+    const settledWithoutCash = report === 'collection' ? invoiceTdsShare : 0;
     return {
       gross: totals.gross,
       discount: totals.discount,
       net: totals.net,
       paid: roundToTwoDecimalPlaces(paid),
-      due: roundToTwoDecimalPlaces(Math.max(0, totals.net - paid)),
+      due: roundToTwoDecimalPlaces(
+        Math.max(0, totals.net - paid - settledWithoutCash),
+      ),
       tds: roundToTwoDecimalPlaces(tds),
       cash: roundToTwoDecimalPlaces(cash),
       upi: roundToTwoDecimalPlaces(upi),
@@ -5422,6 +5434,8 @@ export class OrderService {
         orderId: true,
         paymentDate: true,
         createdAt: true,
+        invoicePaymentId: true,
+        tdsDeduction: true,
       },
     });
     const orderIds = [...new Set(payments.map((p) => p.orderId))];
@@ -5441,7 +5455,10 @@ export class OrderService {
       const { fig, order: o } = entry;
       // Prorate the order-level figures to this payment's share of the order's
       // total collected, so per-payment snapshots reconcile to order totals.
-      const paidAmount = toNum(p.paidAmount);
+      // A share written from an invoice receipt carries its TDS part in the same row:
+      // only the cash part was collected, matching the Collection report's `paid`.
+      const paidAmount =
+        toNum(p.paidAmount) - (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
       const factor = fig.paid > 0 ? paidAmount / fig.paid : 0;
       result.set(p.id, {
         paid: paidAmount,
@@ -6325,7 +6342,7 @@ export class OrderService {
   private async assertNotInvoiced(
     tenantId: string,
     orderId: string,
-    action: 'update' | 'cancel',
+    action: 'update' | 'cancel' | 'refund',
   ): Promise<void> {
     const invoiced = await this.prisma.invoiceSourceOrder.findFirst({
       where: {
@@ -6445,7 +6462,11 @@ export class OrderService {
         for (const p of o.payments) {
           if (p.entryType !== PaymentEntryType.PAYMENT) continue;
           if (!physicalModes.has(p.paymentMode)) continue;
-          if (toNum(p.paidAmount) <= 0) continue;
+          // The TDS part of a share written from an invoice receipt is not cash.
+          const cash =
+            toNum(p.paidAmount) -
+            (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
+          if (cash <= 0) continue;
           payRows.push({ order: o, payment: p, orderPaid: fig.paid, fig });
         }
       }
@@ -6457,8 +6478,11 @@ export class OrderService {
         pageRows.map((r) => r.payment.id),
       );
       const data = pageRows.map(({ order: o, payment: p, orderPaid, fig }) => {
-        // Prorate order figures by this payment's share of the order's collected.
-        const paidAmount = toNum(p.paidAmount);
+        // Prorate order figures by this payment's share of the order's collected
+        // (cash only: the TDS part of an invoice-written share was not received).
+        const paidAmount =
+          toNum(p.paidAmount) -
+          (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
         const factor = orderPaid > 0 ? paidAmount / orderPaid : 0;
         const settlementSettled = reserved.get(p.id) ?? 0;
         const modeAmt = (m: PaymentMode) =>
@@ -8682,6 +8706,9 @@ export class OrderService {
     dto: RefundOrderDto,
   ): Promise<OrderWithRelations> {
     const existing = await this.findById(id, tenantId);
+    // An invoiced order's money is managed by the invoice: no refund until the invoice
+    // is cancelled.
+    await this.assertNotInvoiced(tenantId, id, 'refund');
     // Branch settings gate the flow. Null when the order has no branch → permissive.
     const settings = existing.branchId
       ? await this.registrationSettingsService.getForBranch(

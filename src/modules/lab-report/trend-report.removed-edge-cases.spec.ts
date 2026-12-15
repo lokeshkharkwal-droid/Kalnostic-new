@@ -27,6 +27,7 @@ function build() {
     labTest: { findFirst: jest.fn() },
     labTestResultParam: { findMany: jest.fn() },
     labReportResultValue: { findMany: jest.fn().mockResolvedValue([]) },
+    labReportFrozenContent: { findFirst: jest.fn().mockResolvedValue(null) },
     labTestReferenceRange: { findMany: jest.fn().mockResolvedValue([]) },
     orderSampleTest: { findMany: jest.fn().mockResolvedValue([]) },
   };
@@ -137,6 +138,15 @@ function wire(
       ),
   );
 }
+
+/** The value query that looks for REMOVED parameters (the only one with `distinct`); the template also reads the opened
+ * report's frozen snapshots, so it is no longer the first value query. */
+const removedValueCall = (prisma: ReturnType<typeof build>['prisma']) =>
+  (
+    prisma.labReportResultValue.findMany.mock.calls as Array<
+      [{ where: Loose; distinct?: unknown }]
+    >
+  ).find(([arg]) => arg.distinct)!;
 
 const cellsOf = (out: TrendResultsResponse, id: string) =>
   out.parameters.find((p) => p.resultParamId === id)?.cells ?? {};
@@ -349,7 +359,8 @@ describe('Trend Report: removed parameters, adversarial cases', () => {
     const { service, prisma } = build();
     wire(prisma, { live: [row('a')], candidates: [] });
     await service.getTemplate('r-open', TENANT, BRANCH);
-    expect(prisma.labReportResultValue.findMany).toHaveBeenCalledTimes(1);
+    // the template reads the opened report's frozen snapshots (1) and looks for removed parameters (1)
+    expect(prisma.labReportResultValue.findMany).toHaveBeenCalledTimes(2);
     expect(prisma.labTestResultParam.findMany).toHaveBeenCalledTimes(1);
 
     const second = build();
@@ -360,7 +371,7 @@ describe('Trend Report: removed parameters, adversarial cases', () => {
     });
     await second.service.getTemplate('r-open', TENANT, BRANCH);
     expect(second.prisma.labReportResultValue.findMany).toHaveBeenCalledTimes(
-      1,
+      2,
     );
     expect(second.prisma.labTestResultParam.findMany).toHaveBeenCalledTimes(2);
   });
@@ -369,9 +380,7 @@ describe('Trend Report: removed parameters, adversarial cases', () => {
     const { service, prisma } = build();
     wire(prisma, { live: [row('a'), row('b')], candidates: [] });
     await service.getTemplate('r-open', TENANT, BRANCH);
-    const where = (
-      prisma.labReportResultValue.findMany.mock.calls[0] as [{ where: Loose }]
-    )[0].where;
+    const where = removedValueCall(prisma)[0].where;
     expect(where.resultParamId).toEqual({ notIn: ['a', 'b'] });
   });
 
@@ -392,9 +401,7 @@ describe('Trend Report: removed parameters, adversarial cases', () => {
     const { service, prisma } = build();
     wire(prisma, { live: [], removed: [row('g')], candidates: ['g'] });
     await service.getTemplate('r-open', 'tenant-X', 'branch-Y');
-    const where = (
-      prisma.labReportResultValue.findMany.mock.calls[0] as [{ where: Loose }]
-    )[0].where;
+    const where = removedValueCall(prisma)[0].where;
     expect(where.tenantId).toBe('tenant-X');
     expect(where.labReport.tenantId).toBe('tenant-X');
     expect(where.labReport.branchId).toBe('branch-Y');
@@ -408,9 +415,7 @@ describe('Trend Report: removed parameters, adversarial cases', () => {
     opened.orderItem.order.referralPanelId = 'panel-9';
     prisma.labReport.findFirst.mockResolvedValue(opened);
     await service.getTemplate('r-open', TENANT, BRANCH);
-    const lr = (
-      prisma.labReportResultValue.findMany.mock.calls[0] as [{ where: Loose }]
-    )[0].where.labReport as Loose;
+    const lr = removedValueCall(prisma)[0].where.labReport as Loose;
     expect(lr.OR[0]).toEqual({ id: 'r-open' });
     expect(JSON.stringify(lr.OR[1])).toContain('"referralPanelId":"panel-9"');
   });
@@ -419,9 +424,7 @@ describe('Trend Report: removed parameters, adversarial cases', () => {
     const { service, prisma } = build();
     wire(prisma, { live: [], removed: [row('g')], candidates: ['g'] });
     await service.getTemplate('r-open', TENANT, BRANCH);
-    const lr = (
-      prisma.labReportResultValue.findMany.mock.calls[0] as [{ where: Loose }]
-    )[0].where.labReport as Loose;
+    const lr = removedValueCall(prisma)[0].where.labReport as Loose;
     expect(JSON.stringify(lr.OR[1])).not.toContain('referralPanelId');
   });
 
@@ -429,9 +432,7 @@ describe('Trend Report: removed parameters, adversarial cases', () => {
     const { service, prisma } = build();
     wire(prisma, { live: [], removed: [row('g')], candidates: ['g'] });
     await service.getTemplate('r-open', TENANT, BRANCH);
-    const lr = (
-      prisma.labReportResultValue.findMany.mock.calls[0] as [{ where: Loose }]
-    )[0].where.labReport as Loose;
+    const lr = removedValueCall(prisma)[0].where.labReport as Loose;
     const history = lr.OR[1];
     expect(history.status.in.sort()).toEqual(['APPROVED', 'PUBLISHED']);
     expect(history.orderItem.deletedAt).toBeNull();
@@ -445,9 +446,7 @@ describe('Trend Report: removed parameters, adversarial cases', () => {
     const { service, prisma } = build();
     wire(prisma, { live: [], removed: [], candidates: [] });
     await service.getTemplate('r-open', TENANT, BRANCH);
-    const where = (
-      prisma.labReportResultValue.findMany.mock.calls[0] as [{ where: Loose }]
-    )[0].where;
+    const where = removedValueCall(prisma)[0].where;
     expect(where.deletedAt).toBeNull();
   });
 });

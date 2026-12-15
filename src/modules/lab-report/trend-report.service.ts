@@ -10,6 +10,8 @@ import { getReferralPanelId } from '../../prisma/tenant-context';
 import { TenantService } from '../tenant/tenant.service';
 import { salutationLabel } from '../../common/utils/patient-label.util';
 import { fullName } from './entities/lab-report.entity';
+import { overlayFrozenParams } from './utils/frozen-content.util';
+import { loadFrozenContent } from './utils/report-freeze.util';
 import {
   ActiveBranchRequiredException,
   LabReportNotFoundException,
@@ -56,6 +58,7 @@ const PARAMETER_SELECT = {
   resultType: true,
   reportingUnit: true,
   sortOrder: true,
+  notes: true,
   createdAt: true,
 } satisfies Prisma.LabTestResultParamSelect;
 
@@ -106,7 +109,7 @@ export class TrendReportService {
       tenantId,
       branchId,
     );
-    const [test, parameters, locale] = await Promise.all([
+    const [test, liveParameters, locale, frozen, readings] = await Promise.all([
       this.prisma.labTest.findFirst({
         // No `deletedAt` filter on purpose: a deleted test keeps its name for the history of its old reports.
         where: { id: opened.labTestId, tenantId },
@@ -114,11 +117,25 @@ export class TrendReportService {
       }),
       this.loadParameters(opened, tenantId, branchId as string),
       this.tenantService.getLocale(tenantId),
+      loadFrozenContent(this.prisma, tenantId, opened.id),
+      this.prisma.labReportResultValue.findMany({
+        where: { labReportId: opened.id, tenantId, deletedAt: null },
+        select: { resultParamId: true, printSnapshot: true },
+      }),
     ]);
+    // The opened report is Approved or Published, so it is finished: its screen and print show the test name and each
+    // parameter's name, group and order as they were when it was validated. The Trend rows are labelled the same way, so a
+    // rename in Master Data after validation does not change them. An old report with no frozen copy (never back-filled)
+    // keeps the live names, as the report screen does.
+    const parameters = overlayFrozenParams(liveParameters, readings, {
+      sortByFrozenOrder: true,
+    });
+    const liveTestName = test?.testDisplayName?.trim() || test?.testName || '';
 
     return {
       reportId: opened.id,
-      testName: test?.testDisplayName?.trim() || test?.testName || '',
+      // An empty frozen name falls back to the live one: a Trend header with no name would help nobody.
+      testName: frozen?.testName?.trim() || liveTestName,
       patient: {
         name: fullName([
           salutationLabel(patient.salutation),
