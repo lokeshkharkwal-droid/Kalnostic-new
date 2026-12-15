@@ -8343,7 +8343,15 @@ export class LabReportService {
     });
   }
 
-  /** Result Rejected | Error Reported -> Validation Pending, after edit/correct. */
+  /**
+   * Result Rejected | Error Reported -> Saved: the report is reopened for correction.
+   *
+   * Its values, Overall Result and notes can be changed only while it is Pending, Partial Pending or Saved
+   * (`LAB_REPORT_RESULT_EDIT_STATUSES`), so it goes back to Saved, like Edit Report, and the corrected
+   * report is then sent for validation by the normal Submit (Saved -> Validation Pending), which stamps
+   * `submittedAt` / `submittedBy`. Sending it straight to Validation Pending (the old behaviour) put the
+   * same wrong result back in front of the validator with no way to correct it.
+   */
   async resubmit(
     id: string,
     tenantId: string,
@@ -8356,20 +8364,27 @@ export class LabReportService {
 
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
+      // The status was read before the lock: look again, so a Re-run (or a second Resubmit) that won the
+      // lock is not overwritten.
+      const locked = await tx.labReport.findUnique({
+        where: { id },
+        select: { status: true },
+      });
+      const fromStatus = locked?.status ?? report.status;
+      this.assertTransition('resubmit', fromStatus);
+      // A Saved report is being edited, so it must not keep a frozen print (Error Reported and a Reject
+      // from Provisional already dropped it; this keeps the rule whatever the path was).
+      await this.clearReportPrintFreeze(tx, tenantId, id);
       const updated = await tx.labReport.update({
         where: { id },
-        data: {
-          status: LabReportStatus.VALIDATION_PENDING,
-          submittedAt: new Date(),
-          submittedBy: actorId,
-        },
+        data: { status: LabReportStatus.SAVED },
       });
       await this.recordHistory(
         tx,
         tenantId,
         id,
-        report.status,
-        LabReportStatus.VALIDATION_PENDING,
+        fromStatus,
+        LabReportStatus.SAVED,
         'resubmit',
         actorId,
       );

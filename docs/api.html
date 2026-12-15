@@ -210,6 +210,8 @@
   <a href="#technician-worklist-dates">Technician special worklists — date filter</a>
   <h3>Notes</h3>
   <a href="#order-notes">Order &amp; Technician notes</a>
+  <h3>Registration Reports</h3>
+  <a href="#registration-reports">Own Userwise reports (scope / summary / records / by-user)</a>
   <h3>Messaging Reports</h3>
   <a href="#messaging-report-list">GET /messaging-reports/whatsapp|sms</a>
   <a href="#messaging-report-detail">GET /messaging-reports/whatsapp|sms/:id</a>
@@ -3504,6 +3506,10 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   before this feature and not yet backfilled) prints with the live rules and logs a warning;
   <code>pnpm backfill:print-snapshots</code> (dry run by default, <code>-- --apply</code> to write) freezes those once, with
   the rules they printed with before.</p>
+  <p><b>Resubmit reopens for correction.</b> <code>POST /lab-reports/:id/resubmit</code> moves a Result Rejected or Error
+  Reported report to <b>Saved</b> (not Validation Pending), so its values, Overall Result and notes can be corrected; the normal
+  <code>POST /lab-reports/:id/submit</code> then sends it to Validation Pending. The status is re-checked under the row lock
+  (<span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span> if it changed) and any frozen print is dropped.</p>
   <p>Picking a Highlight style other than the parameter's own (Bold and Red when the parameter has no style) needs the
   <b>Change abnormal style</b> permission (<code>lab_operations:reporting__change_abnormal_style</code>, granted by default
   to every role that has the Reporting (lab_operations) module); re-saving a style already saved on that row does not. Without the permission →
@@ -4075,6 +4081,54 @@ print.</p>
   standalone tests left out); inside <code>{{#each panels}}</code> each row has <code>sr_no</code>,
   <code>lab_panel_name</code>, <code>lab_panel_test_names</code> (<code>Test1, Test2</code>) and
   <code>lab_panel_tests</code> (<code>Panel A : Test1, Test2</code>).</p>
+</div>
+
+<h2 id="registration-reports">Registration Reports <span style="font-size:13px;color:var(--muted)">(Registration › Reports — the caller's own Userwise reports)</span></h2>
+<p>The five Registration reports are the Finance › Reports <b>Userwise</b> view (same figures, same
+<code>OrderService</code> methods as <code>/orders/&lt;report&gt;-records|summary|summary/by-user</code>), limited by the
+server to the caller's <b>own</b> records at the caller's <b>active branch</b>. <code>:report</code> is
+<code>billing</code>|<code>collection</code>|<code>outstanding</code>|<code>refund</code>|<code>cancel</code> (else
+<span class="pill">400 VALIDATION_ERROR</span>). "Own" = the caller is the report's actor: order creator
+(<code>billing</code>, <code>outstanding</code>), payment collector per receipt (<code>collection</code>; a receipt with no
+recorded collector belongs to the order creator), latest refunder (<code>refund</code>; else the order's last editor),
+canceller = the order's last editor (<code>cancel</code>) — the person the report's "… By" column shows.
+Person = JWT <code>person_id</code>; branch = JWT active profile (none → <span class="pill">400 ACTIVE_BRANCH_REQUIRED</span>).
+Any <code>branchId</code>, <code>userId</code>, <code>status</code>, <code>statuses</code> (and, on summary / records,
+a Finance <code>dimension</code>) sent is ignored — always the Userwise view; statuses are
+<code>ORDER,APPOINTMENT,CANCELLED</code> (<code>cancel</code>: <code>CANCELLED</code>). All other Finance filters pass
+through (<code>dateFrom</code>/<code>dateTo</code>, <code>search</code>, referral / catalogue ids, <code>paymentMode</code>,
+<code>isBillGenerated</code>, <code>isUrgent</code>, <code>isHomeVisit</code>, <code>isOutsource</code>,
+<code>page</code>/<code>limit</code>). Permission: <code>registration:reports__view_reports_of_users</code>
+(<span class="pill">403</span> without it; no finance key needed). Bruno: <code>bruno/86 Registration Reports</code>.</p>
+
+<div class="ep" id="registration-reports-scope">
+  <div><span class="m get">GET</span><span class="path">/api/v1/registration-reports/scope</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The enforced scope, shown read-only in the page's User / Branch fields:
+  <code>{ userId, userName, branchId, branchName }</code> (names <code>null</code> when unresolved).</p>
+</div>
+
+<div class="ep" id="registration-reports-summary">
+  <div><span class="m get">GET</span><span class="path">/api/v1/registration-reports/:report/summary</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Metric-card totals (same shape as <code>/orders/&lt;report&gt;-summary</code>). Collection totals the caller's share
+  of each order: paid + payment-mode buckets = their receipts; gross / discount / net / TDS / due prorated by that share
+  (identical to Finance when every receipt is theirs).</p>
+</div>
+
+<div class="ep" id="registration-reports-records">
+  <div><span class="m get">GET</span><span class="path">/api/v1/registration-reports/:report/records?page=&amp;limit=</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Paginated detailed records (same rows as <code>/orders/&lt;report&gt;-records</code>, newest first;
+  <code>responsibleUserId</code> is always the caller). Collection = one row per receipt the caller collected; the other
+  reports one row per order. <code>limit</code> ≤ 100.</p>
+</div>
+
+<div class="ep" id="registration-reports-by-user">
+  <div><span class="m get">GET</span><span class="path">/api/v1/registration-reports/:report/summary/by-user</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The Userwise panel: one row — the caller (<code>{ userId, userName, orderCount, …the summary's totals }</code>) — or
+  <code>[]</code> when they have no records.</p>
 </div>
 
 <p style="margin:40px 0 10px;color:var(--muted);font-size:13px">
