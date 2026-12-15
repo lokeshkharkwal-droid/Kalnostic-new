@@ -6030,6 +6030,13 @@ model RegistrationSetting {
   // order id; generated id is prefixed with a fixed "PAT"). NONE = operator
   // types the UMID manually (required).
   Patients_AutoIncrementExternalPatientIdFormat ExternalIdFormat @default(NONE) @map("patients_auto_increment_ext_patient_id_format")
+  // When true, a NEW patient's address starts filled with this branch's address
+  // (Create Patient and the new-patient form in Create Order); the user can still
+  // edit it. Existing patients are never changed. Owned by the Branch Admin
+  // (Branch Settings › Registration Settings, `PUT /branch-settings/registration`),
+  // so it is deliberately NOT in SaveRegistrationSettingsDto: the Registration
+  // Settings page cannot change it. Default false = existing behaviour.
+  Patients_UseBranchAddressForPatient           Boolean          @default(false) @map("patients_use_branch_address_for_patient")
 
   // ── Emergency Pricing ──
   // The two toggles are independent; the effective rule (EmergencyPricingService)

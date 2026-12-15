@@ -10,6 +10,10 @@ import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { BranchService } from '../branch/branch.service';
 import { SaveRegistrationSettingsDto } from './dto/save-registration-settings.dto';
 import { ConflictingDiscountModeException } from './exceptions/registration-settings.exceptions';
+import type {
+  PatientAddressDefault,
+  PatientAddressFromBranch,
+} from './entities/patient-address-default.entity';
 
 export interface RegistrationSettingsEnums {
   defaultPaymentModes: PaymentMode[];
@@ -149,6 +153,77 @@ export class RegistrationSettingsService {
   }
 
   /**
+   * The branch's "Use Branch Address for Patient" switch (false when the branch
+   * has never saved Registration settings). Branch Admin-owned: read and changed
+   * from Branch Settings, never from the Registration Settings page.
+   * @throws BranchNotFoundException if the branch is missing/other tenant
+   */
+  async getUseBranchAddressForPatient(
+    tenantId: string,
+    branchId: string,
+  ): Promise<boolean> {
+    await this.branchService.findById(branchId, tenantId);
+    return this.readUseBranchAddressForPatient(tenantId, branchId);
+  }
+
+  /**
+   * Save the branch's "Use Branch Address for Patient" switch and nothing else.
+   * Left out (`undefined`) keeps the current value. Unlike {@link saveForBranch}
+   * it does not re-validate the other settings, so an unrelated saved combination
+   * can never block this switch. Creates the branch row with defaults if missing.
+   * @throws BranchNotFoundException if the branch is missing/other tenant
+   */
+  async saveUseBranchAddressForPatient(
+    tenantId: string,
+    branchId: string,
+    value: boolean | undefined,
+  ): Promise<boolean> {
+    await this.branchService.findById(branchId, tenantId);
+    const patch =
+      value === undefined ? {} : { Patients_UseBranchAddressForPatient: value };
+    const row = await this.prisma.registrationSetting.upsert({
+      where: { tenantId_branchId: { tenantId, branchId } },
+      create: { tenantId, branchId, ...patch },
+      update: patch,
+      select: { Patients_UseBranchAddressForPatient: true },
+    });
+    return row.Patients_UseBranchAddressForPatient;
+  }
+
+  /**
+   * What a NEW patient's address should start with on the active branch: the
+   * branch's own address when its "Use Branch Address for Patient" switch is on.
+   * Read-only (creates no row). Only a form default — no patient is read or
+   * changed. A business-tier caller (no active branch) gets `enabled: false`.
+   * @throws BranchNotFoundException if the branch is missing/other tenant
+   */
+  async getPatientAddressDefault(
+    tenantId: string,
+    branchId: string | null,
+  ): Promise<PatientAddressDefault> {
+    if (!branchId) return { enabled: false, address: null };
+    const branch = await this.branchService.findById(branchId, tenantId);
+    const enabled = await this.readUseBranchAddressForPatient(
+      tenantId,
+      branchId,
+    );
+    if (!enabled) return { enabled: false, address: null };
+    return { enabled: true, address: toPatientAddress(branch) };
+  }
+
+  /** The branch row's switch; a branch with no row yet has the default (false). */
+  private async readUseBranchAddressForPatient(
+    tenantId: string,
+    branchId: string,
+  ): Promise<boolean> {
+    const row = await this.prisma.registrationSetting.findFirst({
+      where: { tenantId, branchId, deletedAt: null },
+      select: { Patients_UseBranchAddressForPatient: true },
+    });
+    return row?.Patients_UseBranchAddressForPatient ?? false;
+  }
+
+  /**
    * `Appointment_AllowCheckInForPaidAppointmentsOnly` and
    * `Appointment_AllowProgressOfUnpaidAndPartialPaidAppointments` are mutually
    * exclusive per the spec — enabling one **auto-disables** the other so the
@@ -240,4 +315,31 @@ export class RegistrationSettingsService {
       throw new ConflictingDiscountModeException();
     }
   }
+}
+
+/** Trimmed text, or null when blank/absent. */
+function clean(value: string | null | undefined): string | null {
+  const v = value?.trim();
+  return v ? v : null;
+}
+
+/**
+ * The branch's address in the patient's field names (`address_line` becomes
+ * `addressLine1`). Null when the branch has no address part at all.
+ */
+function toPatientAddress(branch: {
+  addressLine: string | null;
+  country: string | null;
+  state: string | null;
+  city: string | null;
+  pincode: string | null;
+}): PatientAddressFromBranch | null {
+  const address: PatientAddressFromBranch = {
+    addressLine1: clean(branch.addressLine),
+    country: clean(branch.country),
+    state: clean(branch.state),
+    city: clean(branch.city),
+    pincode: clean(branch.pincode),
+  };
+  return Object.values(address).some((v) => v !== null) ? address : null;
 }

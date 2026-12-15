@@ -2861,6 +2861,21 @@ config (Order/Quotation/Appointment/Patient-UMID external ids) is a separate sib
   <span class="pill">404 BRANCH_NOT_FOUND</span>.</p>
 </div>
 
+<div class="ep" id="registration-settings-patient-address-default">
+  <div><span class="m get">GET</span><span class="path">/api/v1/registration-settings/patient-address-default</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">login-only</span></div>
+  <p>What a <b>new</b> patient's address starts with on the active branch (Branch Admin › Branch Settings ›
+  Registration Settings › "Use Branch Address for Patient", saved through
+  <code>PUT /branch-settings/registration</code>). Returns <code>{ enabled: boolean, address: { addressLine1,
+  country, state, city, pincode } | null }</code>: <code>address</code> is the branch's own address in the
+  patient's field names (<code>addressLine1</code> from the branch's <code>address_line</code>; parts trimmed,
+  blanks <code>null</code>), only when the switch is on; <code>null</code> when it is off or the branch has no
+  address. Create Patient and the new-patient form in Create Order pre-fill from it; it is only a form default
+  and never reads or changes an existing patient. Read-only (creates no settings row). Login-only: order
+  creators need it without any settings permission. Tenant + branch from the JWT, so after a branch switch it
+  is the new branch's address; no active branch (business tier) → <code>enabled: false</code>.</p>
+</div>
+
 <div class="ep" id="registration-settings-business-get">
   <div><span class="m get">GET</span><span class="path">/api/v1/registration-settings/business</span></div>
   <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:registration_settings__view_registration_settings</code></span></div>

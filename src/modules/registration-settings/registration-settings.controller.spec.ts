@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { BadRequestException, ValidationPipe } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { PermissionGuard } from '../permissions/guards/permission.guard';
 import {
@@ -10,6 +11,7 @@ import { RegistrationSettingsController } from './registration-settings.controll
 import { RegistrationSettingsService } from './registration-settings.service';
 import { ExternalIdService } from './external-id.service';
 import { EmergencyPricingService } from './emergency-pricing.service';
+import { SaveRegistrationSettingsDto } from './dto/save-registration-settings.dto';
 
 /**
  * The `view/update registration settings` permissions guard the Registration
@@ -86,5 +88,59 @@ describe('RegistrationSettingsController — permissions control access, not the
       }),
     ).resolves.toBe(row);
     expect(service.getForBranch).toHaveBeenCalledWith('t1', 'b1');
+  });
+  it('the patient-address-default read is login-only (order creators need it without settings keys)', () => {
+    expect(required('getPatientAddressDefault')).toBeUndefined();
+    expect(
+      Reflect.getMetadata(
+        BUSINESS_ANY_PERMISSIONS_KEY,
+        handler('getPatientAddressDefault'),
+      ),
+    ).toBeUndefined();
+    expect(guards('getPatientAddressDefault')).not.toContain(PermissionGuard);
+  });
+
+  it('patient-address-default uses the JWT tenant + active branch (null for business tier)', async () => {
+    const res = { enabled: true, address: null };
+    const service = {
+      getPatientAddressDefault: jest.fn().mockResolvedValue(res),
+    };
+    const controller = new RegistrationSettingsController(
+      service as unknown as RegistrationSettingsService,
+      {} as ExternalIdService,
+      {} as EmergencyPricingService,
+    );
+    await expect(
+      controller.getPatientAddressDefault('t1', {
+        profileKey: 'lab_technician',
+        branchId: 'b2',
+      }),
+    ).resolves.toBe(res);
+    expect(service.getPatientAddressDefault).toHaveBeenCalledWith('t1', 'b2');
+
+    await controller.getPatientAddressDefault('t1', {
+      profileKey: 'business_admin',
+      branchId: null,
+    });
+    expect(service.getPatientAddressDefault).toHaveBeenLastCalledWith(
+      't1',
+      null,
+    );
+  });
+
+  it('the Registration Settings page cannot change "Use Branch Address for Patient" (Branch Admin-owned)', async () => {
+    // Same options as the global pipe in main.ts.
+    const pipe = new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+      transformOptions: { enableImplicitConversion: true },
+    });
+    await expect(
+      pipe.transform(
+        { Patients_UseBranchAddressForPatient: true },
+        { type: 'body', metatype: SaveRegistrationSettingsDto },
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
   });
 });

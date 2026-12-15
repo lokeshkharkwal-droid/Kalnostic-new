@@ -107,6 +107,30 @@ export class RegistrationSettingsController {
   }
 
   /**
+   * What a NEW patient's address starts with on the active branch: `{ enabled,
+   * address }`, where `address` is the branch's own address (patient field names)
+   * when the branch's "Use Branch Address for Patient" switch (Branch Settings ›
+   * Registration Settings) is on, else null. Read by Create Patient and by the
+   * new-patient form in Create Order; it is only a form default and never touches
+   * an existing patient.
+   *
+   * Login-only like `effective`: whoever registers patients needs it without
+   * holding any settings permission. The branch comes only from the JWT, so after a
+   * branch switch it is the new branch's address. A business-tier caller (no
+   * active branch) gets `enabled: false`.
+   */
+  @Get('patient-address-default')
+  getPatientAddressDefault(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+  ) {
+    return this.registrationSettingsService.getPatientAddressDefault(
+      tenantId,
+      profile.branchId,
+    );
+  }
+
+  /**
    * The tenant-level ("business") Registration settings — the `branchId = null`
    * row a Business Admin edits. Branches that have not customised their own row
    * fall back to this. Gated by `registration:settings` (Business Admin bypasses).
