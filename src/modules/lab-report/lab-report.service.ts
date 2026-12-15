@@ -4625,18 +4625,20 @@ export class LabReportService {
    * lock is held, and refuse with the usual "not allowed from this status" error instead of applying the change on top of
    * theirs (`validate` has always done this; the other transitions now do too). Reads only; call it right after
    * `lockReportForWrite`.
+   * @returns the status found under the lock (undefined if the row is gone), for a caller that records it in the history
    * @throws InvalidLabReportTransitionException when the report's status no longer allows the action
    */
   private async assertTransitionUnderLock(
     tx: Prisma.TransactionClient,
     id: string,
     action: LabReportTransitionAction,
-  ): Promise<void> {
+  ): Promise<LabReportStatus | undefined> {
     const locked = await tx.labReport.findUnique({
       where: { id },
       select: { status: true },
     });
     if (locked) this.assertTransition(action, locked.status);
+    return locked?.status;
   }
 
   private async recordHistory(
@@ -8509,7 +8511,15 @@ export class LabReportService {
     });
   }
 
-  /** Result Rejected | Error Reported -> Validation Pending, after edit/correct. */
+  /**
+   * Result Rejected | Error Reported -> Saved: the report is reopened for correction.
+   *
+   * Its values, Overall Result and notes can be changed only while it is Pending, Partial Pending or Saved
+   * (`LAB_REPORT_RESULT_EDIT_STATUSES`), so it goes back to Saved, like Edit Report, and the corrected
+   * report is then sent for validation by the normal Submit (Saved -> Validation Pending), which stamps
+   * `submittedAt` / `submittedBy`. Sending it straight to Validation Pending (the old behaviour) put the
+   * same wrong result back in front of the validator with no way to correct it.
+   */
   async resubmit(
     id: string,
     tenantId: string,
@@ -8522,21 +8532,27 @@ export class LabReportService {
 
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
-      await this.assertTransitionUnderLock(tx, id, 'resubmit');
+      // The status was read before the lock: look again, so a Re-run (or a second Resubmit) that won the
+      // lock is not overwritten (the shared W7 recheck; it hands back the status it found).
+      const lockedStatus = await this.assertTransitionUnderLock(
+        tx,
+        id,
+        'resubmit',
+      );
+      const fromStatus = lockedStatus ?? report.status;
+      // A Saved report is being edited, so it must not keep a frozen print or frozen wording (Error Reported and a
+      // Reject from Provisional already dropped them; this keeps the rule whatever the path was).
+      await this.clearReportFreeze(tx, tenantId, [id]);
       const updated = await tx.labReport.update({
         where: { id },
-        data: {
-          status: LabReportStatus.VALIDATION_PENDING,
-          submittedAt: new Date(),
-          submittedBy: actorId,
-        },
+        data: { status: LabReportStatus.SAVED },
       });
       await this.recordHistory(
         tx,
         tenantId,
         id,
-        report.status,
-        LabReportStatus.VALIDATION_PENDING,
+        fromStatus,
+        LabReportStatus.SAVED,
         'resubmit',
         actorId,
       );

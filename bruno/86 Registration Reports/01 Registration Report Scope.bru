@@ -1,0 +1,29 @@
+meta {
+  name: Registration Report Scope
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/registration-reports/scope
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The scope every Registration › Reports route enforces for the caller — shown
+  read-only in the page's **User** and **Branch** fields.
+
+  ```json
+  { "userId": "<person id>", "userName": "Anita Sharma", "branchId": "<active branch>", "branchName": "Main Lab" }
+  ```
+
+  `userName` / `branchName` are `null` when they can't be resolved.
+
+  Errors: `400 ACTIVE_BRANCH_REQUIRED` (tenant-level profile), `403` without
+  `registration:reports__view_reports_of_users`.
+}

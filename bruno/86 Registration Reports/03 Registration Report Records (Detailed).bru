@@ -1,0 +1,39 @@
+meta {
+  name: Registration Report Records (Detailed)
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{baseUrl}}/registration-reports/billing/records?page=1&limit=20
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 20
+  ~dateFrom: 2026-12-01
+  ~dateTo: 2026-12-14
+  ~search: john
+  ~paymentMode: CASH
+  ~isHomeVisit: true
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Paginated detailed records of the caller for one report (`billing` |
+  `collection` | `outstanding` | `refund` | `cancel` in the path). Same row shape
+  as `GET /orders/<report>-records` (newest first), including `dateTimeDisplay`,
+  `responsibleUser` / `responsibleUserId` (always the caller) and
+  `orderCreatedByName`.
+
+  - `collection`: one row per receipt the caller collected; `paymentId`,
+    `paymentMode`, `paymentCollectedById` identify it.
+  - Every other report: one row per order.
+
+  `meta` carries `total`, `page`, `limit`, `totalPages`. `limit` ≤ 100.
+}

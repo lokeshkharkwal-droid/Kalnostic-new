@@ -186,6 +186,28 @@ type BillingReport =
   | 'cancel';
 
 /**
+ * Registration › Reports: narrows a Finance report to the records ONE person is
+ * responsible for — the same actor the report's "… By" column shows (see
+ * `reportActorId`): Billing / Outstanding = the order creator, Collection = the
+ * payment collector (per payment), Refund = the refunder, Cancel = the
+ * canceller. Finance never passes it, so its reports are unchanged.
+ */
+export interface ReportActorScope {
+  /** The caller's `Person.id`, always taken from the JWT. */
+  personId: string;
+}
+
+/** The five physical receipt modes the Collection report counts (WALLET excluded). */
+const COLLECTION_PHYSICAL_MODES: ReadonlySet<PaymentMode> =
+  new Set<PaymentMode>([
+    PaymentMode.CASH,
+    PaymentMode.UPI,
+    PaymentMode.BANK_TRANSFER,
+    PaymentMode.CARD,
+    PaymentMode.CREDIT,
+  ]);
+
+/**
  * Order-level (or line-level) money figures, whole rupees. The payment-mode
  * fields bucket collected `paidAmount` by mode (Collection mapping:
  * `CASH`→cash, `UPI`→upi, `BANK_TRANSFER`→bankTransfer, `CARD`→debitCard,
@@ -6002,12 +6024,186 @@ export class OrderService {
   }
 
   /**
+   * The person a Finance report holds responsible for a record — the actor its
+   * "… By" column shows and its Userwise PDF groups by:
+   * - Billing / Outstanding → the order creator.
+   * - Collection → the payment's collector (`paymentCollectedById`, set on
+   *   per-payment rows), else the order creator (receipts recorded before the
+   *   collector was captured).
+   * - Refund → the collector of the LATEST refund entry that captured one, else
+   *   the order's last editor (the refund was applied via update / cancel).
+   * - Cancel → the order's last editor (who cancelled it).
+   * One rule for the column ({@link enrichReportRows}) and the Registration
+   * filter ({@link loadBillingOrders}), so the two can never disagree.
+   * @param report the active report
+   * @param row an order (or a per-payment Collection record row)
+   * @returns the responsible `Person.id`, or null when none was recorded
+   */
+  private reportActorId(
+    report: BillingReport,
+    row: Pick<BillingOrder, 'createdBy' | 'updatedBy' | 'payments'> & {
+      paymentCollectedById?: string | null;
+    },
+  ): string | null {
+    switch (report) {
+      case 'collection':
+        return row.paymentCollectedById ?? row.createdBy ?? null;
+      case 'refund':
+        return this.latestRefunderId(row.payments) ?? row.updatedBy ?? null;
+      case 'cancel':
+        return row.updatedBy ?? null;
+      default:
+        return row.createdBy ?? null; // billing, outstanding
+    }
+  }
+
+  /**
+   * The collector of the latest REFUND ledger entry that recorded one. Ranked by
+   * `createdAt` (the billing include has no `orderBy`); on a tie, or when a row
+   * carries no timestamp, the later array entry wins — the previous
+   * "last in array order" rule.
+   */
+  private latestRefunderId(
+    payments: Pick<
+      BillingOrder['payments'][number],
+      'entryType' | 'collectedBy' | 'createdAt'
+    >[],
+  ): string | null {
+    let latest: { by: string; at: number } | null = null;
+    for (const p of payments) {
+      if (p.entryType !== PaymentEntryType.REFUND || !p.collectedBy) continue;
+      const at = p.createdAt ? new Date(p.createdAt).getTime() : -Infinity;
+      if (!latest || at >= latest.at) latest = { by: p.collectedBy, at };
+    }
+    return latest?.by ?? null;
+  }
+
+  /**
+   * DB pre-filter for {@link ReportActorScope}. Exact for the creator (Billing /
+   * Outstanding) and the canceller (Cancel). For Refund and Collection it admits
+   * every order the person COULD be responsible for; `loadBillingOrders` then
+   * keeps only the exact matches (latest refunder / own receipts).
+   * @param report the active report
+   * @param personId the caller (from the JWT)
+   */
+  private reportActorWhere(
+    report: BillingReport,
+    personId: string,
+  ): Prisma.OrderWhereInput {
+    switch (report) {
+      case 'cancel':
+        return { updatedBy: personId };
+      case 'refund':
+        return {
+          OR: [
+            {
+              payments: {
+                some: {
+                  deletedAt: null,
+                  entryType: PaymentEntryType.REFUND,
+                  collectedBy: personId,
+                },
+              },
+            },
+            { updatedBy: personId },
+          ],
+        };
+      case 'collection': {
+        const receipt = {
+          deletedAt: null,
+          entryType: PaymentEntryType.PAYMENT,
+          paidAmount: { gt: 0 },
+        };
+        return {
+          OR: [
+            { payments: { some: { ...receipt, collectedBy: personId } } },
+            // A receipt with no recorded collector counts for the order creator.
+            {
+              createdBy: personId,
+              payments: { some: { ...receipt, collectedBy: null } },
+            },
+          ],
+        };
+      }
+      default:
+        return { createdBy: personId }; // billing, outstanding
+    }
+  }
+
+  /**
+   * An order's counted Collection receipts — PAYMENT entries in one of the five
+   * physical modes with a positive amount (WALLET / REFUND excluded, matching the
+   * Collection `paid`) — optionally only those `collectorId` collected (a
+   * receipt with no recorded collector belongs to the order creator).
+   * @param order the billing order
+   * @param collectorId keep only this person's receipts (omit for all)
+   */
+  private collectionPayments(
+    order: BillingOrder,
+    collectorId?: string,
+  ): BillingOrder['payments'] {
+    return order.payments.filter(
+      (p) =>
+        p.entryType === PaymentEntryType.PAYMENT &&
+        COLLECTION_PHYSICAL_MODES.has(p.paymentMode) &&
+        toNum(p.paidAmount) > 0 &&
+        (collectorId === undefined ||
+          (p.collectedBy ?? order.createdBy) === collectorId),
+    );
+  }
+
+  /**
+   * The Collection figures of the part of an order one person collected: `paid`
+   * and the mode buckets are that person's receipts; gross / discount / net /
+   * TDS / due (and refund / cancel amounts) are the order's figures prorated by
+   * their share of the order's collected amount — the same proration as the
+   * per-payment records. When every counted receipt is theirs the order's own
+   * figures are returned unchanged, so their totals equal Finance's.
+   * @param order the billing order
+   * @param collectorId the collector (from the JWT)
+   */
+  private collectionShareFigures(
+    order: BillingOrder,
+    collectorId: string,
+  ): BillingFigures {
+    const fig = this.orderLevelFigures(order, 'collection');
+    const mine = this.collectionPayments(order, collectorId);
+    const myPaid = mine.reduce((s, p) => s + toNum(p.paidAmount), 0);
+    if (myPaid >= fig.paid) return fig;
+    const factor = fig.paid > 0 ? myPaid / fig.paid : 0;
+    const share = (n: number) => roundToTwoDecimalPlaces(n * factor);
+    const mode = (m: PaymentMode) =>
+      roundToTwoDecimalPlaces(
+        mine
+          .filter((p) => p.paymentMode === m)
+          .reduce((s, p) => s + toNum(p.paidAmount), 0),
+      );
+    return {
+      gross: share(fig.gross),
+      discount: share(fig.discount),
+      net: share(fig.net),
+      paid: roundToTwoDecimalPlaces(myPaid),
+      due: share(fig.due),
+      tds: share(fig.tds),
+      cash: mode(PaymentMode.CASH),
+      upi: mode(PaymentMode.UPI),
+      bankTransfer: mode(PaymentMode.BANK_TRANSFER),
+      debitCard: mode(PaymentMode.CARD),
+      creditCard: mode(PaymentMode.CREDIT),
+      refundAmount: share(fig.refundAmount),
+      cancelAmount: share(fig.cancelAmount),
+    };
+  }
+
+  /**
    * The single scoped dataset for a report + dimension + filters — the source
    * both the summary/cards and the detailed records consume (newest-first). A
    * `collection` report additionally scopes to orders with a collected payment;
    * an `outstanding` report keeps only orders whose due balance is > 0; a
    * `refund` report keeps only orders with a REFUND ledger entry; a `cancel`
-   * report keeps only CANCELLED orders.
+   * report keeps only CANCELLED orders. With an `actor` (Registration ›
+   * Reports) it further keeps only the orders that person is responsible for —
+   * see {@link ReportActorScope}.
    */
   private async loadBillingOrders(
     tenantId: string,
@@ -6015,6 +6211,7 @@ export class OrderService {
     dimension: BillingDimension,
     query: ListOrdersDto,
     report: BillingReport,
+    actor?: ReportActorScope,
   ): Promise<BillingOrder[]> {
     const { where } = await this.buildOrderWhere(
       query,
@@ -6064,6 +6261,14 @@ export class OrderService {
       // Cancel view: only cancelled orders (enforced regardless of `statuses`).
       scoped = { AND: [scoped, { status: OrderStatus.CANCELLED }] };
     }
+    if (actor) {
+      // Registration › Reports: only the caller's own records. Exact for
+      // creator / canceller; a pre-filter for refunder / collector, finished
+      // in-app below (both depend on the ledger, which a `where` can't rank).
+      scoped = {
+        AND: [scoped, this.reportActorWhere(report, actor.personId)],
+      };
+    }
     // `id` breaks `createdAt` ties: every records page re-runs this query and
     // slices it in memory, so the order must be identical across requests or a
     // page boundary could repeat one row and skip another.
@@ -6103,6 +6308,20 @@ export class OrderService {
       orders = orders.filter(
         (o) => this.orderLevelFigures(o, 'collection').paid > 0,
       );
+    }
+    if (actor) {
+      // Exact actor match for the ledger-derived actors: the refunder the Refund
+      // report shows, and — for Collection — at least one counted receipt that
+      // this person collected (its other receipts are dropped per row / share).
+      if (report === 'refund') {
+        orders = orders.filter(
+          (o) => this.reportActorId('refund', o) === actor.personId,
+        );
+      } else if (report === 'collection') {
+        orders = orders.filter(
+          (o) => this.collectionPayments(o, actor.personId).length > 0,
+        );
+      }
     }
     // A master-classification fallback is needed when the active dimension is a
     // classification dimension OR when a classification FILTER (dept/cat/subcat)
@@ -6376,6 +6595,8 @@ export class OrderService {
    * @param activeBranchId active branch (from the JWT profile)
    * @param dimension the active Billing tab
    * @param query filters + pagination
+   * @param actor Registration › Reports only: keep just this person's records
+   *   (on Collection, just the receipts they collected) — see {@link ReportActorScope}
    */
   async billingRecords(
     tenantId: string,
@@ -6383,6 +6604,7 @@ export class OrderService {
     report: BillingReport,
     dimension: BillingDimension,
     query: ListOrdersDto,
+    actor?: ReportActorScope,
   ): Promise<PaginatedResult<BillingRecordRow>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
@@ -6395,6 +6617,7 @@ export class OrderService {
       dimension,
       query,
       report,
+      actor,
     );
 
     if (this.isItemDimension(dimension)) {
@@ -6441,16 +6664,10 @@ export class OrderService {
     // COLLECTED PAYMENT: each physical receipt is an independently selectable /
     // settleable record. Every other report stays one row per order.
     if (report === 'collection') {
-      const physicalModes = new Set<PaymentMode>([
-        PaymentMode.CASH,
-        PaymentMode.UPI,
-        PaymentMode.BANK_TRANSFER,
-        PaymentMode.CARD,
-        PaymentMode.CREDIT,
-      ]);
       // Flatten matched orders → their qualifying payment rows (PAYMENT entry,
       // physical mode, positive amount — WALLET/REFUND excluded, matching the
-      // Collection `paid` definition).
+      // Collection `paid` definition). With an actor, only the receipts that
+      // person collected.
       const payRows: {
         order: BillingOrder;
         payment: BillingOrder['payments'][number];
@@ -6459,10 +6676,9 @@ export class OrderService {
       }[] = [];
       for (const o of orders) {
         const fig = this.orderLevelFigures(o, 'collection');
-        for (const p of o.payments) {
-          if (p.entryType !== PaymentEntryType.PAYMENT) continue;
-          if (!physicalModes.has(p.paymentMode)) continue;
-          // The TDS part of a share written from an invoice receipt is not cash.
+        for (const p of this.collectionPayments(o, actor?.personId)) {
+          // The TDS part of a share written from an invoice receipt is not cash: a share that is only TDS is not a
+          // collected receipt, so it is not listed.
           const cash =
             toNum(p.paidAmount) -
             (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
@@ -6578,23 +6794,9 @@ export class OrderService {
     rows: BillingRecordRow[],
     timezone: string | null,
   ): Promise<void> {
-    const actorIdOf = (r: BillingRecordRow): string | null => {
-      if (report === 'collection') {
-        return r.paymentCollectedById ?? r.createdBy ?? null;
-      }
-      if (report === 'refund') {
-        // The actor of the latest refund ledger entry that captured one, else
-        // the order's last editor (the refund was applied via update/cancel).
-        const refunder = [...r.payments]
-          .reverse()
-          .find(
-            (p) => p.entryType === PaymentEntryType.REFUND && p.collectedBy,
-          );
-        return refunder?.collectedBy ?? r.updatedBy ?? null;
-      }
-      if (report === 'cancel') return r.updatedBy ?? null;
-      return r.createdBy ?? null; // billing, outstanding
-    };
+    // The same rule the Registration › Reports actor filter uses.
+    const actorIdOf = (r: BillingRecordRow): string | null =>
+      this.reportActorId(report, r);
 
     // One batched lookup covers BOTH the report's responsible actor AND every
     // row's order creator (`createdBy`), so "Order Created By" is resolved for
@@ -6660,6 +6862,8 @@ export class OrderService {
    * @param activeBranchId active branch (from the JWT profile)
    * @param dimension the active Billing tab (defaults to `all`)
    * @param query the Billing filter set (same DTO as the list)
+   * @param actor Registration › Reports only: total just this person's records
+   *   (on Collection, just their share of each order) — see {@link ReportActorScope}
    * @returns gross/discount/net/paid/due/tds totals (minor units)
    */
   async billingSummary(
@@ -6668,6 +6872,7 @@ export class OrderService {
     report: BillingReport,
     dimension: BillingDimension,
     query: ListOrdersDto,
+    actor?: ReportActorScope,
   ): Promise<BillingSummary> {
     const orders = await this.loadBillingOrders(
       tenantId,
@@ -6675,6 +6880,7 @@ export class OrderService {
       dimension,
       query,
       report,
+      actor,
     );
     const classMap = this.needsClassificationFallback(dimension)
       ? await this.buildClassificationFallback(orders)
@@ -6683,7 +6889,9 @@ export class OrderService {
     for (const o of orders) {
       this.addFigures(
         summary,
-        this.dimensionFiguresForOrder(o, dimension, report, classMap),
+        actor && report === 'collection' && !this.isItemDimension(dimension)
+          ? this.collectionShareFigures(o, actor.personId)
+          : this.dimensionFiguresForOrder(o, dimension, report, classMap),
       );
     }
     return summary;
@@ -6698,6 +6906,9 @@ export class OrderService {
    * @param tenantId tenant scope (from JWT)
    * @param activeBranchId active branch (from the JWT profile)
    * @param query the Billing filter set (same DTO as the list)
+   * @param actor Registration › Reports only: a single row for this person,
+   *   totalled exactly like {@link billingSummary} with the same actor (so the
+   *   row equals the cards), or none when they have no records
    * @returns one aggregate row per creating user
    */
   async billingSummaryByUser(
@@ -6705,6 +6916,7 @@ export class OrderService {
     activeBranchId: string | null,
     report: BillingReport,
     query: ListOrdersDto,
+    actor?: ReportActorScope,
   ): Promise<BillingSummaryByUserRow[]> {
     // User-wise = the whole scoped dataset (no dimension scope) grouped by creator.
     const orders = await this.loadBillingOrders(
@@ -6713,7 +6925,32 @@ export class OrderService {
       'userwise',
       query,
       report,
+      actor,
     );
+
+    if (actor) {
+      // Every order here is the caller's (by the report's own actor rule), so
+      // the panel is one row: the caller, with the same totals as the cards.
+      if (orders.length === 0) return [];
+      const totals = this.zeroFigures();
+      for (const o of orders) {
+        this.addFigures(
+          totals,
+          report === 'collection'
+            ? this.collectionShareFigures(o, actor.personId)
+            : this.orderLevelFigures(o, report),
+        );
+      }
+      const names = await this.resolveActorNames([actor.personId]);
+      return [
+        {
+          userId: actor.personId,
+          userName: names.get(actor.personId) ?? 'Unknown',
+          orderCount: orders.length,
+          ...totals,
+        },
+      ];
+    }
 
     type Acc = Omit<BillingSummaryByUserRow, 'userId' | 'userName'>;
     const byUser = new Map<string, Acc>();
@@ -6738,6 +6975,39 @@ export class OrderService {
       userName: userId ? (names.get(userId) ?? userId) : 'Unknown',
       ...acc,
     }));
+  }
+
+  /**
+   * The scope every Registration › Reports route enforces for the caller: their
+   * own records (by person) at their active branch. Shown read-only in the
+   * page's User and Branch fields.
+   * @param tenantId tenant scope (from JWT)
+   * @param personId the caller (from JWT)
+   * @param branchId the caller's active branch (from the JWT profile)
+   */
+  async registrationReportScope(
+    tenantId: string,
+    personId: string,
+    branchId: string,
+  ): Promise<{
+    userId: string;
+    userName: string | null;
+    branchId: string;
+    branchName: string | null;
+  }> {
+    const [names, branch] = await Promise.all([
+      this.resolveActorNames([personId]),
+      this.prisma.branch.findFirst({
+        where: { id: branchId, tenantId, deletedAt: null },
+        select: { name: true },
+      }),
+    ]);
+    return {
+      userId: personId,
+      userName: names.get(personId) ?? null,
+      branchId,
+      branchName: branch?.name ?? null,
+    };
   }
 
   /**
