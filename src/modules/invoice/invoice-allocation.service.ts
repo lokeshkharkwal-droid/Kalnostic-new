@@ -12,7 +12,9 @@ import { computeEffectivePaid } from '../order/entities/order.entity';
 import { recomputePaymentStatusInTx } from '../payment-details/utils/recompute-payment-status.util';
 import {
   allocateInvoiceReceipts,
+  describeUnplacedMoney,
   type AllocationRow,
+  type UnplacedNote,
 } from './utils/invoice-allocation.util';
 
 /** What one {@link InvoiceAllocationService.reallocate} call changed (or would change). */
@@ -27,6 +29,11 @@ export interface InvoiceAllocationResult {
   orderIds: string[];
   /** Invoice money no order could take (cancelled / already-paid orders), in rupees. */
   unallocated: number;
+  /**
+   * The orders that hold money which could not be placed on them (cancelled or deleted, or already settled
+   * some other way), with the amount. Report only: nothing in the live flow reads it.
+   */
+  unplaced: UnplacedNote[];
 }
 
 /**
@@ -70,6 +77,7 @@ export class InvoiceAllocationService {
       reverted: 0,
       orderIds: [],
       unallocated: 0,
+      unplaced: [],
     };
 
     const invoice = await tx.invoice.findFirst({
@@ -272,23 +280,32 @@ export class InvoiceAllocationService {
     }
     result.orderIds = [...touched];
 
-    // Money received that no order could take (an order cancelled or paid some other way
-    // before this rule existed). Reported so it is never silently lost.
-    const received = liveReceipts.reduce((s, r) => s + r.amount, 0);
-    const credited = plan.reduce((s, r) => s + r.paidAmount, 0);
-    const cap = eligible.reduce(
-      (s, l) => s + (dueByOrder.get(l.orderId) ?? 0),
-      0,
-    );
+    // Money received that no order could take (an order cancelled or deleted, or paid some other way before
+    // this rule existed). Reported so it is never silently lost; it changes nothing that was written above.
     if (invoice.paymentStatus !== InvoicePaymentStatus.CANCELLED) {
-      const expected = Math.min(
-        cap,
-        (received * invoice.grossAmount) / Math.max(invoice.netAmount, 1),
-      );
-      result.unallocated = Math.max(
-        0,
-        roundToTwoDecimalPlaces(expected - credited),
-      );
+      const eligibleIds = new Set(eligible.map((l) => l.orderId));
+      const creditedByOrder = new Map<string, number>();
+      for (const row of plan) {
+        creditedByOrder.set(
+          row.orderId,
+          roundToTwoDecimalPlaces(
+            (creditedByOrder.get(row.orderId) ?? 0) + row.paidAmount,
+          ),
+        );
+      }
+      const report = describeUnplacedMoney({
+        grossAmount: invoice.grossAmount,
+        netAmount: invoice.netAmount,
+        receivedNet: liveReceipts.reduce((s, r) => s + r.amount, 0),
+        links: ordered.map((l) => ({
+          orderId: l.orderId,
+          invoicedAmount: l.invoicedAmount,
+          eligible: eligibleIds.has(l.orderId),
+        })),
+        creditedByOrder,
+      });
+      result.unallocated = report.unallocated;
+      result.unplaced = report.notes;
     }
     return result;
   }

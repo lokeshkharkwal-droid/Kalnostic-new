@@ -1,5 +1,6 @@
 import {
   allocateInvoiceReceipts,
+  describeUnplacedMoney,
   type AllocationInput,
   type AllocationOrder,
   type AllocationRow,
@@ -355,5 +356,109 @@ describe('allocateInvoiceReceipts invariants (generated invoices)', () => {
     // The 300 covers A's slot of the invoice, and A owes nothing: that money stays on the invoice (the service reports it as
     // "unallocated" so it is never silently lost). It is NOT pushed onto B or C, whose own slots it does not cover.
     expect(sum(rows, 'B') + sum(rows, 'C')).toBe(0);
+  });
+});
+
+describe('describeUnplacedMoney: the report a person reads before applying the backfill', () => {
+  const link = (orderId: string, invoicedAmount: number, eligible = true) => ({
+    orderId,
+    invoicedAmount,
+    eligible,
+  });
+  const credited = (o: Record<string, number>) => new Map(Object.entries(o));
+
+  it('money received for a cancelled order is reported against that order, and as received-but-not-placed', () => {
+    const r = describeUnplacedMoney({
+      grossAmount: 600,
+      netAmount: 600,
+      receivedNet: 600,
+      links: [link('A', 100, false), link('B', 200), link('C', 300)],
+      creditedByOrder: credited({ B: 200, C: 300 }),
+    });
+    expect(r.unallocated).toBe(100);
+    expect(r.notes).toEqual([
+      { kind: 'CANCELLED_OR_DELETED_ORDER', orderId: 'A', amount: 100 },
+    ]);
+  });
+
+  it('an order paid some other way leaves invoice money with nothing to settle, even when it is the only order', () => {
+    const r = describeUnplacedMoney({
+      grossAmount: 200,
+      netAmount: 200,
+      receivedNet: 200,
+      links: [link('B', 200)],
+      creditedByOrder: credited({}),
+    });
+    expect(r.unallocated).toBe(200);
+    expect(r.notes).toEqual([
+      { kind: 'ORDER_ALREADY_SETTLED', orderId: 'B', amount: 200 },
+    ]);
+  });
+
+  it('a cancelled OLDEST order is still named when its share moved to later orders (nothing is lost, but a person must see it)', () => {
+    const r = describeUnplacedMoney({
+      grossAmount: 600,
+      netAmount: 600,
+      receivedNet: 250,
+      links: [link('A', 100, false), link('B', 200), link('C', 300)],
+      creditedByOrder: credited({ B: 200, C: 50 }),
+    });
+    expect(r.unallocated).toBe(0);
+    expect(r.notes).toEqual([
+      { kind: 'CANCELLED_OR_DELETED_ORDER', orderId: 'A', amount: 100 },
+    ]);
+  });
+
+  it('both kinds on one invoice are both reported', () => {
+    const r = describeUnplacedMoney({
+      grossAmount: 900,
+      netAmount: 900,
+      receivedNet: 900,
+      links: [link('A', 300, false), link('B', 300), link('C', 300)],
+      creditedByOrder: credited({ B: 0, C: 300 }),
+    });
+    expect(r.unallocated).toBe(600);
+    expect(r.notes).toEqual([
+      { kind: 'CANCELLED_OR_DELETED_ORDER', orderId: 'A', amount: 300 },
+      { kind: 'ORDER_ALREADY_SETTLED', orderId: 'B', amount: 300 },
+    ]);
+  });
+
+  it('the invoice rounding (a few paise on an order) is not reported', () => {
+    const r = describeUnplacedMoney({
+      grossAmount: 100,
+      netAmount: 100,
+      receivedNet: 100,
+      links: [link('A', 100)],
+      creditedByOrder: credited({ A: 99.6 }),
+    });
+    expect(r).toEqual({ unallocated: 0, notes: [] });
+  });
+
+  it('TDS: paying the net amount covers the whole gross amount, so a fully credited invoice reports nothing', () => {
+    const r = describeUnplacedMoney({
+      grossAmount: 1000,
+      netAmount: 900,
+      receivedNet: 900,
+      links: [link('A', 500), link('B', 500)],
+      creditedByOrder: credited({ A: 500, B: 500 }),
+    });
+    expect(r).toEqual({ unallocated: 0, notes: [] });
+  });
+
+  it('nothing received, or a zero invoice, reports nothing', () => {
+    const base = {
+      grossAmount: 300,
+      netAmount: 300,
+      links: [link('A', 300, false)],
+      creditedByOrder: credited({}),
+    };
+    expect(describeUnplacedMoney({ ...base, receivedNet: 0 })).toEqual({
+      unallocated: 0,
+      notes: [],
+    });
+    expect(
+      describeUnplacedMoney({ ...base, netAmount: 0, receivedNet: 100 }),
+    ).toEqual({ unallocated: 0, notes: [] });
   });
 });

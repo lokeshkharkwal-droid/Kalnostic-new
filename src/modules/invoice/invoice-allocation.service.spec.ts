@@ -389,7 +389,49 @@ describe('InvoiceAllocationService.reallocate', () => {
     const result = await m.run();
     expect(m.created.map((c) => c.orderId)).toEqual(['B']);
     expect(m.created[0]!.paidAmount).toBe(300);
-    expect(result.unallocated).toBeGreaterThanOrEqual(0);
+    // The ₹600 received for the cancelled order A and the deleted order C has no order to settle: it is reported, per order.
+    expect(result.unallocated).toBe(600);
+    expect(result.unplaced).toEqual([
+      { kind: 'CANCELLED_OR_DELETED_ORDER', orderId: 'A', amount: 300 },
+      { kind: 'CANCELLED_OR_DELETED_ORDER', orderId: 'C', amount: 300 },
+    ]);
+  });
+
+  it('an order already paid some other way takes nothing, and the invoice money covering its slot is reported against that order', async () => {
+    const m = build({
+      invoice: { grossAmount: 600, netAmount: 600 },
+      receipts: [{ id: 'R1', amount: 600 }],
+      orders: [
+        { id: 'A', amount: 300, createdAt: '2026-12-01T10:00:00Z' },
+        // owes nothing any more: the patient paid it directly after it was invoiced
+        { id: 'B', amount: 300, createdAt: '2026-12-02T10:00:00Z', net: 0 },
+      ],
+    });
+    const result = await m.run();
+    expect(m.created.map((c) => c.orderId)).toEqual(['A']);
+    expect(result.unallocated).toBe(300);
+    expect(result.unplaced).toEqual([
+      { kind: 'ORDER_ALREADY_SETTLED', orderId: 'B', amount: 300 },
+    ]);
+  });
+
+  it('a normal fully paid invoice reports nothing unplaced, and a dry run reports the same as a real run', async () => {
+    const m = build({
+      receipts: [{ id: 'R1', amount: 900 }],
+      orders: [
+        { id: 'A', amount: 300, createdAt: '2026-12-01T10:00:00Z' },
+        { id: 'B', amount: 300, createdAt: '2026-12-02T10:00:00Z' },
+        { id: 'C', amount: 300, createdAt: '2026-12-03T10:00:00Z' },
+      ],
+    });
+    const dry = await m.run(true);
+    expect(dry.unallocated).toBe(0);
+    expect(dry.unplaced).toEqual([]);
+    const real = await m.run();
+    expect({ u: real.unallocated, n: real.unplaced }).toEqual({
+      u: dry.unallocated,
+      n: dry.unplaced,
+    });
   });
 
   it('only INVOICE receipts count: a TDS receipt never settles an order', async () => {

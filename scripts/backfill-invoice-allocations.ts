@@ -6,17 +6,26 @@
  * release (for example INV-0015: paid in full, its order still "Not Paid") have receipts but no order
  * payment rows. This script runs the same allocation for them.
  *
- * SAFE TO RE-RUN: the allocation recomputes the whole split from the receipts and only writes rows that differ,
- * so a second run finds nothing to do. Per invoice, in its own transaction, with the invoice row locked (a
- * receipt recorded by the live app meanwhile queues behind it).
+ * It does not contain the allocation rules: every invoice goes through `InvoiceAllocationService.reallocate`, the
+ * function the live app runs on each receipt, so an old invoice and a new one are always treated alike. The
+ * per-invoice logic is in `src/modules/invoice/invoice-allocation-backfill.ts`.
  *
- * DRY RUN is the default and writes nothing: it prints, per invoice, how many order rows it WOULD create or
- * change and which orders would change status, plus every invoice where some received money could NOT be
- * placed on an order (an order cancelled, or already paid some other way, before this rule existed). Read it
- * before applying.
+ * SAFE TO RE-RUN: the allocation recomputes the whole split from the receipts and only writes rows that differ,
+ * so a second run finds nothing to do. Per invoice, in its own transaction. With --apply the invoice row is
+ * locked first (a real `SELECT ... FOR UPDATE`, the same lock a live receipt takes), so a receipt recorded by
+ * the live app meanwhile, or a second run, queues behind it. The invoice row itself is never changed.
+ *
+ * ONE INVOICE FAILING does not stop the run: its invoice number and the error are printed, it is rolled back
+ * completely, and the run goes on. The script exits with code 1 if any invoice failed; run it again to pick those up.
+ *
+ * DRY RUN is the default and saves nothing (the real allocation runs inside a transaction that is rolled back,
+ * so the statuses shown are exactly what --apply would produce). For each invoice it prints every order that
+ * changes (order code, rupees added, payment and bill status before -> after) and a WARNING for every order
+ * that holds received money which could not be placed on it (a cancelled or deleted order, or an order already
+ * paid some other way), plus invoices where no order took some of the money. Read it before applying.
  *
  * WHEN: in the deploy window, after `prisma migrate deploy` (it needs the `invoice_payment_id` column) and
- * after the backend with the new code is running or at least built.
+ * after the backend with the new code is running or at least built. Run it in a quiet period, one run at a time.
  *
  * Run:
  *   pnpm backfill:invoice-allocations                       (dry run, every tenant)
@@ -25,14 +34,16 @@
  */
 import { NestFactory } from '@nestjs/core';
 import { Logger } from '@nestjs/common';
-import { InvoicePaymentStatus } from '@prisma/client';
 
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { InvoiceAllocationService } from '../src/modules/invoice/invoice-allocation.service';
+import {
+  backfillTenant,
+  type BackfillFailure,
+} from '../src/modules/invoice/invoice-allocation-backfill';
 
 const logger = new Logger('InvoiceAllocationBackfill');
-const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 
 interface Stats {
   invoices: number;
@@ -42,6 +53,7 @@ interface Stats {
   rowsReverted: number;
   ordersChanged: number;
   invoicesWithUnplacedMoney: number;
+  invoicesFailed: number;
 }
 const emptyStats = (): Stats => ({
   invoices: 0,
@@ -51,6 +63,7 @@ const emptyStats = (): Stats => ({
   rowsReverted: 0,
   ordersChanged: 0,
   invoicesWithUnplacedMoney: 0,
+  invoicesFailed: 0,
 });
 
 function parseArgs(argv: string[]): { apply: boolean; tenant: string | null } {
@@ -61,62 +74,6 @@ function parseArgs(argv: string[]): { apply: boolean; tenant: string | null } {
   return { apply, tenant };
 }
 
-async function backfillTenant(
-  prisma: PrismaService,
-  allocation: InvoiceAllocationService,
-  tenantId: string,
-  apply: boolean,
-  unplaced: string[],
-): Promise<Stats> {
-  const stats = emptyStats();
-  // Every live invoice that has (or had) a receipt. Reverted receipts matter too: they may still own rows.
-  const invoices = await prisma.runWithTenant(tenantId, () =>
-    prisma.invoice.findMany({
-      where: {
-        tenantId,
-        deletedAt: null,
-        paymentStatus: { not: InvoicePaymentStatus.CANCELLED },
-        payments: { some: { deletedAt: null } },
-      },
-      orderBy: { createdAt: 'asc' },
-      select: { id: true, invoiceNo: true },
-    }),
-  );
-
-  for (const inv of invoices) {
-    stats.invoices++;
-    const result = await prisma.withTenant(
-      tenantId,
-      async (tx) => {
-        // Same row lock the live app takes before touching an invoice's receipts.
-        await tx.invoice.update({ where: { id: inv.id }, data: {} });
-        return allocation.reallocate(tx, tenantId, inv.id, null, {
-          dryRun: !apply,
-        });
-      },
-      TX_OPTIONS,
-    );
-    const changed = result.created + result.updated + result.reverted;
-    if (changed > 0) {
-      stats.invoicesChanged++;
-      logger.log(
-        `${inv.invoiceNo}: ${result.created} row(s) ${apply ? 'created' : 'to create'}, ${result.updated} ${apply ? 'updated' : 'to update'}, ${result.reverted} ${apply ? 'reverted' : 'to revert'}; ${result.orderIds.length} order(s) change`,
-      );
-    }
-    stats.rowsCreated += result.created;
-    stats.rowsUpdated += result.updated;
-    stats.rowsReverted += result.reverted;
-    stats.ordersChanged += result.orderIds.length;
-    if (result.unallocated > 0) {
-      stats.invoicesWithUnplacedMoney++;
-      unplaced.push(
-        `${inv.invoiceNo} (tenant ${tenantId}): Rs ${result.unallocated} received but no order could take it`,
-      );
-    }
-  }
-  return stats;
-}
-
 async function main(): Promise<void> {
   const { apply, tenant } = parseArgs(process.argv.slice(2));
   const app = await NestFactory.createApplicationContext(AppModule, {
@@ -124,6 +81,7 @@ async function main(): Promise<void> {
   });
   const prisma = app.get(PrismaService);
   const allocation = app.get(InvoiceAllocationService);
+  let failed = false;
   try {
     // Refuse to run where every query would silently see ZERO rows: a database role that row-level security
     // applies to (not a superuser, no BYPASSRLS) is only given a tenant by the app when RLS_ENABLED=true.
@@ -143,27 +101,59 @@ async function main(): Promise<void> {
       ? [{ id: tenant }]
       : await prisma.tenant.findMany({ select: { id: true } });
     logger.log(
-      `${apply ? 'APPLYING' : 'DRY RUN (nothing is written)'} - ${tenants.length} tenant(s)`,
+      `${apply ? 'APPLYING' : 'DRY RUN (nothing is saved)'} - ${tenants.length} tenant(s)`,
     );
     const total = emptyStats();
-    const unplaced: string[] = [];
+    const failures: BackfillFailure[] = [];
     for (const { id } of tenants) {
-      const s = await backfillTenant(prisma, allocation, id, apply, unplaced);
+      logger.log(`tenant ${id}`);
+      const outcome = await backfillTenant(prisma, allocation, id, apply, {
+        log: (line) => logger.log(line),
+      });
+      const s = emptyStats();
+      for (const r of outcome.reports) {
+        s.invoices++;
+        const changed = r.result.created + r.result.updated + r.result.reverted;
+        if (changed > 0) s.invoicesChanged++;
+        s.rowsCreated += r.result.created;
+        s.rowsUpdated += r.result.updated;
+        s.rowsReverted += r.result.reverted;
+        s.ordersChanged += r.orders.length;
+        if (r.result.unallocated > 0 || r.result.unplaced.length > 0) {
+          s.invoicesWithUnplacedMoney++;
+        }
+      }
+      s.invoices += outcome.failures.length;
+      s.invoicesFailed = outcome.failures.length;
+      failures.push(...outcome.failures);
       logger.log(`tenant ${id}: ${JSON.stringify(s)}`);
       (Object.keys(total) as (keyof Stats)[]).forEach(
         (k) => (total[k] += s[k]),
       );
     }
     logger.log(`TOTAL: ${JSON.stringify(total)}`);
-    if (unplaced.length)
+    if (total.invoicesWithUnplacedMoney > 0) {
       logger.warn(
-        `Invoice money that could not be placed on an order (needs a human look):\n  ${unplaced.join('\n  ')}`,
+        `${total.invoicesWithUnplacedMoney} invoice(s) above have received money that could not be placed on an order (see the WARNING lines). Look at each before applying.`,
       );
+    }
+    if (failures.length > 0) {
+      failed = true;
+      logger.error(
+        `${failures.length} invoice(s) FAILED and were rolled back (nothing partial was saved). Fix the cause and run again:\n  ${failures
+          .map(
+            (f) =>
+              `${f.invoiceNo} (${f.invoiceId}): ${f.message.trim().split('\n')[0]}`,
+          )
+          .join('\n  ')}`,
+      );
+    }
     if (!apply)
       logger.log('Dry run only. Re-run with --apply to write the order rows.');
   } finally {
     await app.close();
   }
+  if (failed) process.exit(1);
 }
 
 main().catch((e: unknown) => {

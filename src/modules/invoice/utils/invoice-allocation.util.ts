@@ -147,3 +147,113 @@ export function allocateInvoiceReceipts(
   }
   return rows;
 }
+
+/** Why a part of an invoice's received money could not be put on an order. */
+export type UnplacedKind =
+  /** The order was cancelled or deleted: the money received for its slot has no order to settle. */
+  | 'CANCELLED_OR_DELETED_ORDER'
+  /** The order already owes (almost) nothing, for example it was paid some other way: its slot has nothing left to settle. */
+  | 'ORDER_ALREADY_SETTLED';
+
+/** One order that holds invoice money which could not be placed on it, with the rupee amount. */
+export interface UnplacedNote {
+  kind: UnplacedKind;
+  orderId: string;
+  /** Rupees (2 decimals), in invoice terms (a TDS part, when the invoice has TDS, is included). */
+  amount: number;
+}
+
+/** What {@link describeUnplacedMoney} needs. */
+export interface UnplacedInput {
+  /** Invoice gross amount (whole rupees). */
+  grossAmount: number;
+  /** Invoice net amount = gross - TDS (whole rupees). */
+  netAmount: number;
+  /** Total of the live INVOICE receipts (whole rupees). */
+  receivedNet: number;
+  /** EVERY order linked to the invoice, oldest first, with whether the allocation could pay it. */
+  links: Array<{ orderId: string; invoicedAmount: number; eligible: boolean }>;
+  /** What the allocation credited to each order in total (the sum of its rows' `paidAmount`). */
+  creditedByOrder: Map<string, number>;
+}
+
+/** What {@link describeUnplacedMoney} found. */
+export interface UnplacedReport {
+  /** Received money that no order took, in rupees. 0 when it is only rounding (under one rupee). */
+  unallocated: number;
+  /** Which orders hold that money (or, for a cancelled order, hold a share that moved to later orders). */
+  notes: UnplacedNote[];
+}
+
+/** Differences under this many rupees are the invoice's own whole-rupee rounding, not lost money. */
+const UNPLACED_TOLERANCE = 1;
+
+/**
+ * Report the received invoice money that did not end up on an order, so a person can look at it
+ * before the backfill is applied. Read-only: it never changes what the allocation does.
+ *
+ * Two situations are reported, per order:
+ * - **Cancelled or deleted order:** the part of the received money that falls on its slot of the invoice.
+ *   (The allocation skips such an order, so that money moves to the later orders or stays unplaced.)
+ * - **Order already settled:** an order that owes less than its slot (for example it was paid directly after
+ *   it was invoiced). The part of the money covering its slot that it could not take.
+ *
+ * `unallocated` is the money received that no order took at all (received - credited), with the
+ * sub-rupee rounding ignored.
+ * @param input the invoice figures, every linked order, and what the allocation credited
+ * @returns the unplaced total and the orders involved
+ */
+export function describeUnplacedMoney(input: UnplacedInput): UnplacedReport {
+  const { grossAmount, netAmount, receivedNet, links, creditedByOrder } = input;
+  if (receivedNet <= 0 || netAmount <= 0 || grossAmount <= 0) {
+    return { unallocated: 0, notes: [] };
+  }
+  // How much of the invoice (in gross rupees) the receipts cover; the same rule the allocation uses.
+  const covered =
+    receivedNet >= netAmount
+      ? grossAmount
+      : clean((receivedNet * grossAmount) / netAmount);
+  const overlap = (start: number, length: number): number =>
+    Math.max(0, Math.min(covered, start + length) - start);
+
+  const notes: UnplacedNote[] = [];
+
+  // Cancelled / deleted orders: their slots on the full line (every order, oldest first).
+  let fullStart = 0;
+  for (const link of links) {
+    if (!link.eligible && link.invoicedAmount > 0) {
+      const amount = roundToTwoDecimalPlaces(
+        overlap(fullStart, link.invoicedAmount),
+      );
+      if (amount > 0) {
+        notes.push({
+          kind: 'CANCELLED_OR_DELETED_ORDER',
+          orderId: link.orderId,
+          amount,
+        });
+      }
+    }
+    fullStart += link.invoicedAmount;
+  }
+
+  // Orders that could not take what covers their slot: the line the allocation really uses (eligible orders only).
+  let start = 0;
+  for (const link of links.filter((l) => l.eligible)) {
+    const covering = overlap(start, link.invoicedAmount);
+    const credited = creditedByOrder.get(link.orderId) ?? 0;
+    const shortfall = roundToTwoDecimalPlaces(covering - credited);
+    if (shortfall >= UNPLACED_TOLERANCE) {
+      notes.push({
+        kind: 'ORDER_ALREADY_SETTLED',
+        orderId: link.orderId,
+        amount: shortfall,
+      });
+    }
+    start += link.invoicedAmount;
+  }
+
+  let credited = 0;
+  for (const v of creditedByOrder.values()) credited += v;
+  const lost = roundToTwoDecimalPlaces(covered - credited);
+  return { unallocated: lost >= UNPLACED_TOLERANCE ? lost : 0, notes };
+}
