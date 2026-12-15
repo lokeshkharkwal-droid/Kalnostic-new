@@ -6168,7 +6168,11 @@ export class OrderService {
   ): BillingFigures {
     const fig = this.orderLevelFigures(order, 'collection');
     const mine = this.collectionPayments(order, collectorId);
-    const myPaid = mine.reduce((s, p) => s + toNum(p.paidAmount), 0);
+    // The cash of a receipt: the TDS part of a share the system wrote from an invoice receipt settles the order but was
+    // never received, so (like `orderLevelFigures`) it is not counted as paid or in a payment-mode bucket.
+    const cashOf = (p: BillingOrder['payments'][number]) =>
+      toNum(p.paidAmount) - (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
+    const myPaid = mine.reduce((s, p) => s + cashOf(p), 0);
     if (myPaid >= fig.paid) return fig;
     const factor = fig.paid > 0 ? myPaid / fig.paid : 0;
     const share = (n: number) => roundToTwoDecimalPlaces(n * factor);
@@ -6176,7 +6180,7 @@ export class OrderService {
       roundToTwoDecimalPlaces(
         mine
           .filter((p) => p.paymentMode === m)
-          .reduce((s, p) => s + toNum(p.paidAmount), 0),
+          .reduce((s, p) => s + cashOf(p), 0),
       );
     return {
       gross: share(fig.gross),
