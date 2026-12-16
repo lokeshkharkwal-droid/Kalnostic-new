@@ -325,6 +325,23 @@ export class LabReportValueChangedException extends KaltrosException {
 }
 
 /**
+ * 409 — the test's parameter definition changed after the technician's screen loaded it (a parameter was added, removed or
+ * replaced, or a formula, decimal places, parameter code, parameter type or result type changed). Saving that screen would let
+ * the server recalculate the typed numbers with the new definition and store something the technician never saw, so nothing is
+ * written. The screen keeps what was typed, shows what changed, and the technician saves again after reviewing it.
+ */
+export class LabReportDefinitionChangedException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'LAB_REPORT_DEFINITION_CHANGED',
+      "This test's parameters or formulas were changed while this screen was open. The report was not saved. Review what changed, then save again.",
+      { id },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
  * 409 — safety net, not reachable through the real app today. Every genuine
  * `LabReport` is only ever created by `OrderSampleService
  * .ensureLabReportsForAcceptedSample`, which runs after the sample it's for
@@ -500,6 +517,26 @@ export class InvalidResultParamException extends KaltrosException {
       'INVALID_RESULT_PARAM',
       'One of the submitted results does not belong to this report’s test',
       { labReportId, resultParamId },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — `PATCH .../:id/results` was sent a `referenceRangeId` that belongs to a DIFFERENT result
+ * parameter than the value it is saved with. Reports (Trend Report, printout) flag a result
+ * against the range saved with it, so another parameter's range would give a wrong Low/High.
+ */
+export class InvalidReferenceRangeException extends KaltrosException {
+  constructor(
+    labReportId: string,
+    resultParamId: string,
+    referenceRangeId: string,
+  ) {
+    super(
+      'INVALID_REFERENCE_RANGE',
+      'One of the submitted reference ranges does not belong to its parameter',
+      { labReportId, resultParamId, referenceRangeId },
       HttpStatus.UNPROCESSABLE_ENTITY,
     );
   }

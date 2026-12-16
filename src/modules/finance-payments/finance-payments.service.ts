@@ -403,6 +403,11 @@ export class FinancePaymentsService {
   ): Prisma.PaymentDetailsWhereInput {
     const where: Prisma.PaymentDetailsWhereInput = {
       tenantId,
+      // Rows the system wrote to carry an invoice receipt onto the invoice's orders
+      // are not separate payments: the receipt itself is already listed (and summed)
+      // from the invoice side, so counting these too would double every invoice
+      // receipt.
+      invoicePaymentId: null,
     };
     const and: Prisma.PaymentDetailsWhereInput[] = [];
 

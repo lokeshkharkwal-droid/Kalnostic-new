@@ -18,6 +18,11 @@ docs {
   Pending | Partial Pending | Saved → Validation Pending (LABORATORY.docx
   §2.2, §4.6). Sends the results for validation.
 
+  Minimum result: the report needs at least one real value on a parameter that is STILL in the test, or at least one attached file.
+  A value kept on a parameter removed from the test since it was saved stays stored and is shown read-only (`isRemoved` on
+  Get Report) but does not count: a report whose only value is one of those is refused with 422 `LAB_REPORT_RESULTS_REQUIRED`
+  (nothing changes, nothing is deleted). Reports already Saved or Submitted are not changed by this rule.
+
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409
   `INVALID_LAB_REPORT_TRANSITION` if the report isn't in an allowed status.
 }

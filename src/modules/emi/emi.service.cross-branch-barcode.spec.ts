@@ -3,8 +3,10 @@ import { EmiService } from './emi.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UploadsService } from '../uploads/uploads.service';
 import { AdapterLogsService } from '../adapter-logs/adapter-logs.service';
+import { TenantTimeZoneService } from '../tenant/tenant-timezone.service';
 import { SubmitResultBody } from './dto/submit-result.dto';
 import { BRANCH_NOT_LINKED_MESSAGE } from './entities/emi-response.entity';
+import { withReportLockFakes } from './report-lock.spec-support';
 
 /**
  * Regression for the "create at Branch A → transfer to Branch B → accept + assign a
@@ -150,19 +152,22 @@ describe('EmiService — cross-branch clone barcode (Tenant-MD provenance match)
     orderSampleTest: { findFirst: jest.fn().mockResolvedValue(null) },
     adapterResult: { create: jest.fn().mockResolvedValue({}) },
     labReportResultValue: { upsert: jest.fn().mockResolvedValue({}) },
-    labReport: { update: jest.fn().mockResolvedValue({}) },
+    labReport: { updateMany: jest.fn().mockResolvedValue({}) },
   });
 
   const makeService = (tx: ReturnType<typeof buildTx>) => {
     const prisma = {
       withTenant: jest.fn((_tid: string, cb: (t: unknown) => unknown) =>
-        cb(tx),
+        cb(withReportLockFakes(tx)),
       ),
     } as unknown as PrismaService;
     return new EmiService(
       prisma,
       {} as unknown as UploadsService,
       { record: jest.fn() } as unknown as AdapterLogsService,
+      {
+        getTimeZone: jest.fn().mockResolvedValue('Asia/Kolkata'),
+      } as unknown as TenantTimeZoneService,
     );
   };
 
@@ -222,8 +227,8 @@ describe('EmiService — cross-branch clone barcode (Tenant-MD provenance match)
       upsertCalls[0]?.[0].where.labReportId_resultParamId.labReportId,
     ).toBe('repB');
 
-    expect(tx.labReport.update).toHaveBeenCalledTimes(1);
-    const updateCalls = tx.labReport.update.mock.calls as unknown as Array<
+    expect(tx.labReport.updateMany).toHaveBeenCalledTimes(1);
+    const updateCalls = tx.labReport.updateMany.mock.calls as unknown as Array<
       [{ where: { id: string }; data: { status: string } }]
     >;
     expect(updateCalls[0]?.[0].where.id).toBe('repB');
@@ -242,7 +247,7 @@ describe('EmiService — cross-branch clone barcode (Tenant-MD provenance match)
     // Nothing written at all — not even the AdapterResult audit row.
     expect(tx.adapterResult.create).not.toHaveBeenCalled();
     expect(tx.labReportResultValue.upsert).not.toHaveBeenCalled();
-    expect(tx.labReport.update).not.toHaveBeenCalled();
+    expect(tx.labReport.updateMany).not.toHaveBeenCalled();
   });
 
   it('ISOLATION: getOrders for a Branch-A-only adapter is rejected with a branch error', async () => {

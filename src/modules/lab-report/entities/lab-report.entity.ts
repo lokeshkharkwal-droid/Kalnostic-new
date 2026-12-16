@@ -196,6 +196,14 @@ export interface LabReportResultParam {
    * technician's own text for this report (`LabReportParameterNote`) replaces it
    * on this report. Never written from the technician screen. */
   notes: string | null;
+  /**
+   * Set (true) on the report's detail, for a parameter that was removed from the test (or whose test
+   * was deleted) after a result was saved on this report, and that still has that saved result here.
+   * On a FINISHED report it lets the screen show that result like the printout does; on an UNFINISHED
+   * one (W1) it shows the saved value read-only: it cannot be edited or submitted as a normal value,
+   * and the server refuses a save that names it. Absent otherwise.
+   */
+  isRemoved?: boolean;
 }
 
 /** Full detail response: the report plus its (possibly all-null) content
@@ -206,6 +214,12 @@ export interface LabReportResultParam {
  * instead (flattened, see `LabReportService.findByIdForApi`). */
 export type LabReportDetailWithContent = LabReportDetail & {
   contentSections: LabReportContentSections;
+  /** W3: `true` when the five texts and the test name were frozen at validation (finished reports validated after W3). */
+  contentFrozen: boolean;
+  /** When the content was frozen (ISO 8601), or null when it is not frozen. */
+  contentFrozenAt: string | null;
+  /** The test name frozen at validation, or null when the content is not frozen (the screen then uses the live name). */
+  frozenTestName: string | null;
   /** One entry per result parameter that has an Overall Result applied —
    * NOT one per report (see `LabReportOverallResult`'s doc comment). A
    * parameter with nothing applied simply has no entry here. */
@@ -213,6 +227,8 @@ export type LabReportDetailWithContent = LabReportDetail & {
   /** One entry per result parameter whose Note the technician changed on THIS
    * report (see `LabReportParameterNote`); the rest inherit the configured Note. */
   parameterNotes: LabReportParameterNote[];
+  /** Fingerprint of the test's LIVE parameter definition (W8). The screen sends it back on Save. */
+  definitionFingerprint: string;
   resultParams: LabReportResultParam[];
 };
 
@@ -234,10 +250,19 @@ export type LabReportDetailApiResponse = LabReportWorklistRow &
       }
     >;
     contentSections: LabReportContentSections;
+    /** W3: the five texts and the test name were frozen at validation. `false` for an old finished report and for every
+     * unfinished one; for an old FINISHED report (status Result Done and later) it means "follows Master Data". */
+    contentFrozen: boolean;
+    /** When it was frozen (ISO 8601); null when not frozen. */
+    contentFrozenAt: string | null;
+    /** The test name frozen at validation; null when not frozen (use the live name). */
+    frozenTestName: string | null;
     /** Which Notes sections print, and whether the technician may choose. */
     notesPrint: LabReportNotesPrint;
     overallResults: LabReportOverallResult[];
     parameterNotes: LabReportParameterNote[];
+    /** Fingerprint of the test's LIVE parameter definition (W8). The screen sends it back on Save. */
+    definitionFingerprint: string;
     resultParams: LabReportResultParam[];
   };
 

@@ -71,6 +71,8 @@ function service(
   values: ReturnType<typeof value>[],
   live: ReturnType<typeof liveParam>[],
   parameterNotes: Array<{ resultParamId: string; content: string }> = [],
+  /** Extra fields of the loaded detail (for example the W3 frozen content flags). */
+  repExtra: Record<string, unknown> = {},
 ) {
   const rep = {
     id: 'r1',
@@ -122,6 +124,7 @@ function service(
     },
     attachments: [],
     resultValues: values,
+    ...repExtra,
   };
   const svc = Object.create(LabReportService.prototype) as LabReportService;
   Object.assign(svc, {
@@ -156,6 +159,8 @@ function service(
       labTestReferenceRange: {
         findMany: jest.fn().mockResolvedValue([{ id: 'rr1', ...RANGE }]),
       },
+      // Approve freezes the signatories into the report's frozen-content row; print reads it back (none = live).
+      labReportFrozenContent: { findFirst: jest.fn().mockResolvedValue(null) },
       labReportOverallResult: { findMany: jest.fn().mockResolvedValue([]) },
     },
   });
@@ -337,5 +342,154 @@ describe('a report without a usable frozen decision follows the live rules, and 
       parameter_name: 'Glucose (renamed)',
       observed1: UNDERLINE_SPAN,
     });
+  });
+});
+
+/**
+ * W3/W4: the test name and the five texts. The print takes them from the same loaded detail the screen shows
+ * (`loadReportDetail`), so a finished report prints what it was validated with.
+ */
+describe('the printed test name and interpretation texts follow the frozen content', () => {
+  const frozenDetail = {
+    contentFrozen: true,
+    contentFrozenAt: '2026-12-15T06:30:00.000Z',
+    frozenTestName: 'Glucose Fasting (as validated)',
+    contentSections: {
+      usefulFor: 'FROZEN useful',
+      interpretation: 'FROZEN interpretation',
+      limitations: null,
+      remarks: 'FROZEN remarks',
+      references: 'FROZEN references',
+    },
+  };
+  const vars = async (svc: LabReportService) =>
+    (
+      (await svc.buildPrintContext('r1', 't1', 'A', false)) as unknown as {
+        variables: Record<string, string>;
+      }
+    ).variables;
+
+  it('a finished report with frozen content prints the frozen test name and texts, with the empty one empty', async () => {
+    const svc = service(
+      LabReportStatus.APPROVED,
+      [value({ printSnapshot: frozenAsThen() })],
+      [liveParam()],
+      [],
+      frozenDetail,
+    );
+    const v = await vars(svc);
+    expect(v.test_name).toBe('Glucose Fasting (as validated)'); // not the live "Glucose test"
+    expect(v.useful_for).toBe('FROZEN useful');
+    expect(v.interpretation).toBe('FROZEN interpretation');
+    expect(v.limitations).toBe('');
+    expect(v.remarks).toBe('FROZEN remarks');
+    expect(v.references).toBe('FROZEN references');
+  });
+
+  it('a finished report WITHOUT frozen content (finished before W3) prints the live test name', async () => {
+    const svc = service(
+      LabReportStatus.APPROVED,
+      [value({ printSnapshot: frozenAsThen() })],
+      [liveParam()],
+      [],
+      { contentFrozen: false, contentFrozenAt: null, frozenTestName: null },
+    );
+    expect((await vars(svc)).test_name).toBe('Glucose test');
+  });
+
+  it('a frozen but empty test name prints empty, not the live name', async () => {
+    const svc = service(
+      LabReportStatus.APPROVED,
+      [value({ printSnapshot: frozenAsThen() })],
+      [liveParam()],
+      [],
+      { ...frozenDetail, frozenTestName: '' },
+    );
+    expect((await vars(svc)).test_name).toBe('');
+  });
+
+  it('an unfinished report is not frozen, so it prints the live name', async () => {
+    const svc = service(LabReportStatus.SAVED, [value()], [liveParam()], [], {
+      contentFrozen: false,
+      contentFrozenAt: null,
+      frozenTestName: null,
+    });
+    expect((await vars(svc)).test_name).toBe('Glucose test');
+  });
+
+  it('SCREEN = PRINT: the same real loadReportDetail feeds both, after Master Data changed the test text and name', async () => {
+    const svc = service(
+      LabReportStatus.APPROVED,
+      [value({ printSnapshot: frozenAsThen() })],
+      [liveParam()],
+    );
+    const loaded = (await svc.findById('r1', 't1', 'A')) as unknown as Record<
+      string,
+      unknown
+    >;
+    const prisma = (svc as unknown as { prisma: Record<string, unknown> })
+      .prisma;
+    Object.assign(prisma, {
+      labReport: {
+        ...(prisma.labReport as object),
+        findFirst: jest.fn().mockResolvedValue({
+          ...loaded,
+          tenantId: 't1',
+          labTestId: 'lt1',
+          usefulFor: null,
+          interpretationOfResults: null,
+          limitations: null,
+          remarks: null,
+          references: null,
+        }),
+      },
+      // Master Data TODAY: different wording, a new limitation
+      labTest: {
+        findFirst: jest.fn().mockResolvedValue({
+          usefulFor: 'TODAY useful',
+          interpretationOfResults: 'TODAY interpretation',
+          limitations: 'TODAY limitation',
+          remarks: 'TODAY remarks',
+          references: 'TODAY references',
+        }),
+      },
+      labReportFrozenContent: {
+        findFirst: jest.fn().mockResolvedValue({
+          testName: 'Glucose Fasting (as validated)',
+          usefulFor: 'FROZEN useful',
+          interpretationOfResults: 'FROZEN interpretation',
+          limitations: null,
+          remarks: 'FROZEN remarks',
+          references: 'FROZEN references',
+          src: 'VALIDATE',
+          frozenAt: new Date('2026-12-15T06:30:00.000Z'),
+        }),
+      },
+      labReportParameterNote: { findMany: jest.fn().mockResolvedValue([]) },
+    });
+    const realLoad = (
+      LabReportService.prototype as unknown as {
+        loadReportDetail: (...a: unknown[]) => Promise<unknown>;
+      }
+    ).loadReportDetail;
+    Object.assign(svc, {
+      getResultParams: jest.fn().mockResolvedValue([]),
+      findById: (...a: unknown[]) => realLoad.apply(svc, a),
+    });
+
+    const screen = (await svc.findById('r1', 't1', 'A')) as unknown as {
+      contentSections: Record<string, string | null>;
+      frozenTestName: string;
+    };
+    const printed = await vars(svc);
+
+    expect(printed.test_name).toBe(screen.frozenTestName);
+    expect(printed.useful_for).toBe(screen.contentSections.usefulFor);
+    expect(printed.interpretation).toBe(screen.contentSections.interpretation);
+    expect(printed.limitations).toBe(screen.contentSections.limitations ?? '');
+    expect(printed.remarks).toBe(screen.contentSections.remarks);
+    expect(printed.references).toBe(screen.contentSections.references);
+    // and neither shows today's master wording
+    expect(JSON.stringify(printed)).not.toContain('TODAY');
   });
 });

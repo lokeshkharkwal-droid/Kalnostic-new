@@ -507,6 +507,72 @@ describe('OrderService — Registration report actor scope', () => {
       );
       expect(sum.paid).toBe(3000);
     });
+
+    describe('a share the system wrote from an invoice receipt (its TDS part is not cash)', () => {
+      // ₹1000 order. Someone else took ₹400 cash. My receipt is the order's share of an invoice receipt: ₹600 settled,
+      // of which ₹60 is TDS (never received) and ₹540 is the cash that came in by bank transfer.
+      const shared = () =>
+        order('T1', {
+          createdBy: OTHER,
+          payments: [
+            pay({
+              paidAmount: 400,
+              paymentMode: PaymentMode.CASH,
+              collectedBy: OTHER,
+            }),
+            pay({
+              paidAmount: 600,
+              tdsDeduction: 60,
+              invoicePaymentId: 'inv-pay-1',
+              paymentMode: PaymentMode.BANK_TRANSFER,
+              collectedBy: ME,
+            }),
+          ],
+        });
+
+      it('cards: my paid and my bank-transfer amount are the CASH of my share (₹540), not ₹600', async () => {
+        orderFindMany.mockResolvedValue([shared()]);
+        const sum = await service.billingSummary(
+          'tenant-1',
+          'branch-1',
+          'collection',
+          'userwise',
+          query(),
+          { personId: ME },
+        );
+        expect(sum).toMatchObject({ paid: 540, bankTransfer: 540, cash: 0 });
+      });
+
+      it('cards = Σ of my rows: the one row I collected also lists the ₹540', async () => {
+        orderFindMany.mockResolvedValue([shared()]);
+        const rows = await service.billingRecords(
+          'tenant-1',
+          'branch-1',
+          'collection',
+          'userwise',
+          query(),
+          { personId: ME },
+        );
+        expect(rows.total).toBe(1);
+        expect(rows.data[0]!.paidAmount).toBe(540);
+        expect(rows.data[0]!.bankTransfer).toBe(540);
+      });
+
+      it('when I collected everything on the order, my totals are the order totals (cash only, TDS kept out)', async () => {
+        const only = shared();
+        only.payments = [only.payments[1]!];
+        orderFindMany.mockResolvedValue([only]);
+        const sum = await service.billingSummary(
+          'tenant-1',
+          'branch-1',
+          'collection',
+          'userwise',
+          query(),
+          { personId: ME },
+        );
+        expect(sum).toMatchObject({ paid: 540, bankTransfer: 540, tds: 60 });
+      });
+    });
   });
 
   describe('Billing / Cancel', () => {

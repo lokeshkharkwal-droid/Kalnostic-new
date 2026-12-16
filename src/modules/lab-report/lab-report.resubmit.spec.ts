@@ -38,6 +38,13 @@ function build(opts: {
         return Promise.resolve({ count: 0 });
       }),
     },
+    // The frozen wording (test name + interpretation texts) is dropped with the frozen print, by the same helper.
+    labReportFrozenContent: {
+      updateMany: jest.fn(() => {
+        order.push('unfreeze-content');
+        return Promise.resolve({ count: 0 });
+      }),
+    },
   };
   const recordHistory = jest.fn().mockResolvedValue(undefined);
   const lockReportForWrite = jest.fn(() => {
@@ -99,14 +106,23 @@ describe('resubmit() sends the report back to Saved for correction', () => {
       status: LabReportStatus.RESULT_REJECTED,
     });
     await svc.resubmit('r1', T, 'b1', 'actor');
-    expect(order).toEqual(['lock', 'unfreeze', 'status']);
+    expect(order).toEqual(['lock', 'unfreeze', 'unfreeze-content', 'status']);
     expect(tx.labReportResultValue.updateMany).toHaveBeenCalledWith({
       where: {
-        labReportId: 'r1',
+        labReportId: { in: ['r1'] },
         tenantId: T,
         printSnapshot: { not: Prisma.DbNull },
       },
       data: { printSnapshot: Prisma.DbNull },
+    });
+  });
+
+  it("also drops the frozen wording (soft-deleted), so the next Validate freezes that day's content afresh", async () => {
+    const { svc, tx } = build({ status: LabReportStatus.ERROR_REPORTED });
+    await svc.resubmit('r1', T, 'b1', 'actor');
+    expect(tx.labReportFrozenContent.updateMany).toHaveBeenCalledWith({
+      where: { labReportId: { in: ['r1'] }, tenantId: T, deletedAt: null },
+      data: { deletedAt: expect.any(Date) as Date },
     });
   });
 
@@ -120,6 +136,7 @@ describe('resubmit() sends the report back to Saved for correction', () => {
     );
     expect(tx.labReport.update).not.toHaveBeenCalled();
     expect(tx.labReportResultValue.updateMany).not.toHaveBeenCalled();
+    expect(tx.labReportFrozenContent.updateMany).not.toHaveBeenCalled();
     expect(recordHistory).not.toHaveBeenCalled();
   });
 
