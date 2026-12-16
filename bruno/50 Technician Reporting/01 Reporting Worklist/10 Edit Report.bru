@@ -19,7 +19,8 @@ docs {
   Sends the report back for correction; Enter → edit values → Submit returns
   it to Validation Pending.
 
-  Drops the report's frozen print (`printSnapshot`, written by Validate): while
+  Drops the report's frozen print (`printSnapshot`, written by Validate) AND its frozen test name and texts
+  (the record is soft-deleted; the technician's own texts are kept): while
   the report is back in Saved it is not printable, and the next Validate freezes
   it again under the rules of that day. Error Reported, Re-run and the sample
   return do the same.

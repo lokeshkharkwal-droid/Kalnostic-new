@@ -8,6 +8,7 @@ import {
   LabReportHistory,
   LabReportNoteCategory,
   LabReportStatus,
+  LabReportFreezeSource,
   LabReportVersionEndState,
   MessagingChannel,
   OrderStatus,
@@ -47,6 +48,8 @@ import {
   type NoteCounts,
 } from '../../common/utils';
 import { recomputeCalculatedValues } from './utils/recompute-calculated-values';
+import { lockReportRows } from './utils/report-row-lock.util';
+import { definitionFingerprint } from './utils/definition-fingerprint.util';
 import { TenantService } from '../tenant/tenant.service';
 import { UserDepartmentScopeService } from '../department/user-department-scope.service';
 import { ReferralCreditService } from '../referral-credit/referral-credit.service';
@@ -70,7 +73,6 @@ import { UpsertResultValuesDto } from './dto/upsert-result-values.dto';
 import { ReferenceRangeQueryDto } from './dto/reference-range-query.dto';
 import { ReferenceRangeMethodsQueryDto } from './dto/reference-range-methods-query.dto';
 import { ReferenceRangeCandidatesQueryDto } from './dto/reference-range-candidates-query.dto';
-import { TrendReportQueryDto } from './dto/trend-report-query.dto';
 import {
   CreateLabReportNoteDto,
   ListLabReportNotesDto,
@@ -161,7 +163,9 @@ import {
   ProvisionalReleaseConflictException,
   ProvisionalReportNotAllowedException,
   LabReportValueChangedException,
+  LabReportDefinitionChangedException,
   LabTestCatalogueMissingException,
+  InvalidReferenceRangeException,
   InvalidResultParamException,
   LabReportAlreadyLockedException,
   LabReportNotLockedException,
@@ -177,7 +181,6 @@ import {
   candidateAgeMatch,
   candidateAgeRank,
   compareRangeCandidates,
-  computeTrendFlag,
   type ExactAge,
   genderMatches,
   isExactAgeMatch,
@@ -187,10 +190,35 @@ import {
   toRangeLimits,
 } from './utils/reference-range.util';
 import {
-  buildResultPrintSnapshot,
   parseResultPrintSnapshot,
   ResultPrintSnapshot,
 } from './utils/print-snapshot.util';
+import {
+  clearReportFreeze,
+  freezeDigest,
+  freezeReport,
+  FreezeMode,
+  loadFrozenContent,
+  planFreeze,
+} from './utils/report-freeze.util';
+import {
+  loadFrozenSignatories,
+  writeFrozenSignatories,
+} from './utils/frozen-signatories.util';
+import {
+  AUDITED_READING_SELECT,
+  RESULT_EDITED_AFTER_VALIDATION_ACTION,
+  collectEditsAfterValidation,
+  RESULTS_CLEARED_BY_RERUN,
+  RESULTS_CLEARED_FOR_REPEAT,
+  describeResultsClearedByRerun,
+} from './utils/result-edit-after-validation.util';
+import {
+  FrozenContentRecord,
+  overlayFrozenParams,
+  printedTestNameOf,
+  resolveFrozenSections,
+} from './utils/frozen-content.util';
 import { pickDisplayBranchId } from './utils/display-branch.util';
 import { findReceiverReturns } from '../accession/utils/returned-by-receiver.util';
 import { escapeLike } from '../accession/utils/like-escape.util';
@@ -433,6 +461,35 @@ function flagChoiceData(value: {
   };
 }
 
+const RESULT_PARAM_SELECT = {
+  id: true,
+  parameterName: true,
+  parameterCode: true,
+  resultType: true,
+  reportingUnit: true,
+  method: true,
+  sortOrder: true,
+  createdAt: true,
+  parameterType: true,
+  calculationFormula: true,
+  decimalPlaces: true,
+  resultSuggestions: true,
+  defaultValue: true,
+  groupName: true,
+  overallResultGroups: true,
+  // The parameter's Abnormal Flag Logic (v1.3): the Technician's Highlight dropdown starts on it.
+  abnormalFlagLogic: true,
+  // The configured Note: the default the Notes icon shows (and prints) until
+  // the technician writes their own for this report.
+  notes: true,
+} satisfies Prisma.LabTestResultParamSelect;
+
+/** What reading a test's parameters needs: the Prisma client, or a transaction (see the W8 re-check under the lock). */
+type ParamReader = Pick<
+  Prisma.TransactionClient,
+  'labTestResultParam' | 'branchLabPanelTest' | 'branchLabTest'
+>;
+
 @Injectable()
 export class LabReportService {
   constructor(
@@ -668,15 +725,14 @@ export class LabReportService {
     tenantId: string,
     reportIds: string[],
   ): Promise<void> {
-    if (reportIds.length === 0) return;
     // The order row(s) first, then the reports: the SAME order an order Cancel uses
     // (order row, then its reports). A tube update that follows (Re-run, Retrieve,
     // Repeat...) re-checks the tube's order, so it needs that row too; without this
     // first step a Cancel landing at the same moment deadlocked with us (a 500).
     // NO KEY UPDATE is enough to queue behind / in front of Cancel's FOR UPDATE and
     // does not hold up unrelated writes that only reference the order (payments).
-    await tx.$queryRaw`SELECT o.id FROM orders o WHERE o.tenant_id = ${tenantId} AND o.id IN (SELECT oi.order_id FROM lab_reports lr JOIN order_items oi ON oi.id = lr.order_item_id WHERE lr.tenant_id = ${tenantId} AND lr.id IN (${Prisma.join(reportIds)})) ORDER BY o.id FOR NO KEY UPDATE`;
-    await tx.$queryRaw`SELECT id FROM lab_reports WHERE tenant_id = ${tenantId} AND id IN (${Prisma.join(reportIds)}) ORDER BY id FOR UPDATE`;
+    // The SQL lives in the shared helper, which the analyzer fill (EMI) uses too.
+    await lockReportRows(tx, tenantId, reportIds);
   }
 
   /**
@@ -752,7 +808,9 @@ export class LabReportService {
    *  - one `returned_for_repeat` history row keeps the status the report had and
    *    names which of the five Notes sections held text. The text itself is NOT
    *    kept (it is rich-text HTML, and the Audit Trail shows the note as is), so
-   *    clearing those five sections is final.
+   *    clearing those five sections is final. The same row also lists the result
+   *    VALUES that were cleared ("Results cleared for the repeat — Hemoglobin:
+   *    9.5 g/dL"), so what the report said stays readable.
    * Soft-deleted rows stay in the database.
    * Reports that were never worked on go through the same steps harmlessly.
    * @param tx the caller's transaction
@@ -794,6 +852,18 @@ export class LabReportService {
       });
     }
     const byReport = { labReportId: { in: reportIds }, deletedAt: null };
+    // The repeat starts a new cycle: whatever the report froze (print snapshots and frozen content) goes with it,
+    // through the same helper Edit Report and Re-Run use. (A validated report cannot be returned, but this also
+    // runs for a re-run with a fresh sample, so it is cleared explicitly instead of trusting that.)
+    // What each report said, for its Audit Trail line, read before the readings are cleared (every trigger comes through here:
+    // a Repeat, a sample returned to its origin branch and a "Re-run with a fresh sample").
+    const clearedResults = await this.describeResultsToClear(
+      tx,
+      tenantId,
+      reportIds,
+      RESULTS_CLEARED_FOR_REPEAT,
+    );
+    await this.clearReportFreeze(tx, tenantId, reportIds);
     await tx.labReportResultValue.updateMany({
       where: byReport,
       // The row is only soft-deleted, and a later save (or an analyzer result) revives the very same
@@ -917,9 +987,14 @@ export class LabReportService {
         LabReportStatus.PENDING,
         'returned_for_repeat',
         actorId ?? 'system',
-        cleared.length > 0
-          ? `Notes cleared for the repeat: ${cleared.join(', ')}`
-          : undefined,
+        [
+          cleared.length > 0
+            ? `Notes cleared for the repeat: ${cleared.join(', ')}`
+            : null,
+          clearedResults.get(r.id) ?? null,
+        ]
+          .filter((part): part is string => part !== null)
+          .join(' · ') || undefined,
       );
     }
   }
@@ -3492,15 +3567,26 @@ export class LabReportService {
     // B2B Referral Panel isolation: block reading another panel's report by id.
     assertLabReportPanelOwnership(report, getReferralPanelId());
 
+    // W3/W4: a FINISHED report shows what was frozen when it was validated. Read only while the report is printable
+    // (a record left on an unfinished report is never shown). No record = not frozen (an old report): the master
+    // texts apply and the response says so.
+    const frozen = isReportPrintable(report.status)
+      ? await loadFrozenContent(this.prisma, tenantId, id)
+      : null;
     const [contentSections, resultParams, overallResultRows, parameterNotes] =
       await Promise.all([
-        this.getContentSections(tenantId, report.labTestId, {
-          usefulFor: report.usefulFor,
-          interpretationOfResults: report.interpretationOfResults,
-          limitations: report.limitations,
-          remarks: report.remarks,
-          references: report.references,
-        }),
+        this.getContentSections(
+          tenantId,
+          report.labTestId,
+          {
+            usefulFor: report.usefulFor,
+            interpretationOfResults: report.interpretationOfResults,
+            limitations: report.limitations,
+            remarks: report.remarks,
+            references: report.references,
+          },
+          frozen,
+        ),
         this.getResultParams(
           report.labTestId,
           report.orderItem.branchLabPanelId,
@@ -3524,10 +3610,84 @@ export class LabReportService {
     return {
       ...report,
       contentSections,
+      // W3/W4: whether the texts above and the test name below were frozen at validation. `false` for every
+      // report finished before the freeze existed (never back-filled): those still follow Master Data.
+      contentFrozen: frozen !== null,
+      contentFrozenAt: frozen ? frozen.frozenAt.toISOString() : null,
+      frozenTestName: frozen ? (frozen.testName ?? '') : null,
       overallResults,
       parameterNotes,
-      resultParams,
+      // W8: fingerprint of the LIVE definition (made before removed parameters are added back for display), sent back by the
+      // screen on Save so a definition change while it was open is caught instead of silently recalculating typed values.
+      definitionFingerprint: definitionFingerprint(resultParams),
+      // Follow-up to W4: a FINISHED report's parameter rows (name, group, order, configured Note) come from the frozen
+      // snapshot, as the printout does; an unfinished report and a reading with no snapshot keep the live parameter.
+      resultParams: this.overlayFinishedParams(
+        report,
+        await this.withRemovedResultParams(report, resultParams),
+      ),
     };
+  }
+
+  /**
+   * Show a finished report's parameters as they were when it was validated (see `overlayFrozenParams`). Does nothing
+   * while the report is not printable.
+   */
+  private overlayFinishedParams(
+    report: {
+      status: LabReportStatus;
+      labTestId: string | null;
+      resultValues: Array<{ resultParamId: string; printSnapshot: unknown }>;
+    },
+    params: LabReportResultParam[],
+  ): LabReportResultParam[] {
+    if (!isReportPrintable(report.status)) return params;
+    return overlayFrozenParams(params, report.resultValues, {
+      sortByFrozenOrder: report.labTestId !== null,
+    });
+  }
+
+  /**
+   * A parameter removed from the test since a result was saved on this report (or the whole test deleted) must still show that
+   * saved result on screen, on a FINISHED report (shown from what was frozen when it was validated, as print already is) and,
+   * since W1, on an UNFINISHED one too, so a technician never loses sight of a value that is stored on the report. Adds the
+   * soft-deleted parameters of this report's OWN test that have a saved result on THIS report, each marked `isRemoved`, in
+   * Master Data order. Costs one query, and only when a saved result has no live parameter.
+   * Only the DISPLAY list grows: entry, save and submit still validate against the live parameters (a removed one is read-only on
+   * an unfinished report and a request that names it is refused, `InvalidResultParamException`).
+   */
+  private async withRemovedResultParams(
+    report: {
+      tenantId: string;
+      status: LabReportStatus;
+      labTestId: string | null;
+      resultValues: Array<{ resultParamId: string }>;
+    },
+    live: LabReportResultParam[],
+  ): Promise<LabReportResultParam[]> {
+    if (!report.labTestId) return live;
+    const liveIds = new Set(live.map((p) => p.id));
+    const missing = [
+      ...new Set(report.resultValues.map((v) => v.resultParamId)),
+    ].filter((id) => !liveIds.has(id));
+    if (missing.length === 0) return live;
+    const removed = await this.prisma.labTestResultParam.findMany({
+      where: {
+        id: { in: missing },
+        labTestId: report.labTestId,
+        tenantId: report.tenantId,
+        deletedAt: { not: null },
+      },
+      select: RESULT_PARAM_SELECT,
+    });
+    // Defensive: a parameter already in the live list is never listed a second time.
+    const extra = removed.filter((p) => !liveIds.has(p.id));
+    if (extra.length === 0) return live;
+    return [...live, ...extra.map((p) => ({ ...p, isRemoved: true }))].sort(
+      (a, b) =>
+        a.sortOrder - b.sortOrder ||
+        a.createdAt.getTime() - b.createdAt.getTime(),
+    );
   }
 
   /**
@@ -3669,9 +3829,13 @@ export class LabReportService {
       attachments: report.attachments,
       multiStepProcess: report.multiStepProcess,
       contentSections: report.contentSections,
+      contentFrozen: report.contentFrozen,
+      contentFrozenAt: report.contentFrozenAt,
+      frozenTestName: report.frozenTestName,
       notesPrint: await this.resolveNotesPrint(tenantId, report),
       overallResults: report.overallResults,
       parameterNotes: report.parameterNotes,
+      definitionFingerprint: report.definitionFingerprint,
       resultParams: report.resultParams,
     };
   }
@@ -3787,6 +3951,8 @@ export class LabReportService {
    * a separate query, not an `include`. All-null when the report has no
    * override saved AND no linked `LabTest` (a panel item, a direct/free-text
    * entry, or a branch-only test with no tenant catalogue source).
+   * W3: with a `frozen` record (a finished report validated after W3) the texts come from it instead, the
+   * report's own override still winning, and the master is not read at all.
    */
   private async getContentSections(
     tenantId: string,
@@ -3798,7 +3964,10 @@ export class LabReportService {
       remarks: string | null;
       references: string | null;
     },
+    frozen: FrozenContentRecord | null = null,
   ): Promise<LabReportContentSections> {
+    // A frozen report never looks at the master: its own override wins, then what was frozen (null stays empty).
+    if (frozen) return resolveFrozenSections(reportOverrides, frozen);
     // `LabTest.tenantId` is nullable (NULL for SITE_ADMIN global templates).
     // The id is already the specific tenant-owned row resolved from
     // BranchLabTest.sourceLabTestId at report-creation time, so match on id
@@ -4199,13 +4368,14 @@ export class LabReportService {
   private async getResultParams(
     labTestId: string | null,
     branchLabPanelId?: string | null,
+    db: ParamReader = this.prisma,
   ): Promise<LabReportResultParam[]> {
-    if (labTestId) return this.fetchResultParams(labTestId);
+    if (labTestId) return this.fetchResultParams(labTestId, db);
     if (!branchLabPanelId) return [];
 
     // `BranchLabPanelTest.branchLabTestId` is a raw FK (no Prisma relation
     // field on the model) — resolve the member `BranchLabTest`s separately.
-    const panelTests = await this.prisma.branchLabPanelTest.findMany({
+    const panelTests = await db.branchLabPanelTest.findMany({
       where: { branchLabPanelId, deletedAt: null },
       select: { branchLabTestId: true },
       orderBy: { sortOrder: 'asc' },
@@ -4213,7 +4383,7 @@ export class LabReportService {
     const branchLabTestIds = panelTests.map((t) => t.branchLabTestId);
     if (branchLabTestIds.length === 0) return [];
 
-    const branchLabTests = await this.prisma.branchLabTest.findMany({
+    const branchLabTests = await db.branchLabTest.findMany({
       where: { id: { in: branchLabTestIds } },
       select: { id: true, sourceLabTestId: true },
     });
@@ -4226,38 +4396,18 @@ export class LabReportService {
     if (sourceLabTestIds.length === 0) return [];
 
     const paramsByTest = await Promise.all(
-      sourceLabTestIds.map((id) => this.fetchResultParams(id)),
+      sourceLabTestIds.map((id) => this.fetchResultParams(id, db)),
     );
     return paramsByTest.flat();
   }
 
   private async fetchResultParams(
     labTestId: string,
+    db: ParamReader = this.prisma,
   ): Promise<LabReportResultParam[]> {
-    return this.prisma.labTestResultParam.findMany({
+    return db.labTestResultParam.findMany({
       where: { labTestId, deletedAt: null },
-      select: {
-        id: true,
-        parameterName: true,
-        parameterCode: true,
-        resultType: true,
-        reportingUnit: true,
-        method: true,
-        sortOrder: true,
-        createdAt: true,
-        parameterType: true,
-        calculationFormula: true,
-        decimalPlaces: true,
-        resultSuggestions: true,
-        defaultValue: true,
-        groupName: true,
-        overallResultGroups: true,
-        // The parameter's Abnormal Flag Logic (v1.3): the Technician's Highlight dropdown starts on it.
-        abnormalFlagLogic: true,
-        // The configured Note: the default the Notes icon shows (and prints) until
-        // the technician writes their own for this report.
-        notes: true,
-      },
+      select: RESULT_PARAM_SELECT,
       // Test Entry must list parameters in the SAME order the admin configured
       // them in Master Data's "Add Result" section — i.e. the catalogue's
       // `sortOrder` (persisted from that grid's row order, and also what the
@@ -4384,6 +4534,10 @@ export class LabReportService {
    * `ReportAttachments`). This lets a technician proceed on tests whose result
    * is itself an attached file/image rather than a typed value, while a report
    * with neither a value nor an attachment is still blocked exactly as before.
+   *
+   * Only a value on a parameter that is still in the test counts. A value kept on a
+   * parameter removed since then stays stored and visible (read-only) but is not a
+   * current result, so it does not satisfy this rule on its own.
    */
   private async requireAtLeastOneResultValue(
     id: string,
@@ -4399,9 +4553,22 @@ export class LabReportService {
         observed1: { not: null },
         NOT: { observed1: '' },
       },
-      select: { observed1: true },
+      select: { resultParamId: true, observed1: true },
     });
-    if (readings.some((r) => (r.observed1 ?? '').trim() !== '')) return;
+    const real = readings.filter((r) => (r.observed1 ?? '').trim() !== '');
+    if (real.length > 0) {
+      // Only a value on a parameter that is STILL in the test counts. A value saved on a parameter that was removed since
+      // stays stored (and is shown read-only), but it is not a current result: a report whose only value is one of those is
+      // treated as empty here, exactly as the technician screen does, so it cannot be Saved or Submitted as a result.
+      const live = await this.prisma.labTestResultParam.findFirst({
+        where: {
+          id: { in: [...new Set(real.map((r) => r.resultParamId))] },
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+      if (live) return;
+    }
 
     const hasAttachment = await this.prisma.labReportAttachment.findFirst({
       where: { labReportId: id, tenantId, deletedAt: null },
@@ -4450,6 +4617,28 @@ export class LabReportService {
         allowed,
       );
     }
+  }
+
+  /**
+   * The second half of a status change made by a person (W7): the transition was checked on a read made BEFORE the row lock, so
+   * a Submit / Validate / Edit Report from another tab or another user may have committed in between. Look again, now that the
+   * lock is held, and refuse with the usual "not allowed from this status" error instead of applying the change on top of
+   * theirs (`validate` has always done this; the other transitions now do too). Reads only; call it right after
+   * `lockReportForWrite`.
+   * @returns the status found under the lock (undefined if the row is gone), for a caller that records it in the history
+   * @throws InvalidLabReportTransitionException when the report's status no longer allows the action
+   */
+  private async assertTransitionUnderLock(
+    tx: Prisma.TransactionClient,
+    id: string,
+    action: LabReportTransitionAction,
+  ): Promise<LabReportStatus | undefined> {
+    const locked = await tx.labReport.findUnique({
+      where: { id },
+      select: { status: true },
+    });
+    if (locked) this.assertTransition(action, locked.status);
+    return locked?.status;
   }
 
   private async recordHistory(
@@ -4565,6 +4754,14 @@ export class LabReportService {
       report.labTestId,
       orderItem?.branchLabPanelId ?? null,
     );
+    // W8, early check: a screen that was loaded before the test's definition changed gets the friendly conflict (and can keep
+    // what it typed), not the plain 422 below for a parameter that no longer exists. Checked again under the lock further down.
+    if (
+      dto.definitionFingerprint !== undefined &&
+      dto.definitionFingerprint !== definitionFingerprint(resultParams)
+    ) {
+      throw new LabReportDefinitionChangedException(id);
+    }
     const validParamIds = new Set(resultParams.map((p) => p.id));
     const paramNameById = new Map(
       resultParams.map((p) => [p.id, p.parameterName]),
@@ -4572,6 +4769,38 @@ export class LabReportService {
     for (const value of dto.values) {
       if (!validParamIds.has(value.resultParamId)) {
         throw new InvalidResultParamException(id, value.resultParamId);
+      }
+    }
+
+    // A saved reference range must be one of THAT parameter's own ranges: the Trend Report and the
+    // printout flag a result against the range saved with it, so another parameter's range (a stray
+    // or tampered id) would show a wrong Low/High. Only a range that exists and belongs to a
+    // different parameter is refused (a range replaced in Master Data since the screen loaded is
+    // only soft-deleted and still passes). No query when no range id is sent.
+    const sentRangeIds = [
+      ...new Set(
+        dto.values
+          .map((v) => v.referenceRangeId?.trim())
+          .filter((rangeId): rangeId is string => !!rangeId),
+      ),
+    ];
+    if (sentRangeIds.length > 0) {
+      const sentRanges = await this.prisma.labTestReferenceRange.findMany({
+        where: { id: { in: sentRangeIds } },
+        select: { id: true, paramId: true },
+      });
+      const paramOfRange = new Map(sentRanges.map((r) => [r.id, r.paramId]));
+      for (const value of dto.values) {
+        const rangeId = value.referenceRangeId?.trim();
+        if (!rangeId) continue;
+        const owner = paramOfRange.get(rangeId);
+        if (owner !== undefined && owner !== value.resultParamId) {
+          throw new InvalidReferenceRangeException(
+            id,
+            value.resultParamId,
+            rangeId,
+          );
+        }
       }
     }
 
@@ -4643,7 +4872,7 @@ export class LabReportService {
       // written now would change a report whose print is already frozen: look again under the lock.
       const fresh = await tx.labReport.findFirst({
         where: { id, tenantId, deletedAt: null },
-        select: { status: true },
+        select: { status: true, validatedAt: true },
       });
       const statusNow = fresh?.status ?? report.status;
       if (
@@ -4653,7 +4882,32 @@ export class LabReportService {
       ) {
         throw new LabReportResultsNotEditableException(id, statusNow);
       }
+      // W8, the authoritative check: the definition as it is NOW, under the lock and before anything is written. The early check
+      // above used a read made before the lock; a definition change that committed since is caught here. Nothing was written yet,
+      // so the 409 leaves the report exactly as it was.
+      if (dto.definitionFingerprint !== undefined) {
+        // Read through `tx`, NOT `this.prisma`: inside `withTenant` the app's own client is a different connection with no
+        // tenant set, and under row-level security it would see no parameters at all and refuse every Save.
+        const liveNow = await this.getResultParams(
+          report.labTestId,
+          orderItem?.branchLabPanelId ?? null,
+          tx,
+        );
+        if (dto.definitionFingerprint !== definitionFingerprint(liveNow)) {
+          throw new LabReportDefinitionChangedException(id);
+        }
+      }
       const now = new Date();
+
+      // A report validated before (it was reopened with Edit Report) says something to whoever already received it: what
+      // it said must stay provable. Keep the readings as they are now; the changes are written to the Audit Trail below.
+      const wasValidated = !!fresh?.validatedAt;
+      const readingsBefore = wasValidated
+        ? await tx.labReportResultValue.findMany({
+            where: { labReportId: id, tenantId, deletedAt: null },
+            select: AUDITED_READING_SELECT,
+          })
+        : [];
 
       // What is stored today for these parameters (deleted rows included: the unique key
       // ignores deletedAt) decides, per value, whether it is an analyzer's value the
@@ -4899,6 +5153,36 @@ export class LabReportService {
           actorId,
           now,
         );
+      }
+
+      // One Audit Trail entry per parameter whose value, unit, range text or method changed on a report that had been
+      // validated: who (the entry's actor), when (its time), what it said before and what it says now. An analyzer value
+      // the technician overwrote already has its own entry above. A re-derived calculated value is a change too.
+      if (wasValidated) {
+        const readingsAfter = await tx.labReportResultValue.findMany({
+          where: { labReportId: id, tenantId, deletedAt: null },
+          select: AUDITED_READING_SELECT,
+        });
+        const alreadyLogged = new Set(
+          overwritten.map((p) => p.value.resultParamId),
+        );
+        for (const line of collectEditsAfterValidation(
+          readingsBefore,
+          readingsAfter,
+          (resultParamId) => paramNameById.get(resultParamId) ?? resultParamId,
+          alreadyLogged,
+        )) {
+          await this.recordHistory(
+            tx,
+            tenantId,
+            id,
+            statusNow,
+            statusNow,
+            RESULT_EDITED_AFTER_VALIDATION_ACTION,
+            actorId,
+            line,
+          );
+        }
       }
     });
 
@@ -5264,102 +5548,6 @@ export class LabReportService {
     return { candidates };
   }
 
-  /**
-   * Trend Report (LABORATORY.docx §5.10) — this patient's full history of
-   * observed values for one result parameter, oldest first. The doc says this
-   * "already exists in Analytics, reuse the existing component/endpoint" —
-   * no such module exists anywhere in this codebase (confirmed: no
-   * AnalyticsModule, no trend endpoint, `DashboardModule` is unrelated
-   * business-summary widgets), so this is built fresh, extending
-   * `DeltaCheckService.findPreviousResultValue`'s same patient+parameter
-   * lookup shape (that method only needs the single most recent prior value;
-   * this needs the full series, oldest to newest, including the current
-   * report's own value so "now" shows in context).
-   *
-   * Date + Value, plus a narrow, quantitative-only Normal/High/Low `flag` on
-   * `observed1` (the primary value; `observed2` is returned unflagged, as
-   * secondary context only). This is NOT the deferred system-wide
-   * range-classification feature (see `TECHNICIAN-REPORTING-GAPS.md` — Critical
-   * Alert/Out of Range are still 100% manual, no automatic triggering anywhere).
-   * It's deliberately smaller: a read-only display flag for this one chart,
-   * computed by joining each value's already-resolved `referenceRangeId` back
-   * to its numeric `lowerLimit`/`upperLimit` (no re-run of `resolveReferenceRange`'s
-   * age/gender/methodology matching — that already happened once, at entry
-   * time). The `flag` WORD has no critical tier — it is intentionally just
-   * Normal/High/Low, by product decision. Each point also carries `rangeLimits`
-   * (that range's limits plus Critical Min / Critical Max, `null` with no range)
-   * only so the screen can colour a critical reading red. `flag` is `null`,
-   * never guessed, whenever there's no matched range or `observed1` isn't a
-   * finite number (qualitative results always fall into this case, since they
-   * resolve through `LabTestReferenceValue`, which has no numeric bounds at all).
-   */
-  async findTrend(
-    id: string,
-    tenantId: string,
-    branchId: string | null,
-    query: TrendReportQueryDto,
-  ) {
-    const activeBranchId = this.requireBranch(branchId);
-    const report = await this.prisma.labReport.findFirst({
-      where: { id, tenantId, branchId: activeBranchId, deletedAt: null },
-      include: { orderItem: { include: { order: true } } },
-    });
-    if (!report) throw new LabReportNotFoundException(id);
-
-    const values = await this.prisma.labReportResultValue.findMany({
-      where: {
-        tenantId,
-        resultParamId: query.resultParamId,
-        deletedAt: null,
-        labReport: {
-          orderItem: { order: { patientId: report.orderItem.order.patientId } },
-        },
-      },
-      orderBy: { enteredAt: 'asc' },
-    });
-
-    const rangeIds = [
-      ...new Set(
-        values
-          .map((v) => v.referenceRangeId)
-          .filter((rid): rid is string => rid != null),
-      ),
-    ];
-    const ranges =
-      rangeIds.length === 0
-        ? []
-        : await this.prisma.labTestReferenceRange.findMany({
-            where: { id: { in: rangeIds } },
-            select: {
-              id: true,
-              lowerLimit: true,
-              upperLimit: true,
-              criticalMin: true,
-              criticalMax: true,
-            },
-          });
-    const rangeById = new Map(ranges.map((r) => [r.id, r]));
-
-    return values.map((v) => {
-      const range = v.referenceRangeId
-        ? rangeById.get(v.referenceRangeId)
-        : undefined;
-      const flag = computeTrendFlag(v.observed1, range);
-      return {
-        labReportId: v.labReportId,
-        date: v.enteredAt,
-        observed1: v.observed1,
-        observed2: v.observed2,
-        unit: v.unit,
-        referenceDisplay: v.referenceDisplay,
-        flag,
-        // The range's numbers incl. Critical Min / Max, so the chart can colour a critical
-        // reading red (the `flag` word itself stays Low / Normal / High).
-        rangeLimits: range ? toRangeLimits(range) : null,
-      };
-    });
-  }
-
   // ── Print / Download Report ─────────────────────────────────────────────────
 
   /**
@@ -5581,11 +5769,18 @@ export class LabReportService {
         (allBranches && !!report.branchId && report.branchId !== branchId));
     const order = report.orderItem.order;
     const patient = order.patient;
-    const testOrPanel =
-      report.orderItem.branchLabTest ?? report.orderItem.branchLabPanel;
 
-    const signatories = await this.resolveStoredSignatories(report, tenantId);
-    const approver = await this.resolveApprovingDoctor(report, tenantId);
+    // A FINISHED report prints the signatories frozen when it was approved; no frozen copy (not approved yet, or an old
+    // report with no frozen-content row) resolves them live, as before.
+    const frozenSignatories = isReportPrintable(report.status)
+      ? await loadFrozenSignatories(this.prisma, tenantId, report.id)
+      : null;
+    const signatories = frozenSignatories
+      ? frozenSignatories.signatories
+      : await this.resolveStoredSignatories(report, tenantId);
+    const approver = frozenSignatories
+      ? frozenSignatories.approver
+      : await this.resolveApprovingDoctor(report, tenantId);
     const { timezone, dateFormat, timeFormat } =
       await this.tenantService.getLocale(tenantId);
 
@@ -5783,7 +5978,7 @@ export class LabReportService {
     // `lowerLimit`/`upperLimit` + configured `abnormalFlagLogic` so an
     // out-of-range QUANTITATIVE reading can be rendered in its configured
     // abnormal styling (Master Data → Reference Range). Same join as
-    // `findTrend`, plus `abnormalFlagLogic`.
+    // the Trend Report's flag rule, plus `abnormalFlagLogic`.
     const referenceRangeIds = [
       ...new Set(
         report.resultValues
@@ -5813,7 +6008,7 @@ export class LabReportService {
     // for a "…and High Low" style) only when styled, so `observed1`/`observed2` render as rich
     // text downstream (see `RICH_TEXT_KEYS` in `template-render.service` and
     // `buildTestBodyHtml`). `observed1` and `observed2` are classified independently against the
-    // same range and share the one per-parameter option — unlike the trend chart (`findTrend`),
+    // same range and share the one per-parameter option — unlike the Trend Report chart,
     // which flags `observed1` only.
     // `renderMark` turns a decision into markup; the decision itself comes either from the live
     // rules (`classifyObserved`) or, once the report is finished, from the frozen snapshot.
@@ -5942,15 +6137,11 @@ export class LabReportService {
         overall_result: overallResultByParamId.get(v.resultParamId) ?? '',
       };
     });
-    const printedTestName =
-      (testOrPanel && 'testName' in testOrPanel
-        ? testOrPanel.testName
-        : undefined) ??
-      (testOrPanel && 'panelName' in testOrPanel
-        ? testOrPanel.panelName
-        : undefined) ??
-      report.orderItem.direct ??
-      '';
+    // A finished report with frozen content prints the name it was validated with (the screen shows the same),
+    // otherwise the live name. One function works out the live name for the print and for the freeze.
+    const printedTestName = report.contentFrozen
+      ? (report.frozenTestName ?? '')
+      : printedTestNameOf(report.orderItem);
     const results = hideResults
       ? [pendingResultRow(printedTestName)]
       : realResults;
@@ -7627,6 +7818,7 @@ export class LabReportService {
 
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
+      await this.assertTransitionUnderLock(tx, id, 'save');
       const updated = await tx.labReport.update({
         where: { id },
         data: {
@@ -7666,6 +7858,7 @@ export class LabReportService {
 
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
+      await this.assertTransitionUnderLock(tx, id, 'submit');
       const updated = await tx.labReport.update({
         where: { id },
         data: {
@@ -7720,7 +7913,13 @@ export class LabReportService {
       if (locked) this.assertTransition('validate', locked.status);
       // The report becomes printable here, so this is the moment its print is frozen: the same
       // transaction as the status change, so there is never a printable report without its snapshot.
-      await this.freezeReportPrint(tx, tenantId, id);
+      await this.freezeReport(
+        tx,
+        tenantId,
+        id,
+        LabReportFreezeSource.VALIDATE,
+        'refresh',
+      );
       const updated = await tx.labReport.update({
         where: { id },
         data: {
@@ -7796,6 +7995,23 @@ export class LabReportService {
     await assertStatusAccess(report.status);
     await this.assertProvisionalAllowed(report, tenantId);
 
+    // Releasing from Validation Pending freezes the report in the transaction below. The released copy is built from
+    // today's Master Data BEFORE that, so take a digest of what the freeze would write first: if Master Data (the test
+    // name or texts, a parameter's name, group, order or style, a reference range) changes before the transaction
+    // freezes, the digests differ and the release is refused (409) instead of storing a copy that disagrees with the
+    // frozen report. Taken before the copy is built, so a change in between can only cause a refusal, never a mismatch.
+    const digestBefore =
+      report.status === LabReportStatus.VALIDATION_PENDING
+        ? freezeDigest(
+            await planFreeze(this.prisma, tenantId, id, {
+              src: LabReportFreezeSource.RELEASE_PROVISIONAL,
+              at: new Date(),
+              mode: 'refresh',
+              logger: this.logger,
+            }),
+          )
+        : null;
+
     // The released copy is what the report prints right now: build it from the live rules before the
     // transaction (the freeze below applies the very same rules). The row lock then re-checks that the
     // report did not change in between.
@@ -7845,7 +8061,22 @@ export class LabReportService {
       const now = new Date();
       const fromValidationPending =
         locked.status === LabReportStatus.VALIDATION_PENDING;
-      await this.freezeReportPrint(tx, tenantId, id);
+      // Releasing from Validation Pending validates the report on the way, so it is frozen now. Releasing from Result Done
+      // keeps what the earlier Validate froze: re-freezing would replace it with today's Master Data (D3b).
+      await this.freezeReport(
+        tx,
+        tenantId,
+        id,
+        LabReportFreezeSource.RELEASE_PROVISIONAL,
+        fromValidationPending ? 'refresh' : 'keep',
+        fromValidationPending && digestBefore !== null
+          ? (digest) => {
+              if (digest !== digestBefore) {
+                throw new ProvisionalReleaseConflictException(id);
+              }
+            }
+          : undefined,
+      );
       if (fromValidationPending) {
         // Releasing from Validation Pending validates the report on the way (no Validate click).
         await this.recordHistory(
@@ -8158,104 +8389,39 @@ export class LabReportService {
   }
 
   /**
-   * Freeze how every reading of a report prints (see `print-snapshot.util.ts`). Called by `validate()`
-   * inside its transaction; it overwrites any earlier snapshot, so a report that was reopened and is
-   * validated again adopts the rules of that day. A reading whose parameter no longer exists is left
-   * unfrozen (the print then follows the live rules and logs a warning).
-   *
-   * `updated_at` is left untouched: freezing is bookkeeping, not an edit of the reading.
+   * Freeze what a report shows once it is finished: how every reading prints (`print-snapshot.util.ts`, W2) and its
+   * test name and interpretation texts (W3), in the caller's transaction. The ONE entry point for freezing: Validate
+   * and the Provisional release both call it (see `report-freeze.util.ts` for the two modes). It overwrites in
+   * `refresh` mode, so a report that was reopened and is validated again adopts the definitions of that day.
+   * `updated_at` of the readings is left untouched: freezing is bookkeeping, not an edit.
    */
-  private async freezeReportPrint(
+  private async freezeReport(
     tx: Prisma.TransactionClient,
     tenantId: string,
     reportId: string,
+    src: LabReportFreezeSource,
+    mode: FreezeMode,
+    guard?: (digest: string) => void,
   ): Promise<void> {
-    const values = await tx.labReportResultValue.findMany({
-      where: { labReportId: reportId, tenantId, deletedAt: null },
-      select: {
-        id: true,
-        resultParamId: true,
-        observed1: true,
-        observed2: true,
-        flagOption: true,
-        highlightLogic: true,
-        referenceRangeId: true,
-      },
+    await freezeReport(tx, tenantId, reportId, {
+      src,
+      mode,
+      logger: this.logger,
+      ...(guard ? { guard } : {}),
     });
-    if (values.length === 0) return;
-    const params = await tx.labTestResultParam.findMany({
-      where: { id: { in: [...new Set(values.map((v) => v.resultParamId))] } },
-      select: {
-        id: true,
-        parameterName: true,
-        groupName: true,
-        sortOrder: true,
-        resultType: true,
-        abnormalFlagLogic: true,
-        notes: true,
-      },
-    });
-    const paramById = new Map(params.map((p) => [p.id, p]));
-    const rangeIds = [
-      ...new Set(
-        values
-          .map((v) => v.referenceRangeId)
-          .filter((r): r is string => r != null),
-      ),
-    ];
-    const ranges =
-      rangeIds.length === 0
-        ? []
-        : await tx.labTestReferenceRange.findMany({
-            where: { id: { in: rangeIds } },
-            select: { id: true, lowerLimit: true, upperLimit: true },
-          });
-    const rangeById = new Map(ranges.map((r) => [r.id, r]));
-    const ids: string[] = [];
-    const snapshots: string[] = [];
-    for (const v of values) {
-      const param = paramById.get(v.resultParamId);
-      if (!param) {
-        this.logger.warn(
-          `Report ${reportId}: parameter ${v.resultParamId} no longer exists, its reading was not frozen`,
-        );
-        continue;
-      }
-      ids.push(v.id);
-      snapshots.push(
-        JSON.stringify(
-          buildResultPrintSnapshot(
-            param,
-            v,
-            v.referenceRangeId ? rangeById.get(v.referenceRangeId) : undefined,
-          ),
-        ),
-      );
-    }
-    if (ids.length === 0) return;
-    // ONE statement for every reading: a report can have hundreds of parameters, and one round trip each
-    // inside this transaction (5 s limit) would make a Validate fail on a slow or remote database. A raw UPDATE
-    // does not touch `updated_at`, so freezing stays bookkeeping and not an edit of the reading.
-    await tx.$executeRaw`UPDATE lab_report_result_values AS v
-      SET print_snapshot = d.snap::jsonb
-      FROM unnest(${ids}::text[], ${snapshots}::text[]) AS d(id, snap)
-      WHERE v.id = d.id AND v.tenant_id = ${tenantId}`;
   }
 
-  /** Drop the frozen print of a report (it is reopened); the next validate freezes it afresh. */
-  private async clearReportPrintFreeze(
+  /**
+   * Drop everything a report froze (its print snapshots and its frozen content). The ONE entry point for clearing:
+   * Edit Report, Reject from Provisional, Error Reported, return for repeat and Re-Run all call it, so the two kinds
+   * of frozen data cannot be cleared differently. The next validate freezes them afresh.
+   */
+  private async clearReportFreeze(
     tx: Prisma.TransactionClient,
     tenantId: string,
-    reportId: string,
+    reportIds: string[],
   ): Promise<void> {
-    await tx.labReportResultValue.updateMany({
-      where: {
-        labReportId: reportId,
-        tenantId,
-        printSnapshot: { not: Prisma.DbNull },
-      },
-      data: { printSnapshot: Prisma.DbNull },
-    });
+    await clearReportFreeze(tx, tenantId, reportIds);
   }
 
   /** Validation Pending | Result Done | Approved -> Saved (send back for correction). */
@@ -8271,7 +8437,8 @@ export class LabReportService {
 
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
-      await this.clearReportPrintFreeze(tx, tenantId, id);
+      await this.assertTransitionUnderLock(tx, id, 'editReport');
+      await this.clearReportFreeze(tx, tenantId, [id]);
       const updated = await tx.labReport.update({
         where: { id },
         data: { status: LabReportStatus.SAVED },
@@ -8303,6 +8470,7 @@ export class LabReportService {
 
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
+      await this.assertTransitionUnderLock(tx, id, 'reject');
       // A rejected result must not stay printable: end the provisional copy and drop the frozen print
       // (a Provisional report had one; the next Validate freezes it afresh).
       await this.endLiveVersion(
@@ -8314,7 +8482,7 @@ export class LabReportService {
         notes,
       );
       if (report.status === LabReportStatus.PROVISIONAL) {
-        await this.clearReportPrintFreeze(tx, tenantId, id);
+        await this.clearReportFreeze(tx, tenantId, [id]);
       }
       const updated = await tx.labReport.update({
         where: { id },
@@ -8365,16 +8533,16 @@ export class LabReportService {
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
       // The status was read before the lock: look again, so a Re-run (or a second Resubmit) that won the
-      // lock is not overwritten.
-      const locked = await tx.labReport.findUnique({
-        where: { id },
-        select: { status: true },
-      });
-      const fromStatus = locked?.status ?? report.status;
-      this.assertTransition('resubmit', fromStatus);
-      // A Saved report is being edited, so it must not keep a frozen print (Error Reported and a Reject
-      // from Provisional already dropped it; this keeps the rule whatever the path was).
-      await this.clearReportPrintFreeze(tx, tenantId, id);
+      // lock is not overwritten (the shared W7 recheck; it hands back the status it found).
+      const lockedStatus = await this.assertTransitionUnderLock(
+        tx,
+        id,
+        'resubmit',
+      );
+      const fromStatus = lockedStatus ?? report.status;
+      // A Saved report is being edited, so it must not keep a frozen print or frozen wording (Error Reported and a
+      // Reject from Provisional already dropped them; this keeps the rule whatever the path was).
+      await this.clearReportFreeze(tx, tenantId, [id]);
       const updated = await tx.labReport.update({
         where: { id },
         data: { status: LabReportStatus.SAVED },
@@ -8534,8 +8702,23 @@ export class LabReportService {
     // Notes-print setting is changed later: settle the default selection now.
     const notePrintChoice = await this.freezeNotePrintChoice(tenantId, report);
 
+    // Likewise for who signed it: copy the signatories as they are TODAY (the day of signing), so a later change to
+    // the doctor's designation, signature or record never rewrites this report. Read here, outside the transaction
+    // below: a query made from inside it would not carry the tenant.
+    const frozenSignatories = {
+      signatories: await this.resolveStoredSignatories(
+        signatoryColumns,
+        tenantId,
+      ),
+      approver: await this.resolveApprovingDoctor(signatoryColumns, tenantId),
+    };
+
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
+      // Look again now that the lock is held: an Edit Report / Error Reported from another tab or user may have
+      // committed after the check above. Without this the report is marked Approved on top of it, with its frozen
+      // content already cleared and without being validated again.
+      await this.assertTransitionUnderLock(tx, id, 'approve');
       // Approving the final report replaces any provisional copy: mark it, and Registration / B2B
       // print the final report from now on.
       await this.endLiveVersion(
@@ -8557,6 +8740,14 @@ export class LabReportService {
           ...notePrintChoice,
         },
       });
+      // Onto the report's existing frozen-content row only: an old report with no row keeps resolving live.
+      await writeFrozenSignatories(
+        tx,
+        tenantId,
+        id,
+        frozenSignatories,
+        approvedAt,
+      );
       if (dto.notes) {
         await tx.labReportNote.create({
           data: {
@@ -8630,6 +8821,8 @@ export class LabReportService {
 
     const updated = await this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
+      // Same look-again as Approve: a concurrent Edit Report must not be overwritten by Published.
+      await this.assertTransitionUnderLock(tx, id, 'publish');
       const u = await tx.labReport.update({
         where: { id },
         data: {
@@ -8768,7 +8961,8 @@ export class LabReportService {
 
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
-      await this.clearReportPrintFreeze(tx, tenantId, id);
+      await this.assertTransitionUnderLock(tx, id, 'errorReported');
+      await this.clearReportFreeze(tx, tenantId, [id]);
       const updated = await tx.labReport.update({
         where: { id },
         data: { status: LabReportStatus.ERROR_REPORTED },
@@ -8799,6 +8993,66 @@ export class LabReportService {
   // ── Re-Run (Result Done / Result Rejected / Error Reported -> Pending, clears result values) ──
 
   /**
+   * The Audit Trail note of each report about the values a reset is about to clear (see `describeResultsClearedByRerun`),
+   * read in the caller's transaction BEFORE the readings are soft-deleted. Used by every reset that wipes the readings, so
+   * they all write the same note. Names are the printed ones frozen with the reading when it has a valid snapshot, else the
+   * live parameter's, else its id. A report with no value has no entry.
+   * @param tx the caller's transaction
+   * @param reportIds the reports about to be reset
+   * @param heading how the note starts (which reset it is)
+   * @returns report id -> note
+   */
+  private async describeResultsToClear(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    reportIds: string[],
+    heading: string,
+  ): Promise<Map<string, string>> {
+    const notes = new Map<string, string>();
+    if (reportIds.length === 0) return notes;
+    const readings = await tx.labReportResultValue.findMany({
+      where: { labReportId: { in: reportIds }, tenantId, deletedAt: null },
+      select: {
+        labReportId: true,
+        ...AUDITED_READING_SELECT,
+        printSnapshot: true,
+      },
+    });
+    if (readings.length === 0) return notes;
+    const liveNames = new Map(
+      (
+        await tx.labTestResultParam.findMany({
+          where: {
+            id: { in: [...new Set(readings.map((r) => r.resultParamId))] },
+            tenantId,
+          },
+          select: { id: true, parameterName: true },
+        })
+      ).map((p) => [p.id, p.parameterName]),
+    );
+    const byReport = new Map<string, typeof readings>();
+    for (const r of readings) {
+      byReport.set(r.labReportId, [...(byReport.get(r.labReportId) ?? []), r]);
+    }
+    for (const [reportId, rows] of byReport) {
+      const frozenNames = new Map(
+        rows.flatMap((r) => {
+          const snap = parseResultPrintSnapshot(r.printSnapshot);
+          return snap ? [[r.resultParamId, snap.name] as const] : [];
+        }),
+      );
+      const note = describeResultsClearedByRerun(
+        rows,
+        (paramId) =>
+          frozenNames.get(paramId) ?? liveNames.get(paramId) ?? paramId,
+        heading,
+      );
+      if (note) notes.set(reportId, note);
+    }
+    return notes;
+  }
+
+  /**
    * Clears all `LabReportResultValue` rows and returns the report to PENDING.
    * Allowed only from Result Done, Result Rejected or Error Reported
    * (`LAB_REPORT_ALLOWED_FROM.reRun`, the manager's rule): from Validation
@@ -8812,7 +9066,7 @@ export class LabReportService {
    * parameter Notes and the Overall Result are soft-deleted and the five Notes-section texts are cleared,
    * so the configured (Master Data) notes show again; the Print choice goes back
    * to the branch's default (every section ticked or none, per the setting). The
-   * text that was cleared is NOT kept.
+   * text that was cleared is NOT kept. The result VALUES are: the Audit Trail line of the re-run lists each one (name and value).
    */
   async resetForRerun(
     id: string,
@@ -8849,6 +9103,18 @@ export class LabReportService {
         actorId,
       );
       const now = new Date();
+      // Keep what the report said in the Audit Trail before the readings are cleared (read under the row lock, so a save in
+      // between cannot be missed).
+      const clearedNote = (
+        await this.describeResultsToClear(
+          tx,
+          tenantId,
+          [id],
+          RESULTS_CLEARED_BY_RERUN,
+        )
+      ).get(id);
+      // The result is being redone: what the report froze at its validation goes (same helper as Edit Report).
+      await this.clearReportFreeze(tx, tenantId, [id]);
       await tx.labReportResultValue.updateMany({
         where: { labReportId: id, deletedAt: null },
         // Same reason as in `resetReportsForReturn`: the soft-deleted row is revived by the next
@@ -8913,6 +9179,7 @@ export class LabReportService {
         LabReportStatus.PENDING,
         're_run',
         actorId,
+        clearedNote,
       );
       return updated;
     });

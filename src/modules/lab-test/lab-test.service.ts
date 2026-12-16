@@ -4896,7 +4896,8 @@ export class LabTestService {
     dto.rowLabel = rowLabel;
     dto.testName = at(0);
     dto.testDisplayName = this.coerceCellValue('testDisplayName', at(1)) as
-      string | undefined;
+      | string
+      | undefined;
     dto.testCode = at(2);
     dto.aka = this.coerceCellValue('aka', at(3)) as string | undefined;
     // Department/Category/Sub Category are resolved name→id AFTER this
@@ -4905,11 +4906,14 @@ export class LabTestService {
     dto.categoryId = at(5) || undefined;
     dto.subCategoryId = at(6) || undefined;
     dto.processMethod = this.coerceCellValue('processMethod', at(7)) as
-      ProcessMethod | undefined;
+      | ProcessMethod
+      | undefined;
     dto.approvalWorkflow = this.coerceCellValue('approvalWorkflow', at(8)) as
-      ApprovalWorkflow | undefined;
+      | ApprovalWorkflow
+      | undefined;
     dto.isMandatoryTest = this.coerceCellValue('isMandatoryTest', at(9)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     // "Mandatory for  Department"/"Mandatory for Category"/"Mandatory for
     // Sub-Category" (added on top of the reference file's 117 columns — see
     // the doc comment on `ImportXlsxTestRowDto`) are resolved name→id AFTER
@@ -4938,7 +4942,8 @@ export class LabTestService {
       at(17),
     ) as boolean | undefined;
     dto.clinicalTags = this.coerceCellValue('clinicalTags', at(18)) as
-      string[] | undefined;
+      | string[]
+      | undefined;
     dto.icdCode = at(19) || undefined;
     dto.loincCode = at(20) || undefined;
     dto.reportTemplateId = at(21) || undefined;
@@ -4949,45 +4954,62 @@ export class LabTestService {
     dto.pdfSettingsId = at(23) || undefined;
     dto.imageSettingsId = at(24) || undefined;
     dto.isEnableCms = this.coerceCellValue('isEnableCms', at(25)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.priceMsrp = this.coerceCellValue('priceMsrp', at(26)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.priceMaximum = this.coerceCellValue('priceMaximum', at(27)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.priceMinimum = this.coerceCellValue('priceMinimum', at(28)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.priceOriginal = this.coerceCellValue('priceOriginal', at(29)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.franchisePrice = this.coerceCellValue('franchisePrice', at(30)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.emergencyPrice = this.coerceCellValue('emergencyPrice', at(31)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.isAllowPriceOverride = this.coerceCellValue(
       'isAllowPriceOverride',
       at(32),
     ) as boolean | undefined;
     dto.discountCapPct = this.coerceCellValue('discountCapPct', at(33)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.tatMinValue = this.coerceCellValue('tatMinValue', at(34)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.tatMinUnit = this.coerceCellValue('tatMinUnit', at(35)) as
-      TatUnit | undefined;
+      | TatUnit
+      | undefined;
     dto.tatMaxValue = this.coerceCellValue('tatMaxValue', at(36)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.tatMaxUnit = this.coerceCellValue('tatMaxUnit', at(37)) as
-      TatUnit | undefined;
+      | TatUnit
+      | undefined;
     dto.scheduleDays = this.coerceCellValue('scheduleDays', at(38)) as
-      DayOfWeek[] | undefined;
+      | DayOfWeek[]
+      | undefined;
     dto.scheduleFrom = at(39) ? this.to24Hour(at(39)) : undefined;
     dto.scheduleTo = at(40) ? this.to24Hour(at(40)) : undefined;
     dto.procTimeMinValue = this.coerceCellValue('procTimeMinValue', at(41)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.procTimeMinUnit = this.coerceCellValue('procTimeMinUnit', at(42)) as
-      TatUnit | undefined;
+      | TatUnit
+      | undefined;
     dto.procTimeMaxValue = this.coerceCellValue('procTimeMaxValue', at(43)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.procTimeMaxUnit = this.coerceCellValue('procTimeMaxUnit', at(44)) as
-      TatUnit | undefined;
+      | TatUnit
+      | undefined;
     dto.approvalDurationMinValue = this.coerceCellValue(
       'approvalDurationMinValue',
       at(45),
@@ -5007,17 +5029,23 @@ export class LabTestService {
     dto.reportingTimeFrom = at(49) ? this.to24Hour(at(49)) : undefined;
     dto.reportingTimeTo = at(50) ? this.to24Hour(at(50)) : undefined;
     dto.isBillOnlyTest = this.coerceCellValue('isBillOnlyTest', at(51)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isAllowDiscounts = this.coerceCellValue('isAllowDiscounts', at(52)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isOutsource = this.coerceCellValue('isOutsource', at(53)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isPreferenceTest = this.coerceCellValue('isPreferenceTest', at(54)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isSampleFlow = this.coerceCellValue('isSampleFlow', at(55)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isActive = this.coerceCellValue('isActive', at(56)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.usefulFor = at(112) || undefined;
     dto.interpretationOfResults = at(113) || undefined;
     dto.limitations = at(114) || undefined;
@@ -5170,9 +5198,11 @@ export class LabTestService {
           v[COL.parameterType] ?? '',
         ) as ParameterType | undefined;
         dto.isNabl = this.coerceCellValue('isNabl', v[COL.nabl] ?? '') as
-          boolean | undefined;
+          | boolean
+          | undefined;
         dto.isCap = this.coerceCellValue('isCap', v[COL.cap] ?? '') as
-          boolean | undefined;
+          | boolean
+          | undefined;
         dto.resultRoundingType = this.coerceCellValue(
           'resultRoundingType',
           v[COL.resultRoundingType] ?? '',
@@ -5253,7 +5283,8 @@ export class LabTestService {
           v[COL.rangeAgeFromUnit] ?? '',
         ) as AgeUnit | undefined;
         range.ageTo = this.coerceCellValue('ageTo', v[COL.rangeAgeTo] ?? '') as
-          number | undefined;
+          | number
+          | undefined;
         range.ageToUnit = this.coerceCellValue(
           'ageToUnit',
           v[COL.rangeAgeToUnit] ?? '',
@@ -5297,7 +5328,8 @@ export class LabTestService {
           v[COL.valueAgeFromUnit] ?? '',
         ) as AgeUnit | undefined;
         value.ageTo = this.coerceCellValue('ageTo', v[COL.valueAgeTo] ?? '') as
-          number | undefined;
+          | number
+          | undefined;
         value.ageToUnit = this.coerceCellValue(
           'ageToUnit',
           v[COL.valueAgeToUnit] ?? '',

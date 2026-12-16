@@ -184,9 +184,14 @@ describe('LabReportService.updateNotePrintSections: only while the report can st
 describe('LabReportService.resetForRerun starts the notes over', () => {
   function makeRerun() {
     const tx = {
-      labReportResultValue: { updateMany: jest.fn().mockResolvedValue({}) },
+      labReportResultValue: {
+        findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn().mockResolvedValue({}),
+      },
+      labTestResultParam: { findMany: jest.fn().mockResolvedValue([]) },
       labReportParameterNote: { updateMany: jest.fn().mockResolvedValue({}) },
       labReportOverallResult: { updateMany: jest.fn().mockResolvedValue({}) },
+      labReportFrozenContent: { updateMany: jest.fn().mockResolvedValue({}) },
       labReport: {
         findFirst: jest
           .fn()

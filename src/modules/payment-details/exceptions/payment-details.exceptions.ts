@@ -79,6 +79,27 @@ export class PaymentRevertBlockedOrderInvoicedException extends KaltrosException
 }
 
 /**
+ * 409 — money cannot be taken, edited, deleted or refunded on an order that is on an
+ * invoice. Once an invoice exists, every rupee for the order goes through the invoice
+ * (its receipts are shared out to the orders automatically), so a payment taken
+ * on the order directly would be collected twice. To change the order's payments,
+ * cancel the invoice first: that frees the order again.
+ */
+export class PaymentBlockedOrderInvoicedException extends KaltrosException {
+  constructor(
+    orderId: string,
+    action: 'create' | 'update' | 'delete' | 'online' | 'refund',
+  ) {
+    super(
+      'PAYMENT_BLOCKED_ORDER_INVOICED',
+      'This order is on an invoice, so payments for it must be recorded on the invoice. Cancel the invoice first if the order needs to change.',
+      { orderId, action },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
  * 403 — the current user is not the order's creator and the branch's
  * `BillingMenu_AllowCollectionOfAmountByOtherUser` setting is off, so they may
  * not collect/modify payments against another user's order.

@@ -37,6 +37,16 @@ docs {
   Body: `note` is mandatory (prints on the report), `nextUpdateText` is optional ("Next update
   expected" on the print).
 
+  What the release freezes depends on the status: from VALIDATION_PENDING the report is validated on the way, so its
+  print snapshots and its frozen test name / texts are written now (marked `RELEASE_PROVISIONAL`). From RESULT_DONE
+  the earlier Validate already froze them and they are KEPT unchanged (never replaced by today's Master Data); a report
+  finished before the freeze existed gets only the missing reading snapshots, and no frozen-content copy is created.
+
+  Releasing from VALIDATION_PENDING builds the released copy from today's Master Data before it freezes the report. If the
+  test name or texts, a parameter's name, group, order, code or print decision, or a reference range changed between the two
+  steps, the release is refused with 409 `PROVISIONAL_RELEASE_CONFLICT` and nothing is written (check the report and release
+  again), so the released copy can never disagree with the frozen report.
+
   Each release stores an immutable numbered version (`lab_report_versions`): the resolved header and
   content text, the printed result rows (marks, colours, units, ranges, parameter notes, Overall
   Result) and "Result awaited" for blank or missing parameters. A new release replaces the previous

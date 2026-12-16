@@ -32,6 +32,11 @@ docs {
   of COMPLETED its source orders reappear on the Outstanding report automatically.
   The reverted row stays visible in the Finance → Payments "Reverted" tab.
 
+  The receipt's share is also taken back off the invoice's orders: the remaining
+  receipts are re-shared oldest order first (share rows of the reverted receipt are
+  zeroed and marked reverted), so each order's payment status moves back. Runs
+  under the same invoice row lock as a new receipt.
+
   Permission `finance:payments__cancel_invoice_payment`. `INVOICE_ALREADY_CANCELLED`
   (409) if the invoice was cancelled; `INVOICE_PAYMENT_NOT_FOUND` (404) if the
   receipt does not resolve / is already reverted. `reason` is optional.

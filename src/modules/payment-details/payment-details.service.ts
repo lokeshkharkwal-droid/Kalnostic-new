@@ -12,12 +12,9 @@ import { ReferralPanelAccessDeniedException } from '../../common/exceptions/refe
 import { getReferralPanelId } from '../../prisma/tenant-context';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { roundToTwoDecimalPlaces } from '../../common/utils';
-import { recomputeBillStatusInTx } from '../order/utils/bill-status';
 import { assertQuoteTakesNoNewMoney } from '../order/utils/quote-payment';
-import {
-  derivePaymentStatus,
-  computeEffectivePaid,
-} from '../order/entities/order.entity';
+import { computeEffectivePaid } from '../order/entities/order.entity';
+import { recomputePaymentStatusInTx } from './utils/recompute-payment-status.util';
 import { RegistrationSettingsService } from '../registration-settings/registration-settings.service';
 import { PermissionCheckService } from '../permissions/services/permission-check.service';
 import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
@@ -34,6 +31,7 @@ import {
   PaymentDetailsNotFoundException,
   PaymentOrderCancelledException,
   PaymentOrderNotFoundException,
+  PaymentBlockedOrderInvoicedException,
   PaymentOverpaymentException,
   PaymentRevertBlockedOrderInvoicedException,
 } from './exceptions/payment-details.exceptions';
@@ -153,6 +151,7 @@ export class PaymentDetailsService {
     if (order.status === OrderStatus.CANCELLED) {
       throw new PaymentOrderCancelledException(dto.orderId);
     }
+    await this.assertOrderNotInvoiced(tenantId, dto.orderId, 'create');
     // A quotation is an estimate, not a bill — it cannot take a payment.
     assertQuoteTakesNoNewMoney(order.status, dto.paidAmount ?? 0);
     await this.assertCanCollect(tenantId, order, personId);
@@ -295,6 +294,7 @@ export class PaymentDetailsService {
     if (order.status === OrderStatus.CANCELLED) {
       throw new PaymentOrderCancelledException(input.orderId);
     }
+    await this.assertOrderNotInvoiced(tenantId, input.orderId, 'online');
     // A quotation is an estimate, not a bill — it cannot take a payment.
     assertQuoteTakesNoNewMoney(order.status, input.amount);
     const result = await this.prisma.withTenant(tenantId, async (tx) => {
@@ -411,6 +411,7 @@ export class PaymentDetailsService {
     dto: UpdatePaymentDetailsDto,
   ): Promise<PaymentDetailsEntity> {
     const existing = await this.findById(id, tenantId);
+    await this.assertOrderNotInvoiced(tenantId, existing.orderId, 'update');
     await this.assertCanCollectForOrder(tenantId, existing.orderId, personId);
     // Raising a payment on a quotation is refused (lowering/keeping is fine).
     if (dto.paidAmount !== undefined) {
@@ -451,6 +452,7 @@ export class PaymentDetailsService {
     personId: string | null,
   ): Promise<PaymentDetailsEntity> {
     const existing = await this.findById(id, tenantId);
+    await this.assertOrderNotInvoiced(tenantId, existing.orderId, 'delete');
     await this.assertCanCollectForOrder(tenantId, existing.orderId, personId);
     return this.prisma.withTenant(tenantId, async (tx) => {
       const row = await tx.paymentDetails.update({
@@ -501,19 +503,10 @@ export class PaymentDetailsService {
       throw new PaymentAlreadyRevertedException(id);
     }
     await this.assertCanCollectForOrder(tenantId, existing.orderId, personId);
-    // Invoice-lock: an invoiced order's collected money lives on the invoice
-    // ledger — reverting it here would desync the two. Mirrors the active-link
-    // check `OrderService.assertNotInvoiced` uses.
-    const invoiced = await this.prisma.invoiceSourceOrder.findFirst({
-      where: {
-        tenantId,
-        orderId: existing.orderId,
-        deletedAt: null,
-        invoice: { deletedAt: null },
-      },
-      select: { id: true },
-    });
-    if (invoiced) {
+    // Invoice-lock: an invoiced order's money is managed by the invoice (its receipts
+    // are shared out to the orders), so a payment cannot be reverted here. Revert the
+    // invoice receipt instead.
+    if (await this.isOrderInvoiced(tenantId, existing.orderId)) {
       throw new PaymentRevertBlockedOrderInvoicedException(existing.orderId);
     }
     // The original figure to preserve for the "Reverted" tab: a PAYMENT row's
@@ -547,47 +540,53 @@ export class PaymentDetailsService {
   }
 
   /**
-   * Recompute and persist the parent order's derived `paymentStatus` from its
-   * active payment ledger. Derived off the order's **effective** paid amount
-   * (`paid − cancellationCharge − refunds − refund charges`) so a cancelled or
-   * refunded order's status reflects reality. Called inside every payment write so
-   * the stored status the orders/appointments lists filter by stays in sync.
-   * @param tx active tenant-scoped transaction client
-   * @param tenantId tenant scope
-   * @param orderId the order whose ledger changed
+   * Whether the order is on an active invoice (an active, non-deleted
+   * `InvoiceSourceOrder` link to a non-deleted invoice, whatever the invoice's payment
+   * status) — the same test `OrderService.assertNotInvoiced` uses. Cancelling the
+   * invoice soft-deletes the link and frees the order again.
+   */
+  private async isOrderInvoiced(
+    tenantId: string,
+    orderId: string,
+  ): Promise<boolean> {
+    const link = await this.prisma.invoiceSourceOrder.findFirst({
+      where: {
+        tenantId,
+        orderId,
+        deletedAt: null,
+        invoice: { deletedAt: null },
+      },
+      select: { id: true },
+    });
+    return link !== null;
+  }
+
+  /**
+   * Refuse to take, edit, delete or collect online any money on an order that is on an
+   * invoice: every rupee for it goes through the invoice, so a payment recorded on the
+   * order directly would be collected twice.
+   * @throws PaymentBlockedOrderInvoicedException when the order is on an invoice
+   */
+  private async assertOrderNotInvoiced(
+    tenantId: string,
+    orderId: string,
+    action: 'create' | 'update' | 'delete' | 'online',
+  ): Promise<void> {
+    if (await this.isOrderInvoiced(tenantId, orderId)) {
+      throw new PaymentBlockedOrderInvoicedException(orderId, action);
+    }
+  }
+
+  /**
+   * Recompute the order's stored `paymentStatus` and `billStatus` from its ledger (the
+   * shared rule in {@link recomputePaymentStatusInTx}, also used by the invoice receipt
+   * allocation).
    */
   private async recomputePaymentStatus(
     tx: Prisma.TransactionClient,
     tenantId: string,
     orderId: string,
   ): Promise<void> {
-    const [agg, order] = await Promise.all([
-      tx.paymentDetails.aggregate({
-        where: { orderId, tenantId, deletedAt: null },
-        _sum: {
-          netAmount: true,
-          paidAmount: true,
-          refundAmount: true,
-          refundCharge: true,
-        },
-      }),
-      tx.order.findFirst({
-        where: { id: orderId, tenantId },
-        select: { cancellationCharge: true },
-      }),
-    ]);
-    const net = agg._sum.netAmount?.toNumber() ?? 0;
-    const effectivePaid = computeEffectivePaid(
-      agg._sum.paidAmount?.toNumber() ?? 0,
-      order?.cancellationCharge.toNumber() ?? 0,
-      agg._sum.refundAmount?.toNumber() ?? 0,
-      agg._sum.refundCharge?.toNumber() ?? 0,
-    );
-    await tx.order.update({
-      where: { id: orderId },
-      data: { paymentStatus: derivePaymentStatus(net, effectivePaid) },
-    });
-    // Keep the Billings list Status (badge + filter) in step with the ledger.
-    await recomputeBillStatusInTx(tx, tenantId, orderId);
+    await recomputePaymentStatusInTx(tx, tenantId, orderId);
   }
 }

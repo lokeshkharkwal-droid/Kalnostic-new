@@ -30,9 +30,6 @@ type Svc = {
   listReferenceRangeCandidates: (...a: unknown[]) => Promise<{
     candidates: Array<RangeLimits & { id: string }>;
   }>;
-  findTrend: (
-    ...a: unknown[]
-  ) => Promise<Array<{ flag: string | null; rangeLimits: RangeLimits | null }>>;
   attachRangeLimits: <T extends { referenceRangeId: string | null }>(
     values: T[],
   ) => Promise<Array<T & { rangeLimits: RangeLimits | null }>>;
@@ -152,49 +149,5 @@ describe('LabReportService.attachRangeLimits (GET /lab-reports/:id values)', () 
     ]);
     expect(findMany).not.toHaveBeenCalled();
     expect(out[0]!.rangeLimits).toBeNull();
-  });
-});
-
-describe('LabReportService.findTrend — points carry rangeLimits, flag words unchanged', () => {
-  const build = (values: unknown[], ranges: unknown[]) =>
-    serviceWith({
-      labReport: {
-        findFirst: jest.fn().mockResolvedValue({
-          id: 'rep',
-          orderItem: { order: { patientId: 'pat' } },
-        }),
-      },
-      labReportResultValue: { findMany: jest.fn().mockResolvedValue(values) },
-      labTestReferenceRange: { findMany: jest.fn().mockResolvedValue(ranges) },
-    });
-  const value = (
-    id: string,
-    observed1: string,
-    referenceRangeId: string | null,
-  ) => ({
-    labReportId: id,
-    enteredAt: new Date('2026-12-01T00:00:00Z'),
-    observed1,
-    observed2: null,
-    unit: 'mg/dL',
-    referenceDisplay: '70 - 110',
-    referenceRangeId,
-  });
-
-  it('a critical reading keeps the word High; its limits carry the critical bounds', async () => {
-    const points = await build(
-      [value('a', '450', 'r1'), value('b', '90', null)],
-      [rangeRow('r1')],
-    ).findTrend('rep', 't1', 'b1', { resultParamId: 'p1' });
-    expect(points[0]).toMatchObject({
-      flag: 'High',
-      rangeLimits: {
-        lowerLimit: '70',
-        upperLimit: '110',
-        criticalMin: '40',
-        criticalMax: '400.5',
-      },
-    });
-    expect(points[1]).toMatchObject({ flag: null, rangeLimits: null });
   });
 });

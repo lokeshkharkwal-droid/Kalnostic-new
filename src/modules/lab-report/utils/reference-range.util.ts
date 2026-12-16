@@ -83,8 +83,8 @@ export function parseComparableNumber(
 
 /**
  * Classify one reading against its already-resolved reference range bounds. Narrow,
- * quantitative-only, no critical tier (product decision — see
- * `LabReportService.findTrend`'s own doc comment). Returns `null` whenever the inputs
+ * quantitative-only, no critical tier (product decision: the flag word is only
+ * Low / Normal / High). Returns `null` whenever the inputs
  * don't actually support a real answer — no range was resolved for this value, or both
  * bounds are null, or the reading is not a comparable number (see
  * {@link parseComparableNumber}; always true for qualitative results, which never carry a
