@@ -49,9 +49,11 @@ docs {
   - `type` (required) — free-text sub-type shown in the tab dropdown
     (e.g. "Aadhaar", "IPD Consent").
   - `documentDate` (required) — ISO date (upload / signed date).
-  - `documentUrl` (required) — URL of the stored file (e.g. an AWS S3 link).
-    **Only the URL is persisted — the file itself is never uploaded or stored.**
-    Must be a syntactically valid URL (400 otherwise).
+  - `documentUrl` (required for an upload) — URL of the stored file (e.g. an
+    AWS S3 link). **Only the URL is persisted — the file itself is never
+    uploaded or stored.** Must be a syntactically valid URL (400 otherwise).
+    A consent form CREATED in the app sends `contentHtml` instead — see
+    "Add Patient Consent Form (Created)"; exactly one of the two is allowed.
 
   `tenantId`/`branchId`/`patientId` are never accepted in the body. 404
   `PATIENT_NOT_FOUND` if the patient is missing / belongs to another tenant.

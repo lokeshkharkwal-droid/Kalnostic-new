@@ -139,3 +139,22 @@ export function sanitizeRichText(html: string): string {
     allowProtocolRelative: false,
   });
 }
+
+/**
+ * Whether a rich-text value shows anything to a reader: some text once tags, `&nbsp;` and spaces are removed, or an
+ * image. An editor left "empty" (`<p>&nbsp;</p>`, `<p><br></p>`) is not visible. Same rule as the print renderer's
+ * `{if}` visibility check, so a body accepted here never prints as a blank block.
+ *
+ * @param html rich-text HTML (already sanitized or not — only its visible text is inspected)
+ * @returns true when the value has visible text or an image
+ */
+export function hasVisibleRichText(html: string | null | undefined): boolean {
+  if (!html) return false;
+  if (/<img\b/i.test(html)) return true;
+  return (
+    html
+      .replace(/<[^>]*>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .trim().length > 0
+  );
+}
