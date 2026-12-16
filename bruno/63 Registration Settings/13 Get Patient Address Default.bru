@@ -1,0 +1,47 @@
+meta {
+  name: 13 Get Patient Address Default
+  type: http
+  seq: 13
+}
+
+get {
+  url: {{baseUrl}}/registration-settings/patient-address-default
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("returns { enabled, address }", function () {
+    const d = res.getBody().data;
+    expect(d.enabled).to.be.a("boolean");
+    expect(d).to.have.property("address");
+    if (!d.enabled) expect(d.address).to.equal(null);
+  });
+}
+
+docs {
+  What a NEW patient's address starts with on the active branch (Branch Settings ›
+  Registration Settings › "Use Branch Address for Patient"):
+
+  - `enabled` (boolean) - the branch's switch; `false` when the caller has no active
+    branch (business tier).
+  - `address` (object|null) - only when `enabled`: the branch's address in the
+    patient's field names, each part trimmed, blank parts `null`:
+    `{ addressLine1, country, state, city, pincode }` (`addressLine1` comes from the
+    branch's `address_line`). `null` when the switch is off or the branch has no
+    address at all.
+
+  Read by Create Patient and by the new-patient form in Create Order to pre-fill the
+  address. It never touches an existing patient. Read-only (creates no settings row).
+
+  Login-only: no settings permission is needed. Tenant and branch come only from the
+  JWT, so after a branch switch it returns the new branch's address. An unknown
+  branch gives 404 BRANCH_NOT_FOUND.
+}

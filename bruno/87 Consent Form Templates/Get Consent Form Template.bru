@@ -1,0 +1,26 @@
+meta {
+  name: Get Consent Form Template
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{baseUrl}}/consent-form-templates/{{consentFormTemplateId}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+}
+
+docs {
+  Fetch one consent form template of the caller's tenant. 404
+  `CONSENT_FORM_TEMPLATE_NOT_FOUND` if missing, deleted or another tenant's.
+}

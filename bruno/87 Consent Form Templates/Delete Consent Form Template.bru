@@ -1,0 +1,29 @@
+meta {
+  name: Delete Consent Form Template
+  type: http
+  seq: 5
+}
+
+delete {
+  url: {{baseUrl}}/consent-form-templates/{{consentFormTemplateId}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+}
+
+docs {
+  🔒 **RBAC:** requires `business_admin:templates__delete_consent_form`.
+
+  Soft-delete (sets `deletedAt`). Patient consent forms created from it are
+  unaffected (they hold their own text; their `consentFormTemplateId` still
+  points at the deleted row).
+}

@@ -1,0 +1,50 @@
+meta {
+  name: Print Patient Consent Form
+  type: http
+  seq: 49
+}
+
+post {
+  url: {{baseUrl}}/patients/{{patientId}}/documents/{{patientConsentFormId}}/print
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "templateId": "{{consentPrintTemplateId}}"
+  }
+}
+
+tests {
+  test("200 OK PDF", function () {
+    expect(res.getStatus()).to.equal(200);
+    expect(res.getHeader("content-type")).to.contain("application/pdf");
+  });
+}
+
+docs {
+  Render a consent form CREATED in the app through a "Patient Consent Form"
+  (`consent_form`) print template (Business Admin › Old Templates › Print) and
+  stream the PDF back (`application/pdf`, not the JSON envelope). Legacy
+  `consentForm/generateConsentForm`.
+
+  - `templateId` — optional; omit to use the Configuration default for the
+    Patient Consent Form slot (caller's active branch), else the tenant's first
+    active `consent_form` template.
+  - Tags: `{certificate_data}` (the form body, printed as HTML),
+    `{document_name}`, `{valid_upto}`, `{consent_date}`, `{branch_name}` and
+    the order-document patient tags (`{patient_name}`, `{patient_age}`,
+    `{patient_gender}`, `{patient_um_id}`, …). See docs/PRINT-TEMPLATES.md.
+  - 400 `PATIENT_CONSENT_NOT_PRINTABLE` for an uploaded copy;
+    `PATIENT_CONSENT_PRINT_TEMPLATE_TYPE` / `…_INACTIVE` for a wrong or
+    switched-off template. 404 when the row is not this patient's.
+}

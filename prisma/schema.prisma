@@ -6030,6 +6030,13 @@ model RegistrationSetting {
   // order id; generated id is prefixed with a fixed "PAT"). NONE = operator
   // types the UMID manually (required).
   Patients_AutoIncrementExternalPatientIdFormat ExternalIdFormat @default(NONE) @map("patients_auto_increment_ext_patient_id_format")
+  // When true, a NEW patient's address starts filled with this branch's address
+  // (Create Patient and the new-patient form in Create Order); the user can still
+  // edit it. Existing patients are never changed. Owned by the Branch Admin
+  // (Branch Settings › Registration Settings, `PUT /branch-settings/registration`),
+  // so it is deliberately NOT in SaveRegistrationSettingsDto: the Registration
+  // Settings page cannot change it. Default false = existing behaviour.
+  Patients_UseBranchAddressForPatient           Boolean          @default(false) @map("patients_use_branch_address_for_patient")
 
   // ── Emergency Pricing ──
   // The two toggles are independent; the effective rule (EmergencyPricingService)
@@ -6540,7 +6547,23 @@ model PatientDocument {
   name         String
   type         String
   documentDate DateTime                @map("document_date")
-  documentUrl  String                  @map("document_url")
+  /// URL of an UPLOADED file (e.g. an AWS S3 link). NULL for a consent form
+  /// CREATED in the app from a consent template — that row carries
+  /// `contentHtml` instead. Exactly one of the two is set (service rule).
+  documentUrl  String?                 @map("document_url")
+
+  /// Rich-text body of a consent form CREATED from a `ConsentFormTemplate`
+  /// (patient placeholders already filled, then edited by staff). Sanitized on
+  /// write; printed as `{certificate_data}` inside the tenant's
+  /// "Patient Consent Form" (`consent_form`) print template. NULL for uploads.
+  contentHtml String?   @map("content_html") @db.Text
+  /// Optional "Valid Upto" date of a consent form (legacy `valid_upto`).
+  validUpto   DateTime? @map("valid_upto") @db.Date
+
+  /// The consent template a CREATED consent form was started from (legacy
+  /// `cert_id`). Informational only — the form keeps its own copy of the text.
+  consentFormTemplateId String?              @map("consent_form_template_id")
+  consentFormTemplate   ConsentFormTemplate? @relation(fields: [consentFormTemplateId], references: [id], onDelete: SetNull)
 
   createdBy String? @map("created_by")
   updatedBy String? @map("updated_by")
@@ -6554,7 +6577,37 @@ model PatientDocument {
   @@index([branchId])
   @@index([category])
   @@index([deletedAt])
+  @@index([consentFormTemplateId])
   @@map("patient_documents")
+}
+
+/// A tenant-level consent form TEXT template (Business Admin › Templates ›
+/// Consent Forms) — the legacy ezHealthTrack `consent_form` rows with context
+/// `B`. `content` is rich-text HTML with the legacy patient placeholders
+/// `{display_name}`, `{age}`, `{gender}`, `{date}`; a patient's Consent tab
+/// "Add Form" fills them in and saves an editable copy as a `PatientDocument`
+/// (category CONSENT, `contentHtml`). Tenant-scoped (RLS); the active name is
+/// unique per tenant (partial unique index in prisma/rls.sql).
+model ConsentFormTemplate {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+
+  name     String
+  content  String  @db.Text
+  isActive Boolean @default(true) @map("is_active")
+
+  patientDocuments PatientDocument[]
+
+  createdBy String? @map("created_by")
+  updatedBy String? @map("updated_by")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([tenantId])
+  @@index([deletedAt])
+  @@map("consent_form_templates")
 }
 
 /// Generic polymorphic attachment. One row per uploaded file (S3 URL), owned by
