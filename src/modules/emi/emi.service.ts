@@ -39,6 +39,15 @@ import {
 import { REPORTABLE_SAMPLE_STATUSES } from '../accession/constants/sample-transitions.constant';
 import { isReportSentOut } from '../lab-report/utils/sent-out-report.util';
 import { recomputeAfterMachineValues } from '../lab-report/utils/recompute-calculated-values';
+import { lockAndReadReports } from '../lab-report/utils/report-row-lock.util';
+import {
+  ANALYZER_RESULT_CHANGED_AFTER_VALIDATION_ACTION,
+  AUDITED_READING_SELECT,
+  describeAnalyzerChangeAfterValidation,
+  diffReadings,
+} from '../lab-report/utils/result-edit-after-validation.util';
+import { formatMomentForAudit } from '../lab-report/utils/result-value-save.util';
+import { TenantTimeZoneService } from '../tenant/tenant-timezone.service';
 
 /** Report statuses that may still be (re)filled by a machine. */
 const FILLABLE_STATUSES: ReadonlySet<LabReportStatus> = new Set([
@@ -186,6 +195,7 @@ export class EmiService {
     private readonly prisma: PrismaService,
     private readonly uploads: UploadsService,
     private readonly adapterLogs: AdapterLogsService,
+    private readonly tenantTimeZone: TenantTimeZoneService,
   ) {}
 
   /**
@@ -509,6 +519,12 @@ export class EmiService {
     let filledOrderCode = '';
     let loggedBranchId: string | null = null;
 
+    // The lab's own time zone, for the "sent at" time in an Audit Trail line. Read before the transaction (a separate connection);
+    // a failed read must never fail the machine's result, so it falls back to UTC.
+    const labTimezone = await this.tenantTimeZone
+      .getTimeZone(adapter.tenantId)
+      .catch(() => 'UTC');
+
     const envelope = await this.prisma.withTenant(
       adapter.tenantId,
       async (tx) => {
@@ -674,6 +690,16 @@ export class EmiService {
         const log: EmiReportLog[] = [];
         let updatedCount = 0;
 
+        // W7: lock every report of this order (order row, then reports by id: the shared lock order), THEN read each report's
+        // status and lock flag. The order was loaded before the lock, so a Submit / Validate that committed in between would
+        // otherwise be invisible here: the machine would overwrite the value of a report that is already submitted and move
+        // it back to Saved. Anything that changed while we waited is seen in `fresh`, and the loop below uses it.
+        const fresh = await lockAndReadReports(
+          tx,
+          adapter.tenantId,
+          order.items.flatMap((i) => i.labReports.map((r) => r.id)),
+        );
+
         // Each item now carries one report (non-panel/grandfathered-panel) or
         // several (one per member test, for a panel created after the
         // per-member-test breakdown shipped) — loop every report, not just
@@ -682,7 +708,15 @@ export class EmiService {
         // handling the first.
         for (const item of order.items) {
           const members = selectedItems.get(item.id);
-          for (const report of item.labReports) {
+          for (const loaded of item.labReports) {
+            // The report as it is NOW (after the lock), not as it was when the order was loaded. A report that vanished while we
+            // waited (soft-deleted) is treated as not fillable.
+            const live = fresh.get(loaded.id);
+            const report = {
+              ...loaded,
+              status: live?.status ?? loaded.status,
+              isLocked: live ? live.isLocked : true,
+            };
             // For a panel member report, `memberBranchLabTestId` is the mapped
             // BranchLabTest id; for a standalone report it's null and the item's
             // own `branchLabTestId` applies. `labTestId` is the branch-agnostic
@@ -789,6 +823,55 @@ export class EmiService {
               continue;
             }
 
+            // First, the guarded status write. The report was locked and re-read above and is still fillable, so this cannot move
+            // a Submitted / Validated report back to Saved; the status in the WHERE is a second guard. If it ever matches nothing,
+            // the report is skipped BEFORE any value is written, so a report that moved on is never half-filled.
+            const moved = await tx.labReport.updateMany({
+              where: {
+                id: report.id,
+                tenantId: adapter.tenantId,
+                status: { in: [...FILLABLE_STATUSES] },
+                isLocked: false,
+              },
+              data: {
+                status: LabReportStatus.SAVED,
+                savedAt: now,
+                savedBy: adapter.id,
+              },
+            });
+            if (moved.count === 0) {
+              log.push({
+                ...base,
+                fill_status: 'Not filled due to report status is not pending.',
+              });
+              continue;
+            }
+
+            // A value a technician typed by hand may be replaced by the machine while the report is still fillable (the existing
+            // behaviour, kept). Remember which ones, so the replacement is written to the report's history (W7).
+            const replacedManual = await this.findManualValuesToReplace(
+              tx,
+              adapter.tenantId,
+              report.id,
+              params,
+              matches,
+            );
+
+            // A report that was validated before (it was reopened with Edit Report) says something to whoever already received
+            // it, so what the machine changes on it must stay provable. Keep its readings as they are now; the changes are
+            // written to the history below, only once the values and the recalculation have been written in this transaction.
+            const validatedBefore = !!live?.validatedAt;
+            const readingsBefore = validatedBefore
+              ? await tx.labReportResultValue.findMany({
+                  where: {
+                    labReportId: report.id,
+                    tenantId: adapter.tenantId,
+                    deletedAt: null,
+                  },
+                  select: AUDITED_READING_SELECT,
+                })
+              : [];
+
             for (const match of matches) {
               await tx.labReportResultValue.upsert({
                 where: {
@@ -833,14 +916,71 @@ export class EmiService {
               });
             }
 
-            await tx.labReport.update({
-              where: { id: report.id },
-              data: {
-                status: LabReportStatus.SAVED,
-                savedAt: now,
-                savedBy: adapter.id,
-              },
-            });
+            for (const r of replacedManual) {
+              await tx.labReportHistory.create({
+                data: {
+                  tenantId: adapter.tenantId,
+                  labReportId: report.id,
+                  fromStatus: report.status,
+                  toStatus: LabReportStatus.SAVED,
+                  action: 'ANALYZER_REPLACED_MANUAL_VALUE',
+                  actorId: adapter.id,
+                  notes: `${r.parameterName}: the value typed by the technician (${r.before}) was replaced by the analyzer's value (${r.after})`,
+                },
+              });
+            }
+
+            // The analyzer's changes to a report validated before: one entry per parameter whose value actually changed (a
+            // value the analyzer sent, or a calculated value that moved because one of its inputs changed). A typed value the
+            // analyzer replaced already has its entry above and is not written twice; an unchanged value writes nothing.
+            if (validatedBefore) {
+              const readingsAfter = await tx.labReportResultValue.findMany({
+                where: {
+                  labReportId: report.id,
+                  tenantId: adapter.tenantId,
+                  deletedAt: null,
+                },
+                select: AUDITED_READING_SELECT,
+              });
+              const changes = diffReadings(
+                readingsBefore,
+                readingsAfter,
+                new Set(replacedManual.map((r) => r.resultParamId)),
+              );
+              if (changes.length > 0) {
+                const names = new Map(
+                  (
+                    await tx.labTestResultParam.findMany({
+                      where: {
+                        id: { in: changes.map((c) => c.resultParamId) },
+                      },
+                      select: { id: true, parameterName: true },
+                    })
+                  ).map((p) => [p.id, p.parameterName]),
+                );
+                const analyzer = {
+                  name: adapter.name,
+                  sentAt: formatMomentForAudit(enteredAt, labTimezone),
+                };
+                for (const change of changes) {
+                  await tx.labReportHistory.create({
+                    data: {
+                      tenantId: adapter.tenantId,
+                      labReportId: report.id,
+                      fromStatus: report.status,
+                      toStatus: LabReportStatus.SAVED,
+                      action: ANALYZER_RESULT_CHANGED_AFTER_VALIDATION_ACTION,
+                      actorId: adapter.id,
+                      notes: describeAnalyzerChangeAfterValidation(
+                        change,
+                        names.get(change.resultParamId) ?? change.resultParamId,
+                        analyzer,
+                      ),
+                    },
+                  });
+                }
+              }
+            }
 
             updatedCount += 1;
             filledReportIds.push(report.id);
@@ -1458,6 +1598,60 @@ export class EmiService {
       },
       orderBy: { sortOrder: 'asc' },
     });
+  }
+
+  /**
+   * The values on this report that were typed by a technician (stored source MANUAL, not empty) and that the machine's new
+   * value is about to replace with a DIFFERENT value. The machine may replace them while the report is still fillable; the
+   * caller writes each one to the report's history so the replacement is never silent (W7). Reads only.
+   * @param params the report's live parameters (for the names in the history line)
+   * @param matches the machine values about to be written
+   * @returns one entry per replaced value: parameter name, the old and the new text
+   */
+  private async findManualValuesToReplace(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    reportId: string,
+    params: Array<{ id: string; parameterName: string }>,
+    matches: Array<{ resultParamId: string; value: string }>,
+  ): Promise<
+    Array<{
+      resultParamId: string;
+      parameterName: string;
+      before: string;
+      after: string;
+    }>
+  > {
+    if (matches.length === 0) return [];
+    const stored = await tx.labReportResultValue.findMany({
+      where: {
+        tenantId,
+        labReportId: reportId,
+        deletedAt: null,
+        source: ResultValueSource.MANUAL,
+        resultParamId: { in: matches.map((m) => m.resultParamId) },
+      },
+      select: { resultParamId: true, observed1: true },
+    });
+    const nameById = new Map(params.map((p) => [p.id, p.parameterName]));
+    const out: Array<{
+      resultParamId: string;
+      parameterName: string;
+      before: string;
+      after: string;
+    }> = [];
+    for (const row of stored) {
+      const before = row.observed1?.trim() ?? '';
+      const match = matches.find((m) => m.resultParamId === row.resultParamId);
+      if (!match || before === '' || before === match.value.trim()) continue;
+      out.push({
+        resultParamId: row.resultParamId,
+        parameterName: nameById.get(row.resultParamId) ?? row.resultParamId,
+        before,
+        after: match.value,
+      });
+    }
+    return out;
   }
 
   /**

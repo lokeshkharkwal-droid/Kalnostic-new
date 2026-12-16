@@ -6,12 +6,13 @@ import {
 } from './module-permissions.constant';
 
 describe('b2b_referring_panel curated baseline', () => {
-  it('exposes exactly the five allowed navigation keys', () => {
+  it('exposes exactly the six allowed navigation keys', () => {
     expect([...B2B_PANEL_PERMISSION_KEYS].sort()).toEqual(
       [
         'finance:panel_navigation__view_billing',
         'finance:panel_navigation__view_invoices',
         'finance:panel_navigation__view_payments',
+        'finance:panel_navigation__view_lab_list',
         'lab_operations:panel_navigation__view_reporting',
         'registration:panel_navigation__view_order_console',
       ].sort(),
@@ -20,13 +21,13 @@ describe('b2b_referring_panel curated baseline', () => {
 
   it('baseline is the curated view-only set (NOT the full module expansion)', () => {
     const baseline = roleBaselinePermissions('b2b_referring_panel');
-    // The baseline is exactly the curated set: five nav keys + the page/list
+    // The baseline is exactly the curated set: six nav keys + the page/list
     // view keys (incl. the reporting worklist status tabs) — never the full
     // per-module expansion.
     expect([...baseline].sort()).toEqual(
       [...B2B_BASELINE_PERMISSION_KEYS].sort(),
     );
-    // The five sidebar nav keys are present.
+    // The six sidebar nav keys are present.
     for (const key of B2B_PANEL_PERMISSION_KEYS) {
       expect(baseline.has(key)).toBe(true);
     }

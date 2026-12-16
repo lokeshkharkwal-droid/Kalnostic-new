@@ -14,6 +14,9 @@ describe('LabTestService — age-band overlap is calendar based and lenient on c
   const service = new LabTestService(
     {} as unknown as PrismaService,
     {} as unknown as MasterDataService,
+    {} as never,
+    {} as never,
+    {} as never,
   );
   const priv = service as unknown as {
     assertParam: (p: unknown) => void;

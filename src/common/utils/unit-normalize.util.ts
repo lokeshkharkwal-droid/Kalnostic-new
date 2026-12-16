@@ -1,7 +1,8 @@
 /**
  * A unit as it is compared: trimmed, runs of whitespace collapsed to one space, lower case.
  * Two spellings that differ only in letter case or surrounding / repeated spaces are the same
- * unit ("g/dL" = "g/dl" = " g/dL "; "uIU/mL" = "uIu/mL").
+ * unit ("g/dL" = "g/dl" = " g/dL "; "uIU/mL" = "uIu/mL"). The micro sign (U+00B5) and the Greek mu
+ * (U+03BC) look identical and are one spelling ("µg/dL" = "μg/dL").
  *
  * This is deliberately NOT a unit converter and not an alias table: "g / dL" (spaces inside),
  * "10^3/uL" vs "10³/µL" and "g/dL" vs "g/L" stay different. Unknown spellings therefore fail safe
@@ -16,5 +17,10 @@
  * @returns the unit in its comparison form; "" for a missing or blank unit
  */
 export function normalizeUnit(unit: string | null | undefined): string {
-  return (unit ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  // The micro sign (U+00B5) and the Greek mu (U+03BC) are the same letter to a human: one spelling.
+  return (unit ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+    .replace(/\u00b5/g, '\u03bc');
 }

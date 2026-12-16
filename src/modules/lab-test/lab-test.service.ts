@@ -31,6 +31,9 @@ import {
   ValidationException,
 } from '../../common/exceptions/kaltros.exception';
 import { MasterDataService } from '../master-data/master-data.service';
+import { DepartmentService } from '../department/department.service';
+import { CategoryService } from '../category/category.service';
+import { SubCategoryService } from '../sub-category/sub-category.service';
 import { CreateLabTestDto } from './dto/create-lab-test.dto';
 import { UpdateLabTestDto } from './dto/update-lab-test.dto';
 import {
@@ -112,6 +115,7 @@ import { SyncLabTestTemplatesDto } from './dto/sync-lab-test-templates.dto';
 import {
   CircularFormulaDependencyException,
   InvalidFormulaException,
+  LabTestClassificationConflictException,
   LabTestCodeConflictException,
   BranchTestReactivationForbiddenException,
   LabTestImportValidationException,
@@ -298,21 +302,53 @@ export const BRANCH_EDITABLE_TEST_KEYS = [
 ] as const;
 
 /**
- * Classification / mandatory-test refs that are real FKs to tenant-scoped
- * catalogue tables (departments / categories / sub_categories). A SITE_ADMIN
- * global template belongs to no tenant, so it cannot reference them — these are
- * forced NULL (and `isMandatoryTest` forced false) when creating/updating a
- * template, so they are intentionally absent from the template write payload.
+ * Mandatory-test refs (FKs to departments / categories / sub_categories) are a
+ * per-tenant ordering rule, so a SITE_ADMIN global template never carries them:
+ * they are forced NULL (and `isMandatoryTest` forced false) when creating /
+ * updating a template. The test's own classification (`departmentId` /
+ * `categoryId` / `subCategoryId`) is NOT nulled — a template may reference the
+ * SITE_ADMIN department / category / sub-category templates (validated by
+ * `assertCatalogueRefs(null, …)`), and those refs are re-pointed at the tenant's
+ * own rows when the template is adopted (`adoptTemplateClassification`).
  */
-const TEMPLATE_NULLED_REFS = {
-  departmentId: null,
-  categoryId: null,
-  subCategoryId: null,
+const TEMPLATE_NULLED_MANDATORY_REFS = {
   mandatoryDeptId: null,
   mandatoryCatId: null,
   mandatorySubcatId: null,
   isMandatoryTest: false,
 } as const;
+
+/** The classification catalogue tables a lab test references. */
+type CatalogueModel = 'department' | 'category' | 'subCategory';
+
+/**
+ * The subset of a catalogue table's Prisma delegate used when adopting a
+ * SITE_ADMIN template into a tenant (see `adoptCatalogueTemplate`). The three
+ * tables share these columns, so one structural type serves them all.
+ */
+interface CatalogueTemplateDelegate {
+  findFirst(args: {
+    where: Record<string, unknown>;
+    select: Record<string, true>;
+  }): Promise<{
+    id?: string;
+    name?: string;
+    clonedFromId?: string | null;
+    departmentId?: string | null;
+    categoryId?: string | null;
+  } | null>;
+  update(args: {
+    where: { id: string };
+    data: { clonedFromId: string };
+  }): Promise<unknown>;
+}
+
+/** Which parent columns each catalogue table has (category → department; sub-category → department or category). */
+const CATALOGUE_PARENT_SELECT: Record<CatalogueModel, Record<string, true>> = {
+  department: {},
+  category: { departmentId: true },
+  subCategory: { departmentId: true, categoryId: true },
+};
 
 /**
  * Lab-test configuration management. Tenant-scoped + branch-level; every test
@@ -359,6 +395,11 @@ export class LabTestService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly masterDataService: MasterDataService,
+    // Used only to adopt a template's SITE_ADMIN classification into a tenant
+    // (`adoptCatalogueTemplate`), reusing each module's clone + code minting.
+    private readonly departmentService: DepartmentService,
+    private readonly categoryService: CategoryService,
+    private readonly subCategoryService: SubCategoryService,
   ) {}
 
   /** Wire the Lab Test List refresh step into the Tenant→Branch propagation. */
@@ -899,6 +940,9 @@ export class LabTestService {
           id: t.id,
           testName: t.testName,
           testCode: t.testCode,
+          // The Default tab can show any Basic Details column the user stars
+          // (incl. AKA), so it needs the stored AKA as-is — null when unset.
+          aka: t.aka,
           departmentName: this.nameOf(deptNames, t.departmentId),
           priceMsrp: t.priceMsrp,
           tatMaxValue: t.tatMaxValue,
@@ -1177,11 +1221,14 @@ export class LabTestService {
   }
 
   /**
-   * Resolve a set of classification ids to a `id → name` map (tenant-scoped).
-   * Used to denormalise department/category/sub-category names into list rows.
+   * Resolve a set of classification ids to a `id → name` map, scoped to the
+   * tests' own tenant — a TENANT test's tenant, or `null` for SITE_ADMIN
+   * templates (whose classification references the NULL-tenant catalogue
+   * templates). Used to denormalise department/category/sub-category names into
+   * list rows.
    */
   private async resolveNames(
-    model: 'department' | 'category' | 'subCategory',
+    model: CatalogueModel,
     tenantId: string | null,
     idsRaw: (string | null)[],
   ): Promise<Map<string, string>> {
@@ -1190,11 +1237,7 @@ export class LabTestService {
     if (ids.length === 0) {
       return map;
     }
-    // Classification tables are tenant-scoped (non-null tenantId). We only get
-    // here with ids when projecting a TENANT test (templates have null
-    // classification → empty ids → early return above), so tenantId is a real
-    // string; `?? undefined` just satisfies their non-nullable where type.
-    const where = { id: { in: ids }, tenantId: tenantId ?? undefined };
+    const where = { id: { in: ids }, tenantId };
     const select = { id: true, name: true };
     const rows =
       model === 'department'
@@ -2296,8 +2339,11 @@ export class LabTestService {
    * given scope (`tenantId`/`branchId`/`masterDataId`/`source`) and a fresh
    * `versionHistory` v1. Child rows are read from the SOURCE's own scope
    * (`src.tenantId`) — which is NULL for a SITE_ADMIN template — so this serves
-   * both tenant→tenant cloning and SITE_ADMIN→tenant template adoption. Runs
-   * inside the caller's transaction (`tx`); the caller owns commit/rollback.
+   * both tenant→tenant cloning and SITE_ADMIN→tenant template adoption. On a
+   * template adoption the template's classification (SITE_ADMIN department /
+   * category / sub-category) is re-pointed at the tenant's own rows (see
+   * `adoptTemplateClassification`). Runs inside the caller's transaction (`tx`);
+   * the caller owns commit/rollback.
    * @returns the newly-created lab test core row
    */
   private async clonePersistTest(
@@ -2318,9 +2364,16 @@ export class LabTestService {
     // Track provenance only when adopting a SITE_ADMIN template into a tenant;
     // a tenant→tenant clone (e.g. between master datas) keeps `clonedFromId` NULL.
     const clonedFromId = src.source === DataSource.SITE_ADMIN ? src.id : null;
+    // A template's classification points at SITE_ADMIN catalogue rows; the
+    // tenant copy must point at the tenant's own department/category/sub-category.
+    const classification =
+      src.source === DataSource.SITE_ADMIN && tenantId
+        ? await this.adoptTemplateClassification(tx, src, tenantId)
+        : {};
     const newTest = await tx.labTest.create({
       data: {
         ...this.stripMeta(src),
+        ...classification,
         tenantId,
         branchId,
         masterDataId,
@@ -2339,6 +2392,129 @@ export class LabTestService {
       labTestId: newTest.id,
     });
     return newTest;
+  }
+
+  /**
+   * Re-point a SITE_ADMIN template's classification (department / category /
+   * sub-category templates) at the tenant's own rows, for a tenant copy of the
+   * template (import, clone, sync, panel adoption). Resolved in order department →
+   * category → sub-category so a parent adopted for one is reused by the next.
+   * Each ref resolves via `adoptCatalogueTemplate`; a ref whose template is gone
+   * resolves to null (left blank) so the import itself never fails on it.
+   * Runs inside the caller's tenant transaction.
+   * @param tx the caller's transaction client (already in `withTenant`)
+   * @param template the SITE_ADMIN template lab test being copied
+   * @param tenantId the target tenant
+   */
+  private async adoptTemplateClassification(
+    tx: Prisma.TransactionClient,
+    template: Pick<LabTest, 'departmentId' | 'categoryId' | 'subCategoryId'>,
+    tenantId: string,
+  ): Promise<{
+    departmentId: string | null;
+    categoryId: string | null;
+    subCategoryId: string | null;
+  }> {
+    const adopt = (model: CatalogueModel, id: string | null) =>
+      id ? this.adoptCatalogueTemplate(tx, model, id, tenantId) : null;
+    const departmentId = await adopt('department', template.departmentId);
+    const categoryId = await adopt('category', template.categoryId);
+    const subCategoryId = await adopt('subCategory', template.subCategoryId);
+    return { departmentId, categoryId, subCategoryId };
+  }
+
+  /**
+   * The tenant's row for one SITE_ADMIN catalogue template, adopting it if needed:
+   *  1. the tenant's existing copy of the template (`clonedFromId`);
+   *  2. else a live tenant row with the same name (case-insensitive) — linked to
+   *     the template (`clonedFromId` set, if it had none) so the clone services'
+   *     own parent cascade reuses it instead of inserting a duplicate name;
+   *  3. else the template's parent (category → department, sub-category →
+   *     category or department) is resolved the same way first, then the
+   *     template is cloned by its service's `cloneTemplateWithinTx`.
+   * @returns the tenant row id, or null when the template (or its parent) is no
+   *   longer a live SITE_ADMIN template
+   */
+  private async adoptCatalogueTemplate(
+    tx: Prisma.TransactionClient,
+    model: CatalogueModel,
+    templateId: string,
+    tenantId: string,
+  ): Promise<string | null> {
+    const rows = tx[model] as unknown as CatalogueTemplateDelegate;
+    const copy = await rows.findFirst({
+      where: { tenantId, clonedFromId: templateId, deletedAt: null },
+      select: { id: true },
+    });
+    if (copy?.id) return copy.id;
+
+    const template = await rows.findFirst({
+      where: { id: templateId, tenantId: null, deletedAt: null },
+      select: { name: true, ...CATALOGUE_PARENT_SELECT[model] },
+    });
+    if (!template?.name) return null;
+
+    const sameName = await rows.findFirst({
+      where: {
+        tenantId,
+        name: { equals: template.name, mode: 'insensitive' },
+        deletedAt: null,
+      },
+      select: { id: true, clonedFromId: true },
+    });
+    if (sameName?.id) {
+      if (!sameName.clonedFromId) {
+        await rows.update({
+          where: { id: sameName.id },
+          data: { clonedFromId: templateId },
+        });
+      }
+      return sameName.id;
+    }
+
+    // Resolve the parent first (reuse / link / adopt), so the clone service's
+    // own parent cascade finds it by `clonedFromId`.
+    if (
+      template.departmentId &&
+      !(await this.adoptCatalogueTemplate(
+        tx,
+        'department',
+        template.departmentId,
+        tenantId,
+      ))
+    ) {
+      return null;
+    }
+    if (
+      template.categoryId &&
+      !(await this.adoptCatalogueTemplate(
+        tx,
+        'category',
+        template.categoryId,
+        tenantId,
+      ))
+    ) {
+      return null;
+    }
+    const cloned =
+      model === 'department'
+        ? await this.departmentService.cloneTemplateWithinTx(
+            tx,
+            templateId,
+            tenantId,
+          )
+        : model === 'category'
+          ? await this.categoryService.cloneTemplateWithinTx(
+              tx,
+              templateId,
+              tenantId,
+            )
+          : await this.subCategoryService.cloneTemplateWithinTx(
+              tx,
+              templateId,
+              tenantId,
+            );
+    return cloned.id;
   }
 
   /**
@@ -2581,15 +2757,17 @@ export class LabTestService {
 
   /**
    * Create a SITE_ADMIN global template lab test (no tenant/branch/master data).
-   * Reuses `CreateLabTestDto` but forces the tenant-FK classification refs NULL
-   * (departments/categories/sub-categories are tenant-scoped, so a global
-   * template can't reference them) and `isMandatoryTest` false. Children are
-   * created with NULL tenant/branch. There is no tenant GUC, so this runs in a
-   * plain transaction (RLS lets a GUC-less SiteAdmin connection write NULL-tenant
-   * rows). Seeds `versionHistory` v1.
+   * Reuses `CreateLabTestDto`. Its classification (`departmentId` / `categoryId` /
+   * `subCategoryId`) may reference SITE_ADMIN department / category /
+   * sub-category templates (validated here); the mandatory-test refs are forced
+   * NULL and `isMandatoryTest` false (see `TEMPLATE_NULLED_MANDATORY_REFS`).
+   * Children are created with NULL tenant/branch. There is no tenant GUC, so this
+   * runs in a plain transaction (RLS lets a GUC-less SiteAdmin connection write
+   * NULL-tenant rows). Seeds `versionHistory` v1.
    * @param actorId site-admin id recorded as `modifiedBy` on v1 (or null)
-   * @param dto validated payload (classification refs ignored)
-   * @throws ValidationException on a cross-field invariant violation
+   * @param dto validated payload (mandatory-test refs ignored)
+   * @throws ValidationException on a cross-field invariant violation, or a
+   *   classification id that isn't a live SITE_ADMIN template
    * @throws LabTestNameConflictException / LabTestCodeConflictException / LabTestParamCodeConflictException
    */
   async createTemplate(
@@ -2606,6 +2784,11 @@ export class LabTestService {
       repeatIntervalValue: dto.repeatIntervalValue ?? null,
       repeatIntervalUnit: dto.repeatIntervalUnit ?? null,
     });
+    await this.assertCatalogueRefs(null, {
+      departmentId: dto.departmentId,
+      categoryId: dto.categoryId,
+      subCategoryId: dto.subCategoryId,
+    });
     (dto.resultParams ?? []).forEach((p) => this.assertParam(p));
     this.assertFormulaSet(dto.resultParams ?? []);
     const ageRestriction = resolveAgeRestriction(dto);
@@ -2618,7 +2801,7 @@ export class LabTestService {
           data: {
             ...scalars,
             ...ageRestriction,
-            ...TEMPLATE_NULLED_REFS,
+            ...TEMPLATE_NULLED_MANDATORY_REFS,
             tenantId: null,
             branchId: null,
             masterDataId: null,
@@ -2643,9 +2826,10 @@ export class LabTestService {
    * List SITE_ADMIN template lab tests for the configurable listing screen.
    * Supports `search` (testName/testCode), `status` → `isActive`, and the same
    * `view` projection as the tenant `listForView` (defaults to DEFAULT). The view
-   * projection runs with a NULL tenant — templates have no classification, so
-   * those denormalised name columns come back null; child-centric views
-   * (SAMPLE/RESULTS/REFERENCE_*) read the template's NULL-tenant children.
+   * projection runs with a NULL tenant — the denormalised department / category /
+   * sub-category names resolve from the SITE_ADMIN catalogue templates (null when
+   * unset); child-centric views (SAMPLE/RESULTS/REFERENCE_*) read the template's
+   * NULL-tenant children.
    * Classification/`sampleType` filters don't apply to templates and are ignored.
    * @param query view + search + status + pagination
    */
@@ -2727,9 +2911,11 @@ export class LabTestService {
 
   /**
    * Update a SITE_ADMIN template lab test (same child-replacement semantics as
-   * `update`). Classification refs stay NULL. Runs in a plain transaction.
+   * `update`). Classification refs follow the partial-update contract (omitted =
+   * unchanged, `null` = cleared) and must reference live SITE_ADMIN catalogue
+   * templates; the mandatory-test refs stay NULL. Runs in a plain transaction.
    * @param labTestId template id
-   * @param dto partial update (classification refs ignored)
+   * @param dto partial update (mandatory-test refs ignored)
    * @throws LabTestNotFoundException / ValidationException / conflict exceptions
    */
   async updateTemplate(
@@ -2750,6 +2936,11 @@ export class LabTestService {
       repeatIntervalUnit:
         dto.repeatIntervalUnit ?? existing.repeatIntervalUnit ?? null,
     });
+    await this.assertCatalogueRefs(null, {
+      departmentId: dto.departmentId,
+      categoryId: dto.categoryId,
+      subCategoryId: dto.subCategoryId,
+    });
     (dto.resultParams ?? []).forEach((p) => this.assertParam(p));
     this.assertFormulaSet(dto.resultParams ?? []);
     const ageRestriction = resolveAgeRestriction(dto, existing);
@@ -2760,7 +2951,11 @@ export class LabTestService {
       await this.prisma.$transaction(async (tx) => {
         await tx.labTest.update({
           where: { id: labTestId },
-          data: { ...scalars, ...ageRestriction, ...TEMPLATE_NULLED_REFS },
+          data: {
+            ...scalars,
+            ...ageRestriction,
+            ...TEMPLATE_NULLED_MANDATORY_REFS,
+          },
         });
         if (samples !== undefined) {
           await tx.labTestSample.updateMany({
@@ -2990,6 +3185,8 @@ export class LabTestService {
    * already saved against it) — see that method's doc. Identity
    * (`id`/`tenantId`/`branchId`/`masterDataId`/`source`/`clonedFromId`) is
    * preserved, `versionHistory` is bumped, and `templateSyncedAt` is stamped.
+   * The template's department / category / sub-category are re-pointed at the
+   * tenant's own rows (`adoptTemplateClassification`).
    * Hand-created tests (`clonedFromId = null`) are never touched. Each test is
    * synced in its own transaction so one failure never aborts the batch.
    * @param tenantId tenant scope (from the JWT)
@@ -3056,11 +3253,17 @@ export class LabTestService {
           });
           // Full overwrite of scalars from the template; identity + provenance
           // are preserved via `stripMeta` (it drops id/tenant/branch/masterData/
-          // source/clonedFromId/templateSyncedAt/versionHistory).
+          // source/clonedFromId/templateSyncedAt/versionHistory). The template's
+          // SITE_ADMIN classification is re-pointed at the tenant's own rows.
           await tx.labTest.update({
             where: { id: test.id },
             data: {
               ...this.stripMeta(template),
+              ...(await this.adoptTemplateClassification(
+                tx,
+                template,
+                tenantId,
+              )),
               templateSyncedAt: new Date(),
               versionHistory: history as unknown as Prisma.InputJsonValue,
             },
@@ -4693,7 +4896,8 @@ export class LabTestService {
     dto.rowLabel = rowLabel;
     dto.testName = at(0);
     dto.testDisplayName = this.coerceCellValue('testDisplayName', at(1)) as
-      string | undefined;
+      | string
+      | undefined;
     dto.testCode = at(2);
     dto.aka = this.coerceCellValue('aka', at(3)) as string | undefined;
     // Department/Category/Sub Category are resolved name→id AFTER this
@@ -4702,11 +4906,14 @@ export class LabTestService {
     dto.categoryId = at(5) || undefined;
     dto.subCategoryId = at(6) || undefined;
     dto.processMethod = this.coerceCellValue('processMethod', at(7)) as
-      ProcessMethod | undefined;
+      | ProcessMethod
+      | undefined;
     dto.approvalWorkflow = this.coerceCellValue('approvalWorkflow', at(8)) as
-      ApprovalWorkflow | undefined;
+      | ApprovalWorkflow
+      | undefined;
     dto.isMandatoryTest = this.coerceCellValue('isMandatoryTest', at(9)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     // "Mandatory for  Department"/"Mandatory for Category"/"Mandatory for
     // Sub-Category" (added on top of the reference file's 117 columns — see
     // the doc comment on `ImportXlsxTestRowDto`) are resolved name→id AFTER
@@ -4735,7 +4942,8 @@ export class LabTestService {
       at(17),
     ) as boolean | undefined;
     dto.clinicalTags = this.coerceCellValue('clinicalTags', at(18)) as
-      string[] | undefined;
+      | string[]
+      | undefined;
     dto.icdCode = at(19) || undefined;
     dto.loincCode = at(20) || undefined;
     dto.reportTemplateId = at(21) || undefined;
@@ -4746,45 +4954,62 @@ export class LabTestService {
     dto.pdfSettingsId = at(23) || undefined;
     dto.imageSettingsId = at(24) || undefined;
     dto.isEnableCms = this.coerceCellValue('isEnableCms', at(25)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.priceMsrp = this.coerceCellValue('priceMsrp', at(26)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.priceMaximum = this.coerceCellValue('priceMaximum', at(27)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.priceMinimum = this.coerceCellValue('priceMinimum', at(28)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.priceOriginal = this.coerceCellValue('priceOriginal', at(29)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.franchisePrice = this.coerceCellValue('franchisePrice', at(30)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.emergencyPrice = this.coerceCellValue('emergencyPrice', at(31)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.isAllowPriceOverride = this.coerceCellValue(
       'isAllowPriceOverride',
       at(32),
     ) as boolean | undefined;
     dto.discountCapPct = this.coerceCellValue('discountCapPct', at(33)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.tatMinValue = this.coerceCellValue('tatMinValue', at(34)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.tatMinUnit = this.coerceCellValue('tatMinUnit', at(35)) as
-      TatUnit | undefined;
+      | TatUnit
+      | undefined;
     dto.tatMaxValue = this.coerceCellValue('tatMaxValue', at(36)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.tatMaxUnit = this.coerceCellValue('tatMaxUnit', at(37)) as
-      TatUnit | undefined;
+      | TatUnit
+      | undefined;
     dto.scheduleDays = this.coerceCellValue('scheduleDays', at(38)) as
-      DayOfWeek[] | undefined;
+      | DayOfWeek[]
+      | undefined;
     dto.scheduleFrom = at(39) ? this.to24Hour(at(39)) : undefined;
     dto.scheduleTo = at(40) ? this.to24Hour(at(40)) : undefined;
     dto.procTimeMinValue = this.coerceCellValue('procTimeMinValue', at(41)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.procTimeMinUnit = this.coerceCellValue('procTimeMinUnit', at(42)) as
-      TatUnit | undefined;
+      | TatUnit
+      | undefined;
     dto.procTimeMaxValue = this.coerceCellValue('procTimeMaxValue', at(43)) as
-      number | undefined;
+      | number
+      | undefined;
     dto.procTimeMaxUnit = this.coerceCellValue('procTimeMaxUnit', at(44)) as
-      TatUnit | undefined;
+      | TatUnit
+      | undefined;
     dto.approvalDurationMinValue = this.coerceCellValue(
       'approvalDurationMinValue',
       at(45),
@@ -4804,17 +5029,23 @@ export class LabTestService {
     dto.reportingTimeFrom = at(49) ? this.to24Hour(at(49)) : undefined;
     dto.reportingTimeTo = at(50) ? this.to24Hour(at(50)) : undefined;
     dto.isBillOnlyTest = this.coerceCellValue('isBillOnlyTest', at(51)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isAllowDiscounts = this.coerceCellValue('isAllowDiscounts', at(52)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isOutsource = this.coerceCellValue('isOutsource', at(53)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isPreferenceTest = this.coerceCellValue('isPreferenceTest', at(54)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isSampleFlow = this.coerceCellValue('isSampleFlow', at(55)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.isActive = this.coerceCellValue('isActive', at(56)) as
-      boolean | undefined;
+      | boolean
+      | undefined;
     dto.usefulFor = at(112) || undefined;
     dto.interpretationOfResults = at(113) || undefined;
     dto.limitations = at(114) || undefined;
@@ -4967,9 +5198,11 @@ export class LabTestService {
           v[COL.parameterType] ?? '',
         ) as ParameterType | undefined;
         dto.isNabl = this.coerceCellValue('isNabl', v[COL.nabl] ?? '') as
-          boolean | undefined;
+          | boolean
+          | undefined;
         dto.isCap = this.coerceCellValue('isCap', v[COL.cap] ?? '') as
-          boolean | undefined;
+          | boolean
+          | undefined;
         dto.resultRoundingType = this.coerceCellValue(
           'resultRoundingType',
           v[COL.resultRoundingType] ?? '',
@@ -5050,7 +5283,8 @@ export class LabTestService {
           v[COL.rangeAgeFromUnit] ?? '',
         ) as AgeUnit | undefined;
         range.ageTo = this.coerceCellValue('ageTo', v[COL.rangeAgeTo] ?? '') as
-          number | undefined;
+          | number
+          | undefined;
         range.ageToUnit = this.coerceCellValue(
           'ageToUnit',
           v[COL.rangeAgeToUnit] ?? '',
@@ -5094,7 +5328,8 @@ export class LabTestService {
           v[COL.valueAgeFromUnit] ?? '',
         ) as AgeUnit | undefined;
         value.ageTo = this.coerceCellValue('ageTo', v[COL.valueAgeTo] ?? '') as
-          number | undefined;
+          | number
+          | undefined;
         value.ageToUnit = this.coerceCellValue(
           'ageToUnit',
           v[COL.valueAgeToUnit] ?? '',
@@ -5967,15 +6202,16 @@ export class LabTestService {
 
   /**
    * Check whether a catalogue row (department / category / sub-category) exists
-   * as an active row of the given tenant.
-   * @param tenantId tenant scope
+   * as an active row of the given tenant — or, for `tenantId = null`, as a live
+   * SITE_ADMIN global template (templates are the only NULL-tenant rows).
+   * @param tenantId tenant scope, or null for the SITE_ADMIN template catalogue
    * @param model which catalogue table to look in
    * @param id the id to look up
-   * @returns true if a live row of this tenant has that id
+   * @returns true if a live row of this scope has that id
    */
   private async catalogueRowExists(
-    tenantId: string,
-    model: 'department' | 'category' | 'subCategory',
+    tenantId: string | null,
+    model: CatalogueModel,
     id: string,
   ): Promise<boolean> {
     const where = { id, tenantId, deletedAt: null };
@@ -5998,16 +6234,17 @@ export class LabTestService {
 
   /**
    * Validate that any provided classification / mandatory-test catalogue refs
-   * point at an active row of the caller's tenant. These columns are real
-   * foreign keys (CLAUDE.md §4.7), so an unknown id would otherwise surface as a
-   * raw DB error instead of a clean 400.
-   * @param tenantId tenant scope
+   * point at an active row of the caller's tenant (or, for a SITE_ADMIN template,
+   * `tenantId = null`, at a live SITE_ADMIN catalogue template). These columns are
+   * real foreign keys (CLAUDE.md §4.7), so an unknown id would otherwise surface
+   * as a raw DB error instead of a clean 400.
+   * @param tenantId tenant scope, or null for a SITE_ADMIN template
    * @param refs the dept/cat/subcat ids from the payload (any may be
    *   undefined/null = not being set)
-   * @throws ValidationException if a provided id is not a live row of this tenant
+   * @throws ValidationException if a provided id is not a live row of this scope
    */
   private async assertCatalogueRefs(
-    tenantId: string,
+    tenantId: string | null,
     refs: {
       departmentId?: string | null;
       categoryId?: string | null;
@@ -6018,12 +6255,7 @@ export class LabTestService {
     },
   ): Promise<void> {
     const checks: ReadonlyArray<
-      [
-        string | null | undefined,
-        'department' | 'category' | 'subCategory',
-        string,
-        string,
-      ]
+      [string | null | undefined, CatalogueModel, string, string]
     > = [
       [refs.departmentId, 'department', 'departmentId', 'department'],
       [refs.categoryId, 'category', 'categoryId', 'category'],
@@ -6476,6 +6708,10 @@ export class LabTestService {
     ) {
       return;
     }
+    const classification = this.classificationConflictOf(e);
+    if (classification) {
+      throw classification;
+    }
     const rawTarget = (e.meta as { target?: unknown } | undefined)?.target;
     const target = Array.isArray(rawTarget)
       ? rawTarget.join(',')
@@ -6510,6 +6746,13 @@ export class LabTestService {
       e instanceof Prisma.PrismaClientKnownRequestError &&
       e.code === 'P2002'
     ) {
+      const classification = this.classificationConflictOf(e);
+      if (classification) {
+        // The readable text lives in the response body (`HttpException.message`
+        // is only the class name here).
+        return (classification.getResponse() as { error: { message: string } })
+          .error.message;
+      }
       const rawTarget = (e.meta as { target?: unknown } | undefined)?.target;
       const target = Array.isArray(rawTarget)
         ? rawTarget.join(',')
@@ -6525,5 +6768,24 @@ export class LabTestService {
       return `Test name "${testName}" already exists in this master data`;
     }
     return 'Unexpected error while importing this test';
+  }
+
+  /**
+   * A unique violation raised while adopting a template's department / category /
+   * sub-category into the tenant (see `adoptCatalogueTemplate`) — identified by
+   * the Prisma model the violation came from — as a typed 409; null otherwise.
+   */
+  private classificationConflictOf(
+    e: Prisma.PrismaClientKnownRequestError,
+  ): LabTestClassificationConflictException | null {
+    const labels: Record<string, 'department' | 'category' | 'sub-category'> = {
+      Department: 'department',
+      Category: 'category',
+      SubCategory: 'sub-category',
+    };
+    const modelName = (e.meta as { modelName?: unknown } | undefined)
+      ?.modelName;
+    const label = typeof modelName === 'string' ? labels[modelName] : undefined;
+    return label ? new LabTestClassificationConflictException(label) : null;
   }
 }

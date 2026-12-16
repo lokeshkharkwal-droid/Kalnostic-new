@@ -119,6 +119,8 @@ function makeService(
       },
       labReportNote: { findFirst: jest.fn().mockResolvedValue(null) },
       labTestResultParam: { findMany: jest.fn().mockResolvedValue([]) },
+      // Approve freezes the signatories into the report's frozen-content row; print reads it back (none = live).
+      labReportFrozenContent: { findFirst: jest.fn().mockResolvedValue(null) },
       labReportOverallResult: { findMany: jest.fn().mockResolvedValue([]) },
     },
   });

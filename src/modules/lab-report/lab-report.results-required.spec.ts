@@ -6,7 +6,12 @@ import { LabReportResultsRequiredException } from './exceptions/lab-report.excep
  * A reading made only of spaces, tabs or line breaks (an analyzer can send one) is not a result:
  * the screen treats it as empty, so the server must too.
  */
-function build(readings: Array<string | null>, attachments = 0) {
+function build(
+  readings: Array<string | null>,
+  attachments = 0,
+  /** How many of the real readings sit on a parameter that is still in the test (default: all of them). */
+  liveParams: boolean = true,
+) {
   const labReportResultValue = {
     // The database filter drops null and '' already; the service looks at what is left.
     findMany: jest
@@ -14,8 +19,11 @@ function build(readings: Array<string | null>, attachments = 0) {
       .mockResolvedValue(
         readings
           .filter((r) => r !== null && r !== '')
-          .map((r) => ({ observed1: r })),
+          .map((r, i) => ({ resultParamId: `p${i}`, observed1: r })),
       ),
+  };
+  const labTestResultParam = {
+    findFirst: jest.fn().mockResolvedValue(liveParams ? { id: 'p0' } : null),
   };
   const labReportAttachment = {
     findFirst: jest
@@ -23,7 +31,7 @@ function build(readings: Array<string | null>, attachments = 0) {
       .mockResolvedValue(attachments > 0 ? { id: 'att1' } : null),
   };
   const deps = Array(11).fill(undefined) as unknown[];
-  deps[0] = { labReportResultValue, labReportAttachment };
+  deps[0] = { labReportResultValue, labReportAttachment, labTestResultParam };
   const service = new LabReportService(
     ...(deps as ConstructorParameters<typeof LabReportService>),
   );
@@ -36,7 +44,7 @@ function build(readings: Array<string | null>, attachments = 0) {
         ) => Promise<void>;
       }
     ).requireAtLeastOneResultValue('r1', 't1');
-  return { check, labReportAttachment };
+  return { check, labReportAttachment, labTestResultParam };
 }
 
 describe('Save / Submit need a real result or a file', () => {
@@ -82,5 +90,45 @@ describe('Save / Submit need a real result or a file', () => {
 
   it('a value with spaces around it counts (only the spaces are ignored)', async () => {
     await expect(build(['  Positive  ']).check()).resolves.toBeUndefined();
+  });
+});
+
+/**
+ * A value kept on a parameter that was REMOVED from the test since it was saved is still stored (and shown read-only), but it is
+ * not a current result: it does not satisfy "at least one result" on its own. A value on a parameter still in the test, or a file,
+ * does.
+ */
+describe('a value on a removed parameter does not count', () => {
+  it('the only value is on a removed parameter, no file: refused', async () => {
+    await expect(build(['95'], 0, false).check()).rejects.toBeInstanceOf(
+      LabReportResultsRequiredException,
+    );
+  });
+
+  it('the only value is on a removed parameter, but a file is attached: allowed', async () => {
+    const m = build(['95'], 1, false);
+    await expect(m.check()).resolves.toBeUndefined();
+    expect(m.labReportAttachment.findFirst).toHaveBeenCalled();
+  });
+
+  it('a value on a parameter still in the test counts, whatever else was removed', async () => {
+    const m = build(['95', '7.2'], 0, true);
+    await expect(m.check()).resolves.toBeUndefined();
+    expect(m.labReportAttachment.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('asks only about the parameters that hold a real value, and only live (non-deleted) ones', async () => {
+    const m = build(['', '95', '   ', '7.2'], 0, true);
+    await m.check();
+    expect(m.labTestResultParam.findFirst).toHaveBeenCalledWith({
+      where: { id: { in: ['p0', 'p2'] }, deletedAt: null },
+      select: { id: true },
+    });
+  });
+
+  it('no real value at all never asks about parameters', async () => {
+    const m = build(['', '   '], 1, false);
+    await m.check();
+    expect(m.labTestResultParam.findFirst).not.toHaveBeenCalled();
   });
 });

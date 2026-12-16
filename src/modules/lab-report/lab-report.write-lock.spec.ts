@@ -30,6 +30,8 @@ function makeTx(opts: { sentOut: boolean }) {
           labTestId: 'lt1',
         });
       }),
+      // The status re-read under the lock (W7): still Pending, so the transition stays allowed.
+      findUnique: jest.fn().mockResolvedValue({ status: 'PENDING' }),
       update: jest.fn(() => {
         calls.push('update-report');
         return Promise.resolve({ id: 'r1' });

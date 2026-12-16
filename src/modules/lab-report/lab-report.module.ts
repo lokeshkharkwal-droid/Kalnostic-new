@@ -12,6 +12,8 @@ import { ReferralCreditModule } from '../referral-credit/referral-credit.module'
 import { AppointmentModule } from '../appointment/appointment.module';
 import { LabReportController } from './lab-report.controller';
 import { LabReportService } from './lab-report.service';
+import { TrendReportController } from './trend-report.controller';
+import { TrendReportService } from './trend-report.service';
 import { LabReportAttachmentController } from './lab-report-attachment.controller';
 import { LabReportAttachmentService } from './lab-report-attachment.service';
 import { LabReportDirectoryService } from './lab-report-directory.service';
@@ -69,6 +71,7 @@ import { ReportBranchScopeGuard } from './access/report-branch-scope.guard';
   ],
   controllers: [
     LabReportController,
+    TrendReportController,
     LabReportAttachmentController,
     TatAdjustmentController,
     ReRunController,
@@ -82,6 +85,7 @@ import { ReportBranchScopeGuard } from './access/report-branch-scope.guard';
     TechnicianBranchAccessService,
     ReportBranchScopeGuard,
     LabReportService,
+    TrendReportService,
     LabReportAttachmentService,
     LabReportDirectoryService,
     TatAdjustmentService,

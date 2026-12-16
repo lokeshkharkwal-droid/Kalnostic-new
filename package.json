@@ -30,6 +30,7 @@
     "backfill:classify-login-phones": "ts-node --transpile-only -r tsconfig-paths/register scripts/classify-login-phones.ts",
     "backfill:repair-login-phones": "ts-node --transpile-only -r tsconfig-paths/register scripts/repair-login-phones.ts",
     "backfill:user-department-assignments": "ts-node --transpile-only -r tsconfig-paths/register scripts/backfill-user-department-assignments.ts",
+    "backfill:invoice-allocations": "ts-node --transpile-only -r tsconfig-paths/register scripts/backfill-invoice-allocations.ts",
     "backfill:print-snapshots": "ts-node --transpile-only -r tsconfig-paths/register scripts/backfill-print-snapshots.ts",
     "migrate:s3-to-spaces": "ts-node --transpile-only -r tsconfig-paths/register scripts/migrate-s3-to-spaces.ts",
     "sync:tenant-exchange-id": "ts-node --transpile-only -r tsconfig-paths/register scripts/sync-tenant-exchange-id.ts"

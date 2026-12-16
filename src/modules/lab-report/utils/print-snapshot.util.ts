@@ -1,11 +1,19 @@
-import { AbnormalFlag, ResultFlagOption, ResultType } from '@prisma/client';
+import {
+  AbnormalFlag,
+  LabReportFreezeSource,
+  ParameterType,
+  ResultFlagOption,
+  ResultType,
+} from '@prisma/client';
 import { PrintStyleDecision, resolvePrintStyle } from './reference-range.util';
 
 /**
  * The frozen print decision of one reading ("old reports must not change", manager decision 2026-11-22).
  *
- * Written by `validate()` (the only route into a printable status) into
- * `LabReportResultValue.printSnapshot`, and read by the print only while the report is printable.
+ * Written by the shared freeze (`report-freeze.util.ts`) into `LabReportResultValue.printSnapshot` at the
+ * two moments a report becomes printable: `validate()`, and a Provisional release from Validation Pending
+ * (which validates the report on the way). A Provisional release from Result Done keeps what is there.
+ * Read by the print only while the report is printable.
  * It holds what Master Data could otherwise change under a finished report:
  *  - how Observed 1 and Observed 2 print (style, High/Low word, system-flagged-abnormal tag), and
  *  - the parameter's name, group, order, result type and configured note.
@@ -15,6 +23,12 @@ import { PrintStyleDecision, resolvePrintStyle } from './reference-range.util';
  *
  * The JSON is versioned so the shape can grow; a reader refuses what it does not recognise and the
  * print then falls back to the live rules (with a log line) instead of printing garbage.
+ *
+ * W2: version 1 grew four OPTIONAL fields (`src`, `at`, `code`, `ptype`). The version number did NOT change,
+ * on purpose: the reader below rebuilds the snapshot from the fields it knows, so an older application
+ * version keeps reading new snapshots (it ignores the extras), and new code reads old snapshots (the extras
+ * are simply absent). A snapshot without `src` means "origin unknown", never "genuine". The new fields are
+ * not back-filled into reports validated earlier.
  */
 export const PRINT_SNAPSHOT_VERSION = 1;
 
@@ -33,6 +47,14 @@ export interface ResultPrintSnapshot {
   type: ResultType | null;
   /** The configured (catalogue) Note at validate time, raw text; the technician's own note still wins live. */
   note: string | null;
+  /** W2, optional: what froze it (a Validate, or a Provisional release from Validation Pending). */
+  src?: LabReportFreezeSource;
+  /** W2, optional: when it was frozen (ISO 8601, UTC). */
+  at?: string;
+  /** W2, optional: the parameter's code at validate time (identity for history, not for display). */
+  code?: string;
+  /** W2, optional: the parameter's type (Measured, Calculated, ...) at validate time. */
+  ptype?: ParameterType;
 }
 
 /** The parameter fields the snapshot reads. */
@@ -43,6 +65,16 @@ export interface SnapshotParam {
   resultType: ResultType | null;
   abnormalFlagLogic: AbnormalFlag | null;
   notes: string | null;
+  /** Optional: written into the snapshot as `code` when present. */
+  parameterCode?: string | null;
+  /** Optional: written into the snapshot as `ptype` when present. */
+  parameterType?: ParameterType | null;
+}
+
+/** Where and when a snapshot was taken (W2). */
+export interface SnapshotProvenance {
+  src: LabReportFreezeSource;
+  at: Date;
 }
 
 /** The reading fields the snapshot reads. */
@@ -60,12 +92,14 @@ export interface SnapshotValue {
  * @param param the parameter as it is at validate time
  * @param value the saved reading
  * @param range the reference range pinned on the reading (limits only), if any
+ * @param provenance what froze it and when (W2); omitted by old callers, the snapshot then carries no `src` / `at`
  * @returns the snapshot to store
  */
 export function buildResultPrintSnapshot(
   param: SnapshotParam,
   value: SnapshotValue,
   range: { lowerLimit: unknown; upperLimit: unknown } | undefined,
+  provenance?: SnapshotProvenance,
 ): ResultPrintSnapshot {
   const decide = (observed: string | null): PrintMark =>
     resolvePrintStyle({
@@ -85,11 +119,18 @@ export function buildResultPrintSnapshot(
     order: param.sortOrder,
     type: param.resultType,
     note: param.notes,
+    ...(provenance
+      ? { src: provenance.src, at: provenance.at.toISOString() }
+      : {}),
+    ...(param.parameterCode != null ? { code: param.parameterCode } : {}),
+    ...(param.parameterType != null ? { ptype: param.parameterType } : {}),
   };
 }
 
 const STYLES = new Set<string>(Object.values(AbnormalFlag));
 const TYPES = new Set<string>(Object.values(ResultType));
+const SOURCES = new Set<string>(Object.values(LabReportFreezeSource));
+const PARAMETER_TYPES = new Set<string>(Object.values(ParameterType));
 
 function parseMark(raw: unknown): PrintMark | null {
   if (typeof raw !== 'object' || raw === null) return null;
@@ -130,7 +171,7 @@ export function parseResultPrintSnapshot(
   if (type !== null && !(typeof type === 'string' && TYPES.has(type)))
     return null;
   if (s.note !== null && typeof s.note !== 'string') return null;
-  return {
+  const base: ResultPrintSnapshot = {
     v: PRINT_SNAPSHOT_VERSION,
     o1,
     o2,
@@ -140,4 +181,14 @@ export function parseResultPrintSnapshot(
     type: type as ResultType | null,
     note: s.note,
   };
+  // W2 fields are OPTIONAL and read leniently: a missing or unrecognised value is dropped (the snapshot stays valid),
+  // so an old snapshot, or one with a field a future version adds, still prints.
+  if (typeof s.src === 'string' && SOURCES.has(s.src))
+    base.src = s.src as LabReportFreezeSource;
+  if (typeof s.at === 'string' && !Number.isNaN(Date.parse(s.at)))
+    base.at = s.at;
+  if (typeof s.code === 'string') base.code = s.code;
+  if (typeof s.ptype === 'string' && PARAMETER_TYPES.has(s.ptype))
+    base.ptype = s.ptype as ParameterType;
+  return base;
 }

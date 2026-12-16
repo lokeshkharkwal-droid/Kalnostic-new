@@ -597,6 +597,7 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'View Billing',
         'View Invoices',
         'View Payments',
+        'View Lab List',
         'View Full Module',
       ],
     },
@@ -775,6 +776,10 @@ export const PERMISSION_KEYS = {
     'registration:appointments__add_phlebotomist_configuration',
   REG_UPDATE_PHLEBOTOMIST_CONFIG:
     'registration:appointments__update_phlebotomist_configuration',
+  //    Registration › Reports (Billing / Collection / Outstanding / Refund /
+  //    Cancel, Userwise only): the caller's OWN records at the active branch.
+  //    Guards every `/registration-reports/*` route.
+  REG_REPORTS_VIEW_USERS: 'registration:reports__view_reports_of_users',
 
   // ── Accession — In-House sample lifecycle (route-guarded 1:1) ──
   ACC_IH_COLLECT: 'accession:in_house_order__collect_the_sample',
@@ -919,6 +924,10 @@ export const PERMISSION_KEYS = {
   FIN_PAYMENTS_EDIT_DIRECT: 'finance:payments__edit_direct_order_payment',
   FIN_PAYMENTS_CANCEL_INVOICE: 'finance:payments__cancel_invoice_payment',
   FIN_PAYMENTS_CANCEL_DIRECT: 'finance:payments__cancel_direct_order_payment',
+
+  // B2B Referring Panel → Finance › Lab List (read-only view of the panel's
+  // assigned Lab Test / Lab Panel List). Also requires a B2B session.
+  FIN_NAV_LAB_LIST: 'finance:panel_navigation__view_lab_list',
 
   FIN_SETTINGS_INVOICE_VIEW:
     'finance:financial_settings__view_only_invoice_settings',
@@ -1397,9 +1406,9 @@ export function roleTemplateModules(roleKey: string): string[] {
 }
 
 /**
- * The five sidebar/navigation permission keys a B2B Referring Panel user holds.
+ * The six sidebar/navigation permission keys a B2B Referring Panel user holds.
  * These map 1:1 to the panel's allowed screens: Order Console, Billing, Invoices,
- * Payments, Reporting. The B2B role's baseline is exactly this set (NOT the full
+ * Payments, Lab List, Reporting. The B2B role's baseline is exactly this set (NOT the full
  * expansion of its three modules), which is what lets the permission-driven
  * sidebar hide every sibling item. Keys must match the frontend constants.
  */
@@ -1408,6 +1417,7 @@ export const B2B_PANEL_PERMISSION_KEYS: readonly string[] = [
   'finance:panel_navigation__view_billing',
   'finance:panel_navigation__view_invoices',
   'finance:panel_navigation__view_payments',
+  'finance:panel_navigation__view_lab_list',
   'lab_operations:panel_navigation__view_reporting',
 ] as const;
 
@@ -1430,7 +1440,7 @@ const B2B_VIEW_PERMISSION_KEYS: readonly string[] = [
 ];
 
 /**
- * The complete curated baseline for a B2B Referring Panel user: the five sidebar
+ * The complete curated baseline for a B2B Referring Panel user: the six sidebar
  * nav keys + the view/list keys that make the pages render. This is what
  * `getMyPermissions` resolves for the role (see UsersService.resolveEffectiveModules).
  */

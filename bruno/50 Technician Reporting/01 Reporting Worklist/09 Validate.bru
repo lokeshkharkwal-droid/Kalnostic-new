@@ -40,6 +40,12 @@ docs {
   branch sync never changes a finished report. Validating again after a reopen
   (Edit Report, Re-run, return, Error Reported) overwrites the snapshot with the
   rules of that day. The technician's own parameter Note for the report stays live.
+  The same transaction also freezes the report's test name and its five interpretation texts
+  (`lab_report_frozen_contents`, one row per report): the technician's own text if there is one,
+  else the master text, else empty. `GET /lab-reports/:id` then returns them (`contentFrozen`,
+  `contentFrozenAt`, `frozenTestName`, `contentSections`) and the print uses the same copy. Each
+  reading's snapshot also records where and when it was frozen (`src`, `at`) and the parameter's
+  `code` and `ptype` (the snapshot stays version 1; older snapshots are not back-filled).
   The status is re-checked under the report's row lock, so a racing second
   validate or Edit Report gets 409 `INVALID_LAB_REPORT_TRANSITION` with nothing
   written.

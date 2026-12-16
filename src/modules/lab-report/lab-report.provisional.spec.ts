@@ -1,4 +1,8 @@
-import { LabReportStatus, LabReportVersionEndState } from '@prisma/client';
+import {
+  LabReportFreezeSource,
+  LabReportStatus,
+  LabReportVersionEndState,
+} from '@prisma/client';
 import { LabReportService } from './lab-report.service';
 import {
   InvalidLabReportTransitionException,
@@ -33,7 +37,7 @@ type Internals = {
   getTestReportTemplateId: jest.Mock;
   personDisplayName: jest.Mock;
   freezeNotePrintChoice: jest.Mock;
-  freezeReportPrint: jest.Mock;
+  freezeReport: jest.Mock;
   lockReportForWrite: jest.Mock;
   recordHistory: jest.Mock;
 };
@@ -100,7 +104,7 @@ function makeService(
     getTestReportTemplateId: jest.fn().mockResolvedValue('tpl1'),
     personDisplayName: jest.fn().mockResolvedValue('Dr A Kumar'),
     freezeNotePrintChoice: jest.fn().mockResolvedValue(null),
-    freezeReportPrint: jest.fn().mockResolvedValue(undefined),
+    freezeReport: jest.fn().mockResolvedValue(undefined),
     lockReportForWrite: jest.fn().mockResolvedValue(undefined),
     recordHistory: jest.fn().mockResolvedValue(undefined),
   };
@@ -115,6 +119,12 @@ function makeService(
       withTenant: jest.fn(
         (_t: string, fn: (t: typeof tx) => Promise<unknown>) => fn(tx),
       ),
+      // Read-only tables the pre-transaction freeze digest reads (a Validation Pending release); empty here.
+      labReportResultValue: { findMany: jest.fn().mockResolvedValue([]) },
+      labTestResultParam: { findMany: jest.fn().mockResolvedValue([]) },
+      labTestReferenceRange: { findMany: jest.fn().mockResolvedValue([]) },
+      labReport: { findFirst: jest.fn().mockResolvedValue(null) },
+      labTest: { findFirst: jest.fn().mockResolvedValue(null) },
     },
   });
   return { svc, tx, internals };
@@ -140,7 +150,16 @@ describe('LabReportService.releaseProvisional', () => {
     const { svc, tx, internals } = makeService();
     await release(svc);
 
-    expect(internals.freezeReportPrint).toHaveBeenCalledTimes(1);
+    // W2/W3: frozen now, rewriting everything, and marked as written by the provisional release
+    expect(internals.freezeReport).toHaveBeenCalledTimes(1);
+    expect(internals.freezeReport).toHaveBeenCalledWith(
+      tx,
+      't1',
+      'r1',
+      LabReportFreezeSource.RELEASE_PROVISIONAL,
+      'refresh',
+      expect.any(Function),
+    );
     expect(tx.labReportVersion.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         tenantId: 't1',
@@ -181,6 +200,22 @@ describe('LabReportService.releaseProvisional', () => {
     expect(
       internals.recordHistory.mock.calls.map((c: unknown[]) => c[5]),
     ).toEqual(['release_provisional']);
+  });
+
+  it("from Result Done: what the earlier Validate froze is KEPT, not replaced by today's Master Data (D3b)", async () => {
+    const { svc, tx, internals } = makeService({
+      status: LabReportStatus.RESULT_DONE,
+    });
+    await release(svc);
+    expect(internals.freezeReport).toHaveBeenCalledTimes(1);
+    expect(internals.freezeReport).toHaveBeenCalledWith(
+      tx,
+      't1',
+      'r1',
+      LabReportFreezeSource.RELEASE_PROVISIONAL,
+      'keep',
+      undefined,
+    );
   });
 
   it('stores "Result awaited" for blank and missing parameters inside the snapshot', async () => {
@@ -808,5 +843,184 @@ describe('reprinting a version', () => {
     const { svc, print } = reprintService({ templateId: null });
     await svc.printVersion('r1', 1, 't1', 'b1');
     expect((print.mock.calls[0] as unknown[])[3]).toBeUndefined();
+  });
+});
+
+/**
+ * Follow-up to Phase 2: the released copy is built from today's Master Data BEFORE the transaction, while the freeze
+ * (releasing from Validation Pending validates the report on the way) re-reads Master Data INSIDE it. These tests run the
+ * REAL freeze with a Master Data edit landing in between, and prove the release is refused instead of storing a copy
+ * that disagrees with the frozen report.
+ */
+describe('releaseProvisional from Validation Pending: Master Data changes before the freeze', () => {
+  const PARAM = (name: string, over: Record<string, unknown> = {}) => ({
+    id: 'p1',
+    parameterName: name,
+    parameterCode: 'HB',
+    parameterType: 'MEASURED',
+    groupName: 'CBC',
+    sortOrder: 1,
+    resultType: 'QUANTITATIVE',
+    abnormalFlagLogic: null,
+    notes: null,
+    ...over,
+  });
+  const READING = {
+    id: 'v1',
+    resultParamId: 'p1',
+    observed1: '12',
+    observed2: null,
+    flagOption: 'DEFAULT',
+    highlightLogic: null,
+    referenceRangeId: null,
+    printSnapshot: null,
+  };
+  const REPORT_ROW = (testName: string, useful: string | null) => ({
+    labTestId: 'lt1',
+    usefulFor: null,
+    interpretationOfResults: null,
+    limitations: null,
+    remarks: null,
+    references: null,
+    orderItem: {
+      direct: null,
+      branchLabTest: { testName },
+      branchLabPanel: null,
+    },
+    _useful: useful,
+  });
+  const MASTER = (useful: string | null) => ({
+    usefulFor: useful,
+    interpretationOfResults: null,
+    limitations: null,
+    remarks: null,
+    references: null,
+  });
+
+  /** A reader (the outer client, or the transaction) that sees one definition of the test. */
+  const reader = (
+    paramName: string,
+    testName: string,
+    useful: string | null,
+    over: Record<string, unknown> = {},
+  ) => ({
+    labReportResultValue: { findMany: jest.fn().mockResolvedValue([READING]) },
+    labTestResultParam: {
+      findMany: jest.fn().mockResolvedValue([PARAM(paramName, over)]),
+    },
+    labTestReferenceRange: { findMany: jest.fn().mockResolvedValue([]) },
+    labReport: {
+      findFirst: jest.fn().mockResolvedValue(REPORT_ROW(testName, useful)),
+    },
+    labTest: { findFirst: jest.fn().mockResolvedValue(MASTER(useful)) },
+  });
+
+  /** A service whose FREEZE is the real one; `outer` is what the pre-transaction digest sees, `inTx` what the freeze sees. */
+  function wire(
+    outer: ReturnType<typeof reader>,
+    inTx: ReturnType<typeof reader>,
+  ) {
+    const made = makeService();
+    const { svc, tx, internals } = made;
+    const { labReport: inTxReport, ...inTxTables } = inTx;
+    Object.assign(tx.labReport, inTxReport);
+    const upsert = jest.fn().mockResolvedValue({});
+    Object.assign(tx, inTxTables, {
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      labReportFrozenContent: { upsert },
+    });
+    Object.assign(svc as unknown as { prisma: object }, {
+      prisma: {
+        withTenant: jest.fn(
+          (_t: string, fn: (t: typeof tx) => Promise<unknown>) => fn(tx),
+        ),
+        ...outer,
+      },
+    });
+    // use the service's REAL freeze wrapper instead of the mock
+    const real = (
+      LabReportService.prototype as unknown as {
+        freezeReport: (...a: unknown[]) => Promise<void>;
+      }
+    ).freezeReport;
+    internals.freezeReport.mockImplementation((...a: unknown[]) =>
+      real.apply(svc, a),
+    );
+    Object.assign(svc, { logger: { warn: jest.fn() } });
+    return {
+      ...made,
+      upsert,
+      execRaw: (tx as unknown as { $executeRaw: jest.Mock }).$executeRaw,
+    };
+  }
+
+  it('nothing changed: the release goes through and the freeze is written', async () => {
+    const { svc, tx, upsert, execRaw } = wire(
+      reader('Hb', 'CBC', 'u'),
+      reader('Hb', 'CBC', 'u'),
+    );
+    await expect(release(svc)).resolves.toBeDefined();
+    expect(execRaw).toHaveBeenCalledTimes(1);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(tx.labReportVersion.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a parameter is renamed', reader('Hb (renamed)', 'CBC', 'u')],
+    [
+      'a parameter moves to another group',
+      reader('Hb', 'CBC', 'u', { groupName: 'Other' }),
+    ],
+    ['a parameter is re-ordered', reader('Hb', 'CBC', 'u', { sortOrder: 9 })],
+    ['the test is renamed', reader('Hb', 'CBC (renamed)', 'u')],
+    ['a master text is edited', reader('Hb', 'CBC', 'edited text')],
+  ])(
+    '%s between the copy and the freeze: refused with 409, nothing written',
+    async (_name, changed) => {
+      const { svc, tx, upsert, execRaw } = wire(
+        reader('Hb', 'CBC', 'u'),
+        changed,
+      );
+      await expect(release(svc)).rejects.toBeInstanceOf(
+        ProvisionalReleaseConflictException,
+      );
+      expect(execRaw).not.toHaveBeenCalled();
+      expect(upsert).not.toHaveBeenCalled();
+      expect(tx.labReportVersion.create).not.toHaveBeenCalled();
+      expect(tx.labReport.update).not.toHaveBeenCalled();
+    },
+  );
+
+  it('the parameter code is frozen too (W2), so a changed code also refuses', async () => {
+    const { svc } = wire(
+      reader('Hb', 'CBC', 'u'),
+      reader('Hb', 'CBC', 'u', { parameterCode: 'HB-2' }),
+    );
+    // the code IS part of the snapshot's identity metadata, so this one does refuse: it must, or the snapshot would disagree
+    await expect(release(svc)).rejects.toBeInstanceOf(
+      ProvisionalReleaseConflictException,
+    );
+  });
+
+  it('an edit that changes nothing that is frozen (a print style no reading is out of range for) does not refuse', async () => {
+    const { svc } = wire(
+      reader('Hb', 'CBC', 'u'),
+      reader('Hb', 'CBC', 'u', { abnormalFlagLogic: 'BOLD_ONLY' }),
+    );
+    await expect(release(svc)).resolves.toBeDefined();
+  });
+
+  it('from Result Done there is no digest and no refusal (the earlier freeze is kept, nothing is re-read from Master Data)', async () => {
+    const made = makeService({ status: LabReportStatus.RESULT_DONE });
+    const { svc, internals } = made;
+    await expect(release(svc)).resolves.toBeDefined();
+    expect(internals.freezeReport).toHaveBeenCalledWith(
+      expect.anything(),
+      't1',
+      'r1',
+      LabReportFreezeSource.RELEASE_PROVISIONAL,
+      'keep',
+      undefined,
+    );
   });
 });

@@ -1,0 +1,36 @@
+meta {
+  name: 09 Lab List
+  seq: 9
+}
+
+docs {
+  # Finance → Lab List (B2B Referring Panel only)
+
+  Read-only view, for a **B2B Referring Panel** login, of the Lab Test List and
+  Lab Panel List that the lab assigned to that user's own referral panel in
+  Branch Admin → Referrals → Referring Panel → Edit → **Lab Lists**
+  (`referral_list_assignments`, type `PANEL`, per branch — the same assignment
+  Create Order uses to price the panel's orders).
+
+  - **Assigned Lab Test Lists** — `GET /b2b-lab-lists/test-lists`
+  - **Assigned Lab Panel Lists** — `GET /b2b-lab-lists/panel-lists`
+  - **Lab Test List Tests** — `GET /b2b-lab-lists/test-lists/:listId/tests`
+  - **Lab Panel List Panels** — `GET /b2b-lab-lists/panel-lists/:listId/panels`
+
+  **Access (all four routes):**
+  - Log in as the panel's B2B user (Business Auth → Login) so
+    `{{businessAccessToken}}` carries `active_profile_key: b2b_referring_panel`
+    and `referral_panel_id`.
+  - Permission `finance:panel_navigation__view_lab_list` (in the B2B baseline;
+    an admin can switch it off per user/role) → otherwise **403 FORBIDDEN**.
+  - Any non-B2B session (Business Admin, Branch Admin, Lab Technician, …) →
+    **403 B2B_LAB_LIST_ACCESS_DENIED**, even though admins bypass the permission
+    guard.
+  - Scope comes ONLY from the JWT (panel + active branch). A list id that is not
+    the panel's assigned list (another panel's list, a deleted list) →
+    **404 B2B_LAB_LIST_NOT_FOUND**.
+
+  GET only — there is no write route. `/b2b-lab-lists` is on the B2B path
+  allow-list; the branch admin catalogue routes (`/branch-lab-tests`,
+  `/branch-lab-test-lists`, …) stay blocked for B2B sessions.
+}

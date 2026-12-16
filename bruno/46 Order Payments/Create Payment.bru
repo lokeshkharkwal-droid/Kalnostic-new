@@ -76,4 +76,7 @@ docs {
 
   Wallet/Points/Previous-Dues fields (`deductFromWallet`, `deductFromPoints`,
   `hasClearedPreviousDues`) are accepted but NOT computed this phase (deferred).
+
+  `PAYMENT_BLOCKED_ORDER_INVOICED` (409) when the order is on a live invoice: money for it
+  is recorded on the invoice (its receipts are shared out to the orders). Cancel the invoice first.
 }

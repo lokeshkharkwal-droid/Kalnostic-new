@@ -45,6 +45,9 @@ function build(previousRanges: Fields[] = []) {
   const service = new LabTestService(
     {} as unknown as PrismaService,
     {} as unknown as MasterDataService,
+    {} as never,
+    {} as never,
+    {} as never,
   );
   const run = (
     params: unknown[],

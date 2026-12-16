@@ -14,9 +14,10 @@ export class ReferralPanelOptionsController {
 
   /**
    * Lightweight `{ id, name }` options for the searchable selector. Filters to
-   * the tenant's active referral panels, optionally by a name `search` and a
-   * `branchId` (strict branch scope). Returns the full array when `page` is
-   * omitted, or a paginated envelope when `page` is supplied.
+   * the tenant's non-deleted referral panels — active only unless
+   * `includeInactive` — optionally by a name `search` and a `branchId` (strict
+   * branch scope). Returns the full array when `page` is omitted, or a
+   * paginated envelope when `page` is supplied.
    */
   @Get('options')
   findOptions(

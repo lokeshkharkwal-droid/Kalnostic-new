@@ -85,6 +85,21 @@ export class InvoiceOrderNotOutstandingException extends KaltrosException {
   }
 }
 
+/**
+ * 422 — a selected order is cancelled. A cancelled order owes nothing, and an invoice
+ * receipt could never be recorded against it.
+ */
+export class InvoiceOrderCancelledException extends KaltrosException {
+  constructor(orderIds: string[]) {
+    super(
+      'INVOICE_ORDER_CANCELLED',
+      'One or more selected records belong to a cancelled order and cannot be invoiced',
+      { orderIds },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
 /** 422 — a receipt amount exceeds the invoice's outstanding balance. */
 export class InvoicePaymentExceedsOutstandingException extends KaltrosException {
   constructor(outstanding: number, attempted: number) {

@@ -41,4 +41,6 @@ docs {
   when the caller is not the parent order's creator and the branch setting
   `BillingMenu_AllowCollectionOfAmountByOtherUser` is off (acting user = JWT
   `person_id`; legacy orders with no `createdBy` stay permissive).
+
+  `PAYMENT_BLOCKED_ORDER_INVOICED` (409) when the order is on a live invoice.
 }

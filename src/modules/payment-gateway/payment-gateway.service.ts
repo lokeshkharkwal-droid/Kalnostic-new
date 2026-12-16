@@ -14,6 +14,7 @@ import { TenantService } from '../tenant/tenant.service';
 import { BranchService } from '../branch/branch.service';
 import { OrderService } from '../order/order.service';
 import { OrderWithRelations } from '../order/entities/order.entity';
+import { PaymentBlockedOrderInvoicedException } from '../payment-details/exceptions/payment-details.exceptions';
 import { PaymentDetailsService } from '../payment-details/payment-details.service';
 import { PaymentGatewayProviderRegistry } from './payment-gateway-provider.registry';
 import { GatewayCallbackResult } from './providers/payment-gateway-provider.interface';
@@ -405,6 +406,7 @@ export class PaymentGatewayService {
       ) {
         throw new GatewayTransactionNotFoundException(orderId);
       }
+      this.assertNotInvoiced(order);
       return { order, outstanding: this.outstandingOf(order) };
     });
   }
@@ -421,8 +423,20 @@ export class PaymentGatewayService {
       if (!order || order.status !== OrderStatus.ORDER) {
         throw new GatewayTransactionNotFoundException(orderId);
       }
+      this.assertNotInvoiced(order);
       return { order, outstanding: this.outstandingOf(order) };
     });
+  }
+
+  /**
+   * An order on an invoice is paid through the invoice, so no online payment may be
+   * started for it (it would be collected twice).
+   * @throws PaymentBlockedOrderInvoicedException when the order is on an invoice
+   */
+  private assertNotInvoiced(order: OrderWithRelations): void {
+    if (order.hasInvoice) {
+      throw new PaymentBlockedOrderInvoicedException(order.id, 'online');
+    }
   }
 
   /** Outstanding balance from the order's denormalised totals (never below 0). */
