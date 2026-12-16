@@ -1,0 +1,40 @@
+meta {
+  name: Update Consent Form Template
+  type: http
+  seq: 4
+}
+
+patch {
+  url: {{baseUrl}}/consent-form-templates/{{consentFormTemplateId}}
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "content": "<p>I, {display_name}, aged {age}, consent to the tests ordered today ({date}).</p>",
+    "isActive": true
+  }
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+}
+
+docs {
+  🔒 **RBAC:** requires `business_admin:templates__edit_consent_form`.
+
+  Partial update — only the sent fields change (`name`, `content`, `isActive`;
+  same rules as create). Patient consent forms already created from this
+  template keep their own copy of the text.
+}

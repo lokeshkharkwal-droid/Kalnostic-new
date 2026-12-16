@@ -40,6 +40,7 @@ import { AttachmentsModule } from './modules/attachments/attachments.module';
 import { ReferralPanelModule } from './modules/referral-panel/referral-panel.module';
 import { ReferralPanelSettingsModule } from './modules/referral-panel-settings/referral-panel-settings.module';
 import { OverallResultTemplateModule } from './modules/overall-result-template/overall-result-template.module';
+import { ConsentFormTemplateModule } from './modules/consent-form-template/consent-form-template.module';
 import { DoctorsModule } from './modules/doctors/doctors.module';
 import { ReferralDoctorModule } from './modules/referral-doctor/referral-doctor.module';
 import { ExternalReferralModule } from './modules/external-referral/external-referral.module';
@@ -172,6 +173,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     ReferralPanelModule,
     ReferralPanelSettingsModule,
     OverallResultTemplateModule,
+    ConsentFormTemplateModule,
     DoctorsModule,
     ReferralDoctorModule,
     ExternalReferralModule,

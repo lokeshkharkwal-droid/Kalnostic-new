@@ -10,6 +10,10 @@ import { PatientDocumentController } from './patient-document.controller';
 import { PatientService } from './patient.service';
 import { PatientPersonUnifyService } from './patient-person-unify.service';
 import { PatientLoginPhoneRepairService } from './patient-login-phone-repair.service';
+import { PatientConsentFormService } from './patient-consent-form.service';
+import { ConsentFormTemplateModule } from '../consent-form-template/consent-form-template.module';
+import { PdfReportTemplateModule } from '../pdf-report-template/pdf-report-template.module';
+import { TenantModule } from '../tenant/tenant.module';
 
 /**
  * Patient feature module. Exposes patient CRUD plus nested medical-history and
@@ -26,6 +30,12 @@ import { PatientLoginPhoneRepairService } from './patient-login-phone-repair.ser
     RegistrationSettingsModule,
     // Gives a freshly added family member her own portal login (PatientCredentialService).
     PatientAuthModule,
+    // Patient consent forms (Consent tab › "Add Form"): the tenant's consent
+    // form templates (prefill), the "Patient Consent Form" print template
+    // (print) and the tenant locale (date format / timezone).
+    ConsentFormTemplateModule,
+    PdfReportTemplateModule,
+    TenantModule,
   ],
   controllers: [
     PatientController,
@@ -37,6 +47,7 @@ import { PatientLoginPhoneRepairService } from './patient-login-phone-repair.ser
     PatientService,
     PatientPersonUnifyService,
     PatientLoginPhoneRepairService,
+    PatientConsentFormService,
   ],
   exports: [
     PatientService,
