@@ -411,6 +411,9 @@ export class SubscriptionUsageService {
               deletedAt: null,
               revertedAt: null,
               entryType: PaymentEntryType.PAYMENT,
+              // Rows the system writes to carry an invoice receipt onto its orders are
+              // not new transactions (one receipt would count once per order).
+              invoicePaymentId: null,
               createdAt: period,
             },
             _count: { _all: true },

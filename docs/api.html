@@ -682,8 +682,8 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>GET /invoices/summary</td><td>Business JWT</td><td>intended <code>billing:read</code> — the seven summary-card totals over the filtered set</td></tr>
   <tr><td>GET /invoices/:id</td><td>Business JWT</td><td>intended <code>billing:read</code> — one invoice + source orders + payment history</td></tr>
   <tr><td>GET /invoices/:id/payments</td><td>Business JWT</td><td>intended <code>billing:read</code> — invoice payment history</td></tr>
-  <tr><td>POST /invoices/:id/receive-payment</td><td>Business JWT</td><td>intended <code>billing:manage</code> — record an INVOICE or TDS receipt (separate rows per for/mode/ref; capped at outstanding)</td></tr>
-  <tr><td>POST /invoices/:id/cancel</td><td>Business JWT</td><td>intended <code>billing:manage</code> — cancel with a mandatory reason (blocked once payments exist; number never reused)</td></tr>
+  <tr><td>POST /invoices/:id/receive-payment</td><td>Business JWT</td><td>intended <code>billing:manage</code> — record an INVOICE or TDS receipt (separate rows per for/mode/ref; capped at outstanding). The invoice row is locked and the money received is shared out to the invoice's orders oldest first in the same transaction, so each order's payment status follows the invoice; <code>POST …/payments/:paymentId/revert</code> takes the share back</td></tr>
+  <tr><td>POST /invoices/:id/cancel</td><td>Business JWT</td><td>intended <code>billing:manage</code> — cancel with a mandatory reason (blocked once payments exist; number never reused). While an order is on a live invoice, direct payment create/edit/delete/revert, refund and online payment on it are refused (<code>PAYMENT_BLOCKED_ORDER_INVOICED</code> / <code>ORDER_ALREADY_INVOICED</code>, 409); a cancelled order cannot be invoiced (<code>INVOICE_ORDER_CANCELLED</code>, 422)</td></tr>
   <tr><td>POST /invoices/:id/print</td><td>Business JWT</td><td><code>FIN_INVOICE_LIST</code> — render a <b>B2B</b> invoice as a Referral Invoice PDF (binary <code>application/pdf</code>, not enveloped). Body <code>{ templateId? }</code> (a <code>referral_invoice</code> template; omitted = Configuration default). Answers <b>200</b>, <code>inline; filename="invoice-&lt;invoice number&gt;.pdf"</code>. The tenant logo is fetched server-side (5 s, 2 MB, http(s) only; private hosts skipped in production) and left out if it cannot be loaded. 422 <code>INVOICE_PRINT_BLOCKED_CANCELLED</code> / <code>INVOICE_PRINT_PARTY_NOT_SUPPORTED</code> / <code>INVOICE_PRINT_TEMPLATE_TYPE_MISMATCH</code> / <code>INVOICE_PRINT_TEMPLATE_EMPTY</code> / <code>INVOICE_PRINT_TEMPLATE_INACTIVE</code> / <code>INVOICE_PRINT_ORDERS_MISSING</code> (a source order was deleted). Template tags added: <code>invoice_round_off_formatted</code>, <code>invoice_has_tds</code>.</td></tr>
   <tr><td>GET /finance/payments</td><td>Business JWT</td><td>intended <code>billing:read</code> — consolidated payment ledger (order <code>PaymentDetails</code> + <code>InvoicePayment</code> merged, paginated, newest first); filters: branchId/dateFrom/dateTo/search/mode/type(DIRECT|INVOICE)/status(COMPLETED|CANCELLED|REFUNDED)/referral ids/userId. Status derived (REFUND row → REFUNDED; parent cancelled → CANCELLED)</td></tr>
   <tr><td>GET /b2b-lab-lists/test-lists</td><td>Business JWT · B2B Referring Panel only · <code>FIN_NAV_LAB_LIST</code></td><td>Finance → Lab List: the Lab Test List assigned to the caller's referral panel (JWT <code>referral_panel_id</code> + active branch, via <code>referral_list_assignments</code> PANEL) — <code>[]</code> or one <code>{ id, name, isDefault, priceType, copyPriceFrom, copyPercentage, itemCount }</code> (itemCount = active, default rows). No Walk-in fallback. Non-B2B session → 403 <code>B2B_LAB_LIST_ACCESS_DENIED</code> (admins included)</td></tr>
@@ -3392,7 +3392,12 @@ Every submission is persisted as an <code>AdapterResult</code> audit row.</div>
   group → order); only <strong>fillable</strong> reports (status PENDING/PARTIAL_PENDING/SAVED, not locked)
   belonging to the adapter's mapped tests <strong>and part of the scanned sample group</strong> are filled —
   the value is stored with <code>source = ADAPTER</code> and the report moves to <code>SAVED</code>; reports
-  are never auto-approved. Each
+  are never auto-approved. The reports of the order are locked and their status re-read under the lock: a report
+  Submitted / Validated / locked while the machine waited is not filled and is not reset to <code>SAVED</code>
+  (<code>fill_status</code> "Not filled due to report status is not pending."). A technician-typed value the machine replaces
+  while the report is still fillable is written to the report history (<code>ANALYZER_REPLACED_MANUAL_VALUE</code>); on a report validated
+  before (reopened with Edit Report) every value the machine actually changes, and every calculated value that moves with it, is written
+  too (<code>ANALYZER_RESULT_CHANGED_AFTER_VALIDATION</code>). Each
   <code>test_results[]</code> entry's <code>universal_test_id</code> is matched to <code>BranchLabTest.testCode</code>
   then <code>test_name</code> (single-parameter tests fill on a test-level match). Success →
   <code>{ s: "200", m: "Result updated successfully", emi_status: "Complete", test_status: "&lt;n&gt; test updated",
@@ -3504,7 +3509,20 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <div><span class="m patch">PATCH</span><span class="path">/api/v1/lab-reports/:id/results</span></div>
   <div class="tags"><span class="tag biz">business JWT</span></div>
   <p>Save a report's observed values. Body <code>{ "values": [ { resultParamId, observed1?, observed2?, unit?, methodology?,
-  referenceRangeId?, referenceDisplay?, flagOption?, highlightLogic? } ] }</code>.</p>
+  referenceRangeId?, referenceDisplay?, flagOption?, highlightLogic? } ], "definitionFingerprint"? }</code>.</p>
+  <p><b>Stale screen guard.</b> <code>definitionFingerprint</code> (optional, max 64) is the value <code>GET /lab-reports/:id</code>
+  returned when the screen loaded: a hash of the test's live parameters (id, parameter code, parameter type, result type, formula,
+  decimal places). If the definition changed since, the save is <span class="pill">409 LAB_REPORT_DEFINITION_CHANGED</span> and
+  nothing is written (checked before the unknown-parameter check and again under the report lock). Omitted by older clients = no
+  check. A value naming a parameter removed from the test is still <span class="pill">422 INVALID_RESULT_PARAM</span>: removed
+  parameters are shown read-only (<code>isRemoved</code> on <code>GET /lab-reports/:id</code>, now also on unfinished reports) and never saved.</p>
+  <p><b>Minimum result (<code>POST /lab-reports/:id/save</code> and <code>/submit</code>).</b> A report needs at least one real value on a
+  parameter that is still in the test, or at least one attached file. A value kept on a removed parameter stays stored and visible
+  (read-only) but does not count: a report whose only value is one of those is <span class="pill">422 LAB_REPORT_RESULTS_REQUIRED</span>
+  and nothing changes. Reports already Saved or Submitted are not affected.</p>
+  <p><b>Reference range check.</b> A <code>referenceRangeId</code> must be one of that parameter's own ranges: a range that belongs to
+  another parameter is <span class="pill">422 INVALID_REFERENCE_RANGE</span> and nothing is written. A range replaced in Master Data
+  since the screen loaded (soft-deleted) is still accepted.</p>
   <p><b>Abnormal Flag Logic (v1.3).</b> <code>flagOption</code> is the technician's choice for the row —
   <code>DEFAULT</code> (the system decides: a Quantitative value outside its range prints in the parameter's style;
   everything else prints Normal, as does a parameter that has no style set), <code>HIGHLIGHT</code> (always prints in the chosen style) or <code>NOT_HIGHLIGHT</code> (always
@@ -3523,10 +3541,62 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   before this feature and not yet backfilled) prints with the live rules and logs a warning;
   <code>pnpm backfill:print-snapshots</code> (dry run by default, <code>-- --apply</code> to write) freezes those once, with
   the rules they printed with before.</p>
+  <p><b>Frozen wording (W2 / W3 / W4).</b> The same validate transaction also freezes the report's <b>test name</b> and its five
+  interpretation texts (<code>usefulFor</code>, <code>interpretationOfResults</code>, <code>limitations</code>,
+  <code>remarks</code>, <code>references</code>) in <code>lab_report_frozen_contents</code> (one row per report): the technician's
+  own text if there is one, else the master text, else empty; a text that was empty stays empty and is never refilled from today's
+  Master Data. While the report is Result Done / Provisional / Approved / Published, <code>GET /lab-reports/:id</code> returns
+  <code>contentSections</code> from that copy and adds <code>contentFrozen</code> (boolean), <code>contentFrozenAt</code> (ISO time
+  or <code>null</code>) and <code>frozenTestName</code> (string or <code>null</code>); the printed report uses the same copy.
+  A report finished <i>before</i> this feature has no frozen copy and is <b>not back-filled</b>: <code>contentFrozen: false</code>,
+  <code>contentFrozenAt: null</code>, <code>frozenTestName: null</code>, and it keeps showing the current Master Data wording (the
+  screen says so). The flag is also <code>false</code> on every unfinished report. Technician Notes stay live. Edit Report, Reject
+  from Provisional, Error Reported, Re-run and a return for repeat clear the copy; the next validate freezes that day's content.
+  Each reading's print snapshot (still version 1) now also records <code>src</code> (<code>VALIDATE</code> or
+  <code>RELEASE_PROVISIONAL</code>), <code>at</code> (time), and the parameter's <code>code</code> and <code>ptype</code>; older
+  snapshots simply lack them and older application versions ignore them. <b>Provisional release</b>: from Validation Pending it
+  freezes the report now; from Result Done it <b>keeps</b> what the Validate froze (it no longer re-freezes from today's Master Data).
+  A release from Validation Pending builds the released copy from today's Master Data before it freezes: if the test name or texts,
+  a parameter's name, group, order, code or print decision, or a reference range changed in between, the release is refused with
+  <span class="pill">409 PROVISIONAL_RELEASE_CONFLICT</span> and nothing is written.</p>
+  <p><b>Signatories are frozen at Approve.</b> <code>POST /lab-reports/:id/approve</code> copies what the printed signature block and
+  the <code>{report_approved_by_*}</code> tags show (name, designation, registration number, qualification, certifications and the
+  signature image's file path) into the same frozen-content row (<code>signatories</code>, <code>approver</code>,
+  <code>signatories_frozen_at</code>); a finished report prints that copy, so a later change to the doctor never rewrites it. The
+  image is not copied (uploads are never replaced or deleted); only its path is kept. Written only onto an existing row: a report
+  finished before the frozen-content table keeps resolving its signatories live and is not back-filled. Edit Report, Reject, Error
+  Reported, Re-run and a return clear it; the next Validate revives the row with no signatories and the next Approve freezes them
+  again. No request or response change.</p>
+  <p><b>Changes after validation are recorded.</b> When a report that was validated before (reopened with Edit Report) is saved with a
+  changed value, unit, reference text or method, <code>PATCH /lab-reports/:id/results</code> writes one Audit Trail entry per changed
+  parameter, action <code>RESULT_EDITED_AFTER_VALIDATION</code>, in <code>GET /lab-reports/:id/history</code>:
+  <i>Result edited after validation — Hemoglobin: 9.0 g/dL → 12.0 g/dL</i> (the first entry after Edit Report holds the issued value).
+  An analyzer value the technician overwrote keeps its own <code>ANALYZER_VALUE_OVERWRITTEN</code> entry. A report never validated
+  writes none. No new table or column.</p>
+  <p><b>Analyzer changes after validation are recorded too.</b> When the analyzer (<code>/emi/submitResult</code>) changes a value on
+  such a reopened report, one entry per changed parameter is written with action
+  <code>ANALYZER_RESULT_CHANGED_AFTER_VALIDATION</code>, the analyzer as the actor, its name and the time it sent the value:
+  <i>Result changed by analyzer after validation — Hemoglobin: 50 g/dL → 60 g/dL (analyzer: …, sent … in the lab's time zone)</i>. A calculated value
+  that moved because an input moved gets <i>Calculated result changed after validation — … (recalculated after analyzer input: …)</i>.
+  An unchanged value writes nothing; a typed value the analyzer replaces keeps its single <code>ANALYZER_REPLACED_MANUAL_VALUE</code>
+  entry. Written in the same transaction as the values, after the recalculation.</p>
+  <p><b>A Re-run keeps the values it clears.</b> A Re-run (<code>POST /lab-reports/:id/re-run</code>) soft-deletes every reading. Its
+  <code>re_run</code> history line now carries a note with each value that existed, read under the row lock just before they are cleared:
+  <i>Results cleared by Re-run — Hemoglobin: 9.5 g/dL; Platelets: 250 10^3/uL</i>. Names are the printed ones frozen with the reading,
+  else the live parameter's. A report with no value writes the line as before (no note). No new table or column.
+  The accession reset (a Repeat, a sample returned to its origin branch, a Re-run with a fresh sample) does the same on its
+  <code>returned_for_repeat</code> line: <i>Notes cleared for the repeat: Remarks · Results cleared for the repeat — Hemoglobin: 9.5 g/dL</i>
+  (the Notes part only when a section held text; the values part only when a reading had a value).</p>
+  <p><b>Parameter rows of a finished report.</b> While the report is Result Done / Provisional / Approved / Published, the
+  <code>resultParams[]</code> rows of <code>GET /lab-reports/:id</code> that have a reading with a frozen snapshot show
+  <code>parameterName</code>, <code>groupName</code>, <code>sortOrder</code> and the configured Note <code>notes</code> as they were at
+  validation (the same fields the printout reads); a single test is listed in the frozen order, a panel report keeps its member order.
+  A row without a usable snapshot (an old report, never back-filled) shows the live parameter as before. <code>resultType</code>,
+  the formula, decimals and <code>definitionFingerprint</code> always follow the live definition; an unfinished report is never changed.</p>
   <p><b>Resubmit reopens for correction.</b> <code>POST /lab-reports/:id/resubmit</code> moves a Result Rejected or Error
   Reported report to <b>Saved</b> (not Validation Pending), so its values, Overall Result and notes can be corrected; the normal
   <code>POST /lab-reports/:id/submit</code> then sends it to Validation Pending. The status is re-checked under the row lock
-  (<span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span> if it changed) and any frozen print is dropped.</p>
+  (<span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span> if it changed) and any frozen print and frozen wording (the copy made at Validate) are dropped.</p>
   <p>Picking a Highlight style other than the parameter's own (Bold and Red when the parameter has no style) needs the
   <b>Change abnormal style</b> permission (<code>lab_operations:reporting__change_abnormal_style</code>, granted by default
   to every role that has the Reporting (lab_operations) module); re-saving a style already saved on that row does not. Without the permission →
@@ -3577,6 +3647,46 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <p>Reprint one released version exactly as it was released (PDF). Always works, whatever happened to the version afterwards. Staff
   only: B2B sessions get <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>. Uses the layout the copy was released with when it is still active; an optional body
   <code>{ templateId }</code> (as on <code>POST /lab-reports/:id/print</code>) wins. <span class="pill">404 LAB_REPORT_VERSION_NOT_FOUND</span> for an unknown number, and also for 0, a negative number or one above 2147483647; 400 for a non-integer.</p>
+</div>
+
+<div class="ep" id="lr-trend-template">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id/trend-report/template</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: View trend report</span></div>
+  <p>Trend Report on Test Entry, part 1 (the table rows). The report must be Approved or Published. Returns
+  <code>{ reportId, testName, patient: { name, uhid }, timezone, parameters }</code>; <code>timezone</code> is the lab's IANA zone (show every date on it).
+  Each parameter: <code>{ resultParamId, name, code, groupName, resultType, unit, isNumeric, isRemoved }</code> in Master Data order; <code>isNumeric</code> is true
+  only for QUANTITATIVE (the only kind that gets a chart and a system flag). <code>isRemoved</code> is true for a parameter removed from the test (or whose test was deleted)
+  that this patient still has saved results for in this history: its old results stay visible; a removed parameter with no result for this patient is not listed.
+  A deleted test still returns its name. No results and no ranges here.
+  <code>testName</code> and each parameter's <code>name</code> / <code>groupName</code> / order are the ones frozen on the opened report when it was validated
+  (the same as its screen and print), so a rename in Master Data afterwards does not change them. An old report with no frozen copy keeps the live names;
+  an empty frozen test name falls back to the live one.
+  <span class="pill">404 LAB_REPORT_NOT_FOUND</span> (not in your branch, or another panel's report for a B2B session),
+  <span class="pill">409 TREND_REPORT_NOT_AVAILABLE</span> (not Approved or Published),
+  <span class="pill">409 TREND_REPORT_NO_TEST</span> (no catalogue test), 403 without the permission.</p>
+</div>
+
+<div class="ep" id="lr-trend-results">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id/trend-report/results</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: View trend report</span></div>
+  <p>Trend Report on Test Entry, part 2 (the history). Same access rules and errors as the template call. History = every Approved or Published report of the
+  <b>same branch copy of the test</b> for the same patient at the active branch (deleted reports, removed order items and cancelled or deleted orders are left out;
+  the opened report is always a column). Version 1 does not mix in other branches or sent cases. Returns <code>{ reportId, columns, parameters }</code>.</p>
+  <p><code>columns</code> (newest first): <code>{ reportId, isThisOrder, date, dateSource, orderCode, approvedAt }</code>; <code>date</code> is the earliest sample collection
+  time (<code>COLLECTED</code>), else the order date (<code>ORDER_DATE</code>), ISO 8601. <code>parameters</code>: <code>{ resultParamId, band, bandNote, cells }</code>;
+  <code>band</code> <code>{ lower, upper, unit }</code> is the range saved with the OPENED report's result, drawn only when its unit matches, otherwise null with
+  <code>bandNote</code> <code>NO_RANGE</code> or <code>UNIT_MISMATCH</code>. <code>cells</code> is keyed by report id (no entry = no result in that column).</p>
+  <p><b>Units.</b> A result's <code>unit</code> is the unit saved with it; a result saved with no unit takes the unit of the range saved with it; with
+  neither the unit is unknown (<code>null</code>), never today's parameter unit, so it is not drawn next to results in a unit
+  (<code>plotNote</code> <code>DIFFERENT_UNIT</code>). A saved range that belongs to another parameter, or whose lower limit is above its upper limit, is ignored
+  (no flag, no band).</p>
+  <p>Cell: <code>{ observed1, observed2, unit, referenceDisplay, flag, flagNote, manual, plot, plotNote, rangeDiffers }</code>. <code>flag</code> is <code>LOW</code> /
+  <code>HIGH</code> / <code>NORMAL</code> against that result's OWN saved range, or null with <code>flagNote</code> (<code>NO_RANGE</code>, <code>UNIT_MISMATCH</code>,
+  <code>NOT_A_NUMBER</code>, <code>SIGNED_VALUE</code>, <code>TEXT_TYPE</code>); units are never converted. <code>manual</code> is <code>HIGHLIGHT</code> /
+  <code>NOT_HIGHLIGHT</code> (the technician's choice: a tag only, it never changes <code>flag</code>). <code>plot</code> <code>{ value, bound }</code> is the number to draw
+  (a signed value such as <code>&lt;0.5</code> is drawn at its bound: <code>bound</code> = <code>&lt;</code>, <code>&gt;</code>, <code>&lt;=</code> or <code>&gt;=</code>), or null with
+  <code>plotNote</code> (<code>TEXT_TYPE</code>, <code>NOT_NUMERIC</code>, <code>DIFFERENT_UNIT</code>). <code>rangeDiffers</code> is true when this result's saved range has other
+  limits or another unit than the opened report's.</p>
 </div>
 
 <div class="ep" id="ort-apply">
@@ -3839,7 +3949,7 @@ length of the matching notes list.</p>
 </div>
 
 <div class="ep" id="technician-observed-colour-limits">
-  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id · /lab-reports/:id/reference-range/candidates · /lab-reports/:id/trend</span></div>
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id · /lab-reports/:id/reference-range/candidates</span></div>
   <div class="tags"><span class="tag biz">business JWT</span></div>
   <p>Range numbers for colouring an Observed value (Test Entry / Patient Entry grid, Report View, Trend Report). Each
   bound is the range's stored decimal as TEXT (<code>"0.6"</code>, <code>"400.5"</code>), <code>null</code> when not set:</p>
@@ -3851,9 +3961,9 @@ length of the matching notes list.</p>
     <code>rangeLimits: { lowerLimit, upperLimit, criticalMin, criticalMax } | null</code>, the range it was saved with
     (<code>referenceRangeId</code>, read by id even if that range was deleted since). <code>null</code> with no range, or for a
     Semi-Quantitative / Qualitative reference value. Bruno: request 03.</li>
-    <li><code>GET /lab-reports/:id/trend?resultParamId=</code>: every point has the same <code>rangeLimits</code>. Its
-    <code>flag</code> word is unchanged (<code>Low</code> / <code>Normal</code> / <code>High</code> / <code>null</code>, no critical
-    tier). Bruno: request 40.</li>
+    <li>The old <code>GET /lab-reports/:id/trend?resultParamId=</code> was removed: the Trend Report screen uses
+    <code>/lab-reports/:id/trend-report/template</code> and <code>/results</code> (Bruno: requests 40 and 41), which only show Approved
+    and Published reports.</li>
   </ul>
   <p>Screen rule: below <code>criticalMin</code> or above <code>criticalMax</code> = red (always wins); otherwise above the range =
   amber, below or within = blue. Strict comparisons (a value exactly on a limit is not beyond it). Blank or non-numeric readings,

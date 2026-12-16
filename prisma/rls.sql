@@ -2364,3 +2364,13 @@ DROP POLICY IF EXISTS lab_report_versions_tenant_isolation ON lab_report_version
 CREATE POLICY lab_report_versions_tenant_isolation ON lab_report_versions
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── lab_report_frozen_contents ────────────────────────────────────────────────
+-- W3: the test name and the five interpretation texts frozen when a report is validated.
+-- Tenant-scoped, never global; one row per report (unique lab_report_id).
+ALTER TABLE lab_report_frozen_contents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lab_report_frozen_contents FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS lab_report_frozen_contents_tenant_isolation ON lab_report_frozen_contents;
+CREATE POLICY lab_report_frozen_contents_tenant_isolation ON lab_report_frozen_contents
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());

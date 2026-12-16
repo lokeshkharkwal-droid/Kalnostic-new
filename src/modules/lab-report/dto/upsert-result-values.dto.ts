@@ -9,6 +9,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  MaxLength,
   ValidateNested,
 } from 'class-validator';
 
@@ -109,4 +110,15 @@ export class UpsertResultValuesDto {
   @ValidateNested({ each: true })
   @Type(() => ResultValueItemDto)
   values: ResultValueItemDto[];
+
+  /**
+   * The test-definition fingerprint (`definitionFingerprint` of `GET /lab-reports/:id`) as the screen loaded it. The save is
+   * refused (409 LAB_REPORT_DEFINITION_CHANGED, nothing written) when the test's parameters or formulas have changed since,
+   * because the server recalculates calculated values from the CURRENT definition. Omitted by older clients, which skips the
+   * check.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  definitionFingerprint?: string;
 }

@@ -7293,6 +7293,10 @@ model InvoicePayment {
   revertReason   String?   @map("revert_reason")
   revertedAmount Int       @default(0) @map("reverted_amount")
 
+  /// The order-level payment rows written from this receipt (see
+  /// `PaymentDetails.invoicePaymentId`).
+  orderPayments PaymentDetails[]
+
   createdBy String?   @map("created_by")
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
@@ -7661,6 +7665,13 @@ enum LabReportStatus {
   PROVISIONAL
 }
 
+/// What wrote a report's frozen content (W3): a normal Validate, or a Provisional release from
+/// Validation Pending (which validates the report on the way).
+enum LabReportFreezeSource {
+  VALIDATE
+  RELEASE_PROVISIONAL
+}
+
 /// How a Provisional version ended (CR-04). NULL on the row = the version is still live
 /// (the report's current released version) or was only replaced by a newer update.
 enum LabReportVersionEndState {
@@ -7874,6 +7885,8 @@ model LabReport {
   firstProvisionalAt DateTime? @map("first_provisional_at")
 
   provisionalVersions LabReportVersion[]
+  /// The test name and interpretation texts frozen at validation (W3); none for a report finished before W3.
+  frozenContent       LabReportFrozenContent?
 
   resultValues     LabReportResultValue[]
   overallResults   LabReportOverallResult[]
@@ -8196,6 +8209,56 @@ model LabReportVersion {
   @@index([labReportId])
   @@index([deletedAt])
   @@map("lab_report_versions")
+}
+
+/// The test name and the five interpretation texts frozen when a report is validated (W3), so a finished
+/// report keeps showing and printing the wording it was validated with.
+///
+/// One row per report (`labReportId` is unique). A ROW means "frozen"; a NULL column inside it means
+/// "there was no text at validation" and is never replaced by today's master text. NO row means "not
+/// frozen" (every report finished before this table existed; there is no backfill), and the screen and
+/// print then follow the master and say so. Read only while the report is printable; cleared (soft
+/// deleted) whenever the report is reopened, rejected, flagged as errored, returned or re-run, and
+/// revived by the next freeze. Tenant-scoped only (a report can change branch).
+model LabReportFrozenContent {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+
+  labReportId String    @unique @map("lab_report_id")
+  labReport   LabReport @relation(fields: [labReportId], references: [id], onDelete: Cascade)
+
+  /// The printed test name (the test's, the panel's, or the free-text direct name).
+  testName                String? @map("test_name")
+  /// Each text as the report showed it at validation: the technician's own override if there was one,
+  /// else the master text. NULL = empty at validation.
+  usefulFor               String? @map("useful_for")
+  interpretationOfResults String? @map("interpretation_of_results")
+  limitations             String?
+  remarks                 String?
+  references              String?
+
+  src      LabReportFreezeSource
+  frozenAt DateTime              @map("frozen_at")
+
+  /// The signatories as they were when the report was APPROVED (the day of signing), written by Approve only
+  /// and only onto an existing row. `signatories` is the printed signature block (name, designation,
+  /// registration number, qualification, certifications and the signature image's file path, in slot order);
+  /// `approver` is the approving Doctor behind the `{report_approved_by_*}` tags (NULL when none). The image
+  /// itself is not copied: uploads get a unique key and no code replaces or deletes one, so the saved path
+  /// keeps pointing at the signature that was valid on that day. NULL `signatories_frozen_at` = not frozen
+  /// (not approved yet, or an old report with no row): print then resolves the signatories live, as before.
+  /// Reset by the next Validate (the row is revived), cleared with the row.
+  signatories         Json?
+  approver            Json?
+  signatoriesFrozenAt DateTime? @map("signatories_frozen_at")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([tenantId])
+  @@index([deletedAt])
+  @@map("lab_report_frozen_contents")
 }
 
 /// Append-only audit trail (LABORATORY.docx §5.11) — every status transition and
@@ -8797,6 +8860,15 @@ model PaymentDetails {
   revertReason   String?   @map("revert_reason")
   revertedAmount Decimal   @default(0) @map("reverted_amount") @db.Decimal(12, 2)
 
+  /// Set ONLY on a row the system wrote to carry a share of a finance INVOICE receipt
+  /// onto one of the invoice's orders (see `InvoiceAllocationService`): the receipt it
+  /// came from. NULL on every ordinary payment. Marked rows are recalculated whenever
+  /// the invoice's receipts change, never edited by hand, and are hidden from the
+  /// Finance -> Payments ledger (the invoice receipt is already shown there).
+  /// `tdsDeduction` on such a row is the TDS part of its share: that part settles the
+  /// order but is not cash collected.
+  invoicePaymentId String?                   @map("invoice_payment_id")
+  invoicePayment   InvoicePayment?           @relation(fields: [invoicePaymentId], references: [id], onDelete: Restrict)
   // Settlement links that consolidated this collected payment (back-relation).
   // A payment may back multiple active links (partial re-settlement); it is
   // ineligible for a new settlement once its collected amount is fully reserved.
@@ -8811,6 +8883,7 @@ model PaymentDetails {
   @@index([orderId])
   @@index([deletedAt])
   @@index([revertedAt])
+  @@index([invoicePaymentId])
   @@map("payment_details")
 }
 

@@ -29,7 +29,7 @@ docs {
   Re-Run Request (LABORATORY.docx §5.5). Clears the report's result values,
   the technician's parameter Notes and the Overall Result (the old comment must
   not print next to the new values; a later save writes a fresh one) and
-  returns it to Pending; also creates a tracking row in the Re-Run
+  returns it to Pending (its frozen print and frozen test name / texts are dropped too); also creates a tracking row in the Re-Run
   worklist (see "02 Re-Run"). `notes` optional.
 
   Allowed only from RESULT_DONE, PROVISIONAL, RESULT_REJECTED or ERROR_REPORTED (manager's
