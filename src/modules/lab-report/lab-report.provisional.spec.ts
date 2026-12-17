@@ -56,7 +56,8 @@ function makeService(
     missing?: Array<{ name: string; group: string }>;
   } = {},
 ) {
-  const status = opts.status ?? LabReportStatus.VALIDATION_PENDING;
+  // CR-04 v4.0: a release starts from Result Done only.
+  const status = opts.status ?? LabReportStatus.RESULT_DONE;
   const tx = {
     labReport: {
       findUnique: jest.fn().mockResolvedValue({
@@ -146,19 +147,18 @@ const release = (
   );
 
 describe('LabReportService.releaseProvisional', () => {
-  it('from Validation Pending: validates on the way, stores version 1 and sets PROVISIONAL', async () => {
+  it('from Result Done: stores version 1 and sets PROVISIONAL, keeping what the Validate froze', async () => {
     const { svc, tx, internals } = makeService();
     await release(svc);
 
-    // W2/W3: frozen now, rewriting everything, and marked as written by the provisional release
+    // W2/W3: what the Validate froze is kept (never re-frozen from today's Master Data), marked as written by the release
     expect(internals.freezeReport).toHaveBeenCalledTimes(1);
     expect(internals.freezeReport).toHaveBeenCalledWith(
       tx,
       't1',
       'r1',
       LabReportFreezeSource.RELEASE_PROVISIONAL,
-      'refresh',
-      expect.any(Function),
+      'keep',
     );
     expect(tx.labReportVersion.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
@@ -178,49 +178,62 @@ describe('LabReportService.releaseProvisional', () => {
         status: LabReportStatus.PROVISIONAL,
         lastReleasedVersionId: 'v-new',
         provisionalCount: 1,
-        validatedBy: 'p1',
       }) as Record<string, unknown>,
     });
-    // history: the validate step, then the release
+    // history: only the release (the report was Validated before; the release never validates)
     const actions = internals.recordHistory.mock.calls.map(
       (c: unknown[]) => c[5],
     );
-    expect(actions).toEqual(['validate', 'release_provisional']);
+    expect(actions).toEqual(['release_provisional']);
   });
 
-  it('from Result Done: no validate step, validatedAt is left alone', async () => {
-    const { svc, tx, internals } = makeService({
-      status: LabReportStatus.RESULT_DONE,
-    });
+  it('the release never touches validatedAt / validatedBy (the Validate step is not repeated)', async () => {
+    const { svc, tx } = makeService();
     await release(svc);
     const data = (
       tx.labReport.update.mock.calls[0] as [{ data: Record<string, unknown> }]
     )[0].data;
     expect(data).not.toHaveProperty('validatedAt');
-    expect(
-      internals.recordHistory.mock.calls.map((c: unknown[]) => c[5]),
-    ).toEqual(['release_provisional']);
+    expect(data).not.toHaveProperty('validatedBy');
+    expect(data).not.toHaveProperty('reportingDeferredUntil');
   });
 
-  it("from Result Done: what the earlier Validate froze is KEPT, not replaced by today's Master Data (D3b)", async () => {
-    const { svc, tx, internals } = makeService({
-      status: LabReportStatus.RESULT_DONE,
-    });
-    await release(svc);
-    expect(internals.freezeReport).toHaveBeenCalledTimes(1);
-    expect(internals.freezeReport).toHaveBeenCalledWith(
-      tx,
-      't1',
-      'r1',
-      LabReportFreezeSource.RELEASE_PROVISIONAL,
-      'keep',
-      undefined,
+  it('the refusal names the status the way the screen does ("Provisionally Approved", "Validation Pending")', async () => {
+    // The readable sentence is in the response body (`error.message`), not in `Error.message`.
+    const sentence = async (status: LabReportStatus): Promise<string> => {
+      const { svc } = makeService({ status });
+      const error = (await release(svc).then(
+        () => null,
+        (e: unknown) => e,
+      )) as InvalidLabReportTransitionException;
+      return (error.getResponse() as { error: { message: string } }).error
+        .message;
+    };
+    await expect(sentence(LabReportStatus.PROVISIONAL)).resolves.toMatch(
+      /^This report is now Provisionally Approved, so it cannot be released as provisional/,
+    );
+    await expect(sentence(LabReportStatus.VALIDATION_PENDING)).resolves.toMatch(
+      /^This report is now Validation Pending, so it cannot be released as provisional/,
     );
   });
 
+  it('from Validation Pending: refused with the transition error (CR-04 v4.0: Validate first), nothing frozen or written', async () => {
+    const { svc, tx, internals } = makeService({
+      status: LabReportStatus.VALIDATION_PENDING,
+    });
+    await expect(release(svc)).rejects.toBeInstanceOf(
+      InvalidLabReportTransitionException,
+    );
+    expect(internals.freezeReport).not.toHaveBeenCalled();
+    expect(internals.buildPrintContext).not.toHaveBeenCalled();
+    expect(tx.labReportVersion.create).not.toHaveBeenCalled();
+    expect(tx.labReport.update).not.toHaveBeenCalled();
+  });
+
   it('stores "Result awaited" for blank and missing parameters inside the snapshot', async () => {
+    // A parameter that is in no group is always awaited; one in a group that is not printing is not (see the next test).
     const { svc, tx } = makeService({
-      missing: [{ name: 'Sensitivity', group: 'Micro' }],
+      missing: [{ name: 'Sensitivity', group: '' }],
     });
     await release(svc);
     const snapshot = (
@@ -237,9 +250,24 @@ describe('LabReportService.releaseProvisional', () => {
     expect(snapshot.variables.patient_name).toBe('Asha');
   });
 
+  it('a missing parameter whose group is not printing (empty or unticked) is not listed as awaited (CR-04 v4.0, Figure 6)', async () => {
+    const { svc, tx } = makeService({
+      missing: [{ name: 'Sensitivity', group: 'Second 24H' }],
+    });
+    await release(svc);
+    const snapshot = (
+      tx.labReportVersion.create.mock.calls[0] as [
+        { data: { snapshot: ReturnType<typeof buildVersionSnapshot> } },
+      ]
+    )[0].data.snapshot;
+    expect(snapshot.results.map((r) => r.parameter_name)).toEqual([
+      'Hb',
+      'Growth',
+    ]);
+  });
+
   it('a new release replaces the earlier one: version number goes up and the old copy is marked REPLACED', async () => {
     const { svc, tx } = makeService({
-      status: LabReportStatus.RESULT_DONE,
       lastReleasedVersionId: 'v-old',
       provisionalCount: 1,
       firstProvisionalAt: new Date('2026-12-01T00:00:00Z'),
@@ -278,6 +306,7 @@ describe('LabReportService.releaseProvisional', () => {
     LabReportStatus.PENDING,
     LabReportStatus.PARTIAL_PENDING,
     LabReportStatus.SAVED,
+    LabReportStatus.VALIDATION_PENDING,
     LabReportStatus.PROVISIONAL,
     LabReportStatus.APPROVED,
     LabReportStatus.PUBLISHED,
@@ -294,15 +323,12 @@ describe('LabReportService.releaseProvisional', () => {
     },
   );
 
-  it.each([LabReportStatus.VALIDATION_PENDING, LabReportStatus.RESULT_DONE])(
-    'asks for the access permission of the status the report is in (%s)',
-    async (status) => {
-      const { svc } = makeService({ status });
-      const check = jest.fn().mockResolvedValue(undefined);
-      await release(svc, 'Culture growing', check);
-      expect(check).toHaveBeenCalledWith(status);
-    },
-  );
+  it('asks for the access permission of the status the report is in (Result Done)', async () => {
+    const { svc } = makeService({ status: LabReportStatus.RESULT_DONE });
+    const check = jest.fn().mockResolvedValue(undefined);
+    await release(svc, 'Culture growing', check);
+    expect(check).toHaveBeenCalledWith(LabReportStatus.RESULT_DONE);
+  });
 
   it('refused, nothing written, when the caller lacks the permission of the current status', async () => {
     const { svc, tx, internals } = makeService();
@@ -323,12 +349,12 @@ describe('LabReportService.releaseProvisional', () => {
     expect(tx.labReportVersion.create).not.toHaveBeenCalled();
   });
 
-  it('refused with a conflict when the status changed while the copy was being built', async () => {
+  it('refused when the status changed while the copy was being built (the row lock re-checks it)', async () => {
     const { svc, tx } = makeService({
-      lockedStatus: LabReportStatus.RESULT_DONE,
+      lockedStatus: LabReportStatus.SAVED,
     });
     await expect(release(svc)).rejects.toBeInstanceOf(
-      ProvisionalReleaseConflictException,
+      InvalidLabReportTransitionException,
     );
     expect(tx.labReportVersion.create).not.toHaveBeenCalled();
   });
@@ -486,7 +512,9 @@ describe('print context around provisional versions', () => {
     const { apply } = printService({ findFirst: VERSION });
     const ctx = await apply(REPORT);
     expect(ctx.variables.patient_name).toBe('Asha (released)');
-    expect(ctx.variables.report_status).toBe('Provisional Result Done');
+    // `{report_status}` is the raw key (a template can compare it); `{report_status_label}` is the screen wording.
+    expect(ctx.variables.report_status).toBe('PROVISIONAL');
+    expect(ctx.variables.report_status_label).toBe('Provisionally Approved');
     expect(ctx.variables.is_provisional).toBe('Yes');
     expect(ctx.variables.provisional_banner).toBe('Yes');
     const rows = ctx.sections.results;
@@ -539,12 +567,13 @@ describe('print context around provisional versions', () => {
     expect(ctx.sections.results[0]?.observed1).toBe('Result pending');
   });
 
-  it('a version with an unreadable snapshot still says "Provisional Result Done" / is_provisional, not the live status', async () => {
+  it('a version with an unreadable snapshot still says "Provisionally Approved" / is_provisional, not the live status', async () => {
     const { apply } = printService({
       findFirst: { ...VERSION, snapshot: { broken: true } },
     });
     const ctx = await apply({ ...REPORT, status: LabReportStatus.APPROVED });
-    expect(ctx.variables.report_status).toBe('Provisional Result Done');
+    expect(ctx.variables.report_status).toBe('PROVISIONAL');
+    expect(ctx.variables.report_status_label).toBe('Provisionally Approved');
     expect(ctx.variables.is_provisional).toBe('Yes');
     // Still no page-wide banner or signatures: it is the same safe "pending" paper as before.
     expect(ctx.variables.provisional_banner).toBeUndefined();
@@ -629,29 +658,42 @@ describe('template tags for status and provisional (single-test Latte context)',
     (
       Object.create(LabReportService.prototype) as unknown as {
         buildTestLatteContext: (c: unknown) => {
-          tests: Array<{ report_status: string; is_provisional: boolean }>;
+          tests: Array<{
+            report_status: string;
+            report_status_label: string;
+            is_provisional: boolean;
+          }>;
           report_status: string;
+          report_status_label: string;
           is_provisional: string;
         };
       }
     ).buildTestLatteContext({ variables, sections: { results: [] } });
 
-  it('a provisional copy: $test->is_provisional is true and the status reads like the screen', () => {
+  it('a provisional copy: $test->is_provisional is true, the status is the raw key and the label reads like the screen', () => {
     const ctx = latte({
-      report_status: 'Provisional Result Done',
+      report_status: 'PROVISIONAL',
+      report_status_label: 'Provisionally Approved',
       is_provisional: 'Yes',
     });
     expect(ctx.tests[0]?.is_provisional).toBe(true);
-    expect(ctx.tests[0]?.report_status).toBe('Provisional Result Done');
+    expect(ctx.tests[0]?.report_status).toBe('PROVISIONAL');
+    expect(ctx.tests[0]?.report_status_label).toBe('Provisionally Approved');
     // the flat tokens are there too
     expect(ctx.is_provisional).toBe('Yes');
-    expect(ctx.report_status).toBe('Provisional Result Done');
+    expect(ctx.report_status).toBe('PROVISIONAL');
+    expect(ctx.report_status_label).toBe('Provisionally Approved');
   });
 
   it('a final report: $test->is_provisional is false, the flat tag is present and empty', () => {
-    const ctx = latte({ report_status: 'Approved', is_provisional: '' });
+    const ctx = latte({
+      report_status: 'APPROVED',
+      report_status_label: 'Approved',
+      is_provisional: '',
+    });
     expect(ctx.tests[0]?.is_provisional).toBe(false);
-    expect(ctx.tests[0]?.report_status).toBe('Approved');
+    expect(ctx.tests[0]?.report_status).toBe('APPROVED');
+    expect(ctx.tests[0]?.report_status_label).toBe('Approved');
     expect(ctx.is_provisional).toBe('');
   });
 });
@@ -847,180 +889,21 @@ describe('reprinting a version', () => {
 });
 
 /**
- * Follow-up to Phase 2: the released copy is built from today's Master Data BEFORE the transaction, while the freeze
- * (releasing from Validation Pending validates the report on the way) re-reads Master Data INSIDE it. These tests run the
- * REAL freeze with a Master Data edit landing in between, and prove the release is refused instead of storing a copy
- * that disagrees with the frozen report.
+ * CR-04 v4.0 (decision of 2026-12-16): the release from Validation Pending was removed, so the freeze is never
+ * re-read from Master Data inside the release any more and the old "Master Data changed between the copy and the
+ * freeze" refusal no longer exists. A report is Validated first; the release keeps what the Validate froze.
  */
-describe('releaseProvisional from Validation Pending: Master Data changes before the freeze', () => {
-  const PARAM = (name: string, over: Record<string, unknown> = {}) => ({
-    id: 'p1',
-    parameterName: name,
-    parameterCode: 'HB',
-    parameterType: 'MEASURED',
-    groupName: 'CBC',
-    sortOrder: 1,
-    resultType: 'QUANTITATIVE',
-    abnormalFlagLogic: null,
-    notes: null,
-    ...over,
-  });
-  const READING = {
-    id: 'v1',
-    resultParamId: 'p1',
-    observed1: '12',
-    observed2: null,
-    flagOption: 'DEFAULT',
-    highlightLogic: null,
-    referenceRangeId: null,
-    printSnapshot: null,
-  };
-  const REPORT_ROW = (testName: string, useful: string | null) => ({
-    labTestId: 'lt1',
-    usefulFor: null,
-    interpretationOfResults: null,
-    limitations: null,
-    remarks: null,
-    references: null,
-    orderItem: {
-      direct: null,
-      branchLabTest: { testName },
-      branchLabPanel: null,
-    },
-    _useful: useful,
-  });
-  const MASTER = (useful: string | null) => ({
-    usefulFor: useful,
-    interpretationOfResults: null,
-    limitations: null,
-    remarks: null,
-    references: null,
-  });
-
-  /** A reader (the outer client, or the transaction) that sees one definition of the test. */
-  const reader = (
-    paramName: string,
-    testName: string,
-    useful: string | null,
-    over: Record<string, unknown> = {},
-  ) => ({
-    labReportResultValue: { findMany: jest.fn().mockResolvedValue([READING]) },
-    labTestResultParam: {
-      findMany: jest.fn().mockResolvedValue([PARAM(paramName, over)]),
-    },
-    labTestReferenceRange: { findMany: jest.fn().mockResolvedValue([]) },
-    labReport: {
-      findFirst: jest.fn().mockResolvedValue(REPORT_ROW(testName, useful)),
-    },
-    labTest: { findFirst: jest.fn().mockResolvedValue(MASTER(useful)) },
-  });
-
-  /** A service whose FREEZE is the real one; `outer` is what the pre-transaction digest sees, `inTx` what the freeze sees. */
-  function wire(
-    outer: ReturnType<typeof reader>,
-    inTx: ReturnType<typeof reader>,
-  ) {
-    const made = makeService();
-    const { svc, tx, internals } = made;
-    const { labReport: inTxReport, ...inTxTables } = inTx;
-    Object.assign(tx.labReport, inTxReport);
-    const upsert = jest.fn().mockResolvedValue({});
-    Object.assign(tx, inTxTables, {
-      $executeRaw: jest.fn().mockResolvedValue(1),
-      labReportFrozenContent: { upsert },
-    });
-    Object.assign(svc as unknown as { prisma: object }, {
-      prisma: {
-        withTenant: jest.fn(
-          (_t: string, fn: (t: typeof tx) => Promise<unknown>) => fn(tx),
-        ),
-        ...outer,
-      },
-    });
-    // use the service's REAL freeze wrapper instead of the mock
-    const real = (
-      LabReportService.prototype as unknown as {
-        freezeReport: (...a: unknown[]) => Promise<void>;
-      }
-    ).freezeReport;
-    internals.freezeReport.mockImplementation((...a: unknown[]) =>
-      real.apply(svc, a),
-    );
-    Object.assign(svc, { logger: { warn: jest.fn() } });
-    return {
-      ...made,
-      upsert,
-      execRaw: (tx as unknown as { $executeRaw: jest.Mock }).$executeRaw,
-    };
-  }
-
-  it('nothing changed: the release goes through and the freeze is written', async () => {
-    const { svc, tx, upsert, execRaw } = wire(
-      reader('Hb', 'CBC', 'u'),
-      reader('Hb', 'CBC', 'u'),
-    );
+describe('releaseProvisional never re-freezes from Master Data', () => {
+  it('the freeze is always the "keep" mode, with no digest check, for a release from Result Done', async () => {
+    const { svc, internals } = makeService();
     await expect(release(svc)).resolves.toBeDefined();
-    expect(execRaw).toHaveBeenCalledTimes(1);
-    expect(upsert).toHaveBeenCalledTimes(1);
-    expect(tx.labReportVersion.create).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ['a parameter is renamed', reader('Hb (renamed)', 'CBC', 'u')],
-    [
-      'a parameter moves to another group',
-      reader('Hb', 'CBC', 'u', { groupName: 'Other' }),
-    ],
-    ['a parameter is re-ordered', reader('Hb', 'CBC', 'u', { sortOrder: 9 })],
-    ['the test is renamed', reader('Hb', 'CBC (renamed)', 'u')],
-    ['a master text is edited', reader('Hb', 'CBC', 'edited text')],
-  ])(
-    '%s between the copy and the freeze: refused with 409, nothing written',
-    async (_name, changed) => {
-      const { svc, tx, upsert, execRaw } = wire(
-        reader('Hb', 'CBC', 'u'),
-        changed,
-      );
-      await expect(release(svc)).rejects.toBeInstanceOf(
-        ProvisionalReleaseConflictException,
-      );
-      expect(execRaw).not.toHaveBeenCalled();
-      expect(upsert).not.toHaveBeenCalled();
-      expect(tx.labReportVersion.create).not.toHaveBeenCalled();
-      expect(tx.labReport.update).not.toHaveBeenCalled();
-    },
-  );
-
-  it('the parameter code is frozen too (W2), so a changed code also refuses', async () => {
-    const { svc } = wire(
-      reader('Hb', 'CBC', 'u'),
-      reader('Hb', 'CBC', 'u', { parameterCode: 'HB-2' }),
-    );
-    // the code IS part of the snapshot's identity metadata, so this one does refuse: it must, or the snapshot would disagree
-    await expect(release(svc)).rejects.toBeInstanceOf(
-      ProvisionalReleaseConflictException,
-    );
-  });
-
-  it('an edit that changes nothing that is frozen (a print style no reading is out of range for) does not refuse', async () => {
-    const { svc } = wire(
-      reader('Hb', 'CBC', 'u'),
-      reader('Hb', 'CBC', 'u', { abnormalFlagLogic: 'BOLD_ONLY' }),
-    );
-    await expect(release(svc)).resolves.toBeDefined();
-  });
-
-  it('from Result Done there is no digest and no refusal (the earlier freeze is kept, nothing is re-read from Master Data)', async () => {
-    const made = makeService({ status: LabReportStatus.RESULT_DONE });
-    const { svc, internals } = made;
-    await expect(release(svc)).resolves.toBeDefined();
+    expect(internals.freezeReport).toHaveBeenCalledTimes(1);
     expect(internals.freezeReport).toHaveBeenCalledWith(
       expect.anything(),
       't1',
       'r1',
       LabReportFreezeSource.RELEASE_PROVISIONAL,
       'keep',
-      undefined,
     );
   });
 });

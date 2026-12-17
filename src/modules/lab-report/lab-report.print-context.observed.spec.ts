@@ -257,13 +257,20 @@ describe('buildPrintContext — the result readings a template receives', () => 
   });
 
   it('an empty reading is never wrapped, even when Highlight is chosen', async () => {
-    const [row] = await rowsOf([
+    // A second reading with a value keeps the group printing (a group of blanks alone prints nothing).
+    const rows = await rowsOf([
       value(QUAL, '', {
         flagOption: 'HIGHLIGHT',
         highlightLogic: 'BOLD_AND_RED',
       }),
+      value(QUANT, '95'),
     ]);
+    const row = rows.find((r) => r.parameter_name === 'Qualitative Test One');
     expect(row!.observed1).toBe('');
+  });
+
+  it('a group in which no reading has a value prints nothing (CR-04 v4.0 group tick box)', async () => {
+    expect(await rowsOf([value(QUAL, ''), value(QUANT, '   ')])).toEqual([]);
   });
 
   it('both kinds in one report come out in parameter order, each as it should', async () => {
@@ -374,8 +381,13 @@ describe('Abnormal Flag Logic v1.3 — how one Quantitative reading prints (rang
     );
 
     it('a blank reading is Normal', async () => {
-      expect((await quant('')).observed1).toBe('');
-      expect((await quant('   ')).is_observed_1_abnormal).toBe(false);
+      // The qualitative reading beside it has a value, so the group prints.
+      const blank = async (text: string) =>
+        (await rowsOf([value(QUANT, text), value(QUAL, 'Positive')])).find(
+          (r) => r.parameter_name === 'Glucose',
+        )!;
+      expect((await blank('')).observed1).toBe('');
+      expect((await blank('   ')).is_observed_1_abnormal).toBe(false);
     });
 
     it('a number with no resolved range is Normal (nothing to compare it with)', async () => {

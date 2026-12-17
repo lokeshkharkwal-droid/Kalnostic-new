@@ -1,0 +1,72 @@
+meta {
+  name: 42 Update Results
+  type: http
+  seq: 42
+}
+
+post {
+  url: {{baseUrl}}/lab-reports/{{labReportId}}/update-results
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "values": [
+      { "resultParamId": "{{resultParamId}}", "observed1": "12.0", "flagOption": "DEFAULT" }
+    ],
+    "parameterNotes": [
+      { "resultParamId": "{{resultParamId}}", "content": "Repeat sample sent" }
+    ],
+    "overallResults": [
+      { "resultParamId": "{{resultParamId}}", "content": "<p>Growth seen after 48 hours</p>" }
+    ]
+  }
+}
+
+docs {
+  "Update Results" (CR-04 v4.0): correct a PROVISIONALLY APPROVED report in place. The status and the version number
+  stay, NO new version is made, and there is no Submit or Validate step. Registration, B2B and the Order Console print
+  the corrected copy at once.
+
+  Needs the permission "Release provisional report" (the same trust as releasing one) AND "Access to provisional" (the tab).
+  Without either: 403 `PERMISSION_DENIED`, nothing is written. Staff only: a B2B Referring Panel session is refused with
+  403 `REFERRAL_PANEL_ACCESS_DENIED`.
+
+  Body (what the Test Entry window holds):
+  - `values`: exactly as `PATCH /lab-reports/:id/results` (value, unit, methodology, range, `flagOption` Default /
+    Highlight / Not Highlight, `highlightLogic`, `isManualOverride`, `definitionFingerprint` ...). Send only the rows that CHANGED
+    (a screen that sends every row puts back a colleague's newer value). The list may be empty when a group tick, a Note or an
+    Overall Result is sent; a request with nothing at all to change is 422 `LAB_REPORT_NOTHING_TO_CHANGE`.
+    A Highlight style other than the parameter's own needs the permission "Change abnormal style", as on the normal save.
+  - `unprintedGroups` / `untickGroups` / `tickGroups`: the group tick box, as on the normal save (the screen sends only the changes it made). A correction that would leave no value in a printed group is
+    refused (422 `LAB_REPORT_NO_VALUE_IN_PRINTED_GROUP`, nothing kept). A changed tick is written to the Audit Trail.
+    A tick that matches no group any more is refused with 409 `LAB_REPORT_STALE_GROUP_SELECTION`. A correction of a reading whose group was
+    renamed in Master Data after the release is refused with 409 `LAB_REPORT_GROUP_RENAMED_SINCE_RELEASE` (it would print under two group names): use Edit Report and release a new version.
+  - `parameterNotes`: `{ resultParamId, content }` to set a parameter's Note (an empty text clears it). Only changed ones
+    need to be sent.
+  - `overallResults`: `{ resultParamId, content }` to set an Overall Result. Ignored when the branch's technician setting
+    makes Overall Result read-only. Only changed ones need to be sent.
+
+  What is written, in ONE transaction under the report's row lock: the values; the calculated values (re-derived); the
+  Notes and Overall Results; the Audit Trail; and a NEW frozen print look ONLY for the readings that changed (a reading left
+  alone keeps the look it was validated with). Then the current released copy is rebuilt from the saved report and replaced
+  in place (`lab_report_versions.snapshot`), and the version records the last correction (`correctedAt`, `correctedByName`).
+
+  Audit Trail (`lab_report_history`, action `PROVISIONAL_VERSION_UPDATED`): one line per corrected parameter with the old and
+  the new value ("Result corrected on v1 (Update Results) - Hemoglobin: 9.0 g/dL -> 12.0 g/dL"), one per changed Highlight
+  choice, and one per changed Note or Overall Result. These lines are the ONLY record of what the report said before: the
+  earlier paper cannot be reprinted. A new RELEASE (v1 -> v2) is a different action (`release_provisional`).
+
+  Returns the report (the same shape as `GET /lab-reports/:id`).
+
+  404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409 `LAB_REPORT_UPDATE_RESULTS_NOT_ALLOWED` when the report is not
+  Provisionally Approved (also when it was approved or edited back to Saved while the screen was open: nothing is written).
+  409 `LAB_REPORT_DEFINITION_CHANGED` / `LAB_REPORT_VALUE_CHANGED` as on the normal save. 409 `PROVISIONAL_UPDATE_CONFLICT`
+  when the report changed while the copy was being replaced: the values are already saved, reload and press Update again.
+  422 `INVALID_RESULT_PARAM` for a parameter that is not on this report.
+}

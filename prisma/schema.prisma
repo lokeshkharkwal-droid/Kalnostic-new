@@ -7727,6 +7727,13 @@ model LabReport {
   /// technician can change it. True = `excludedNoteSections` is the choice.
   hasChosenNotePrint Boolean @default(false) @map("has_chosen_note_print")
 
+  /// CR-04 v4.0 group tick box: the result groups (`LabTestResultParam.groupName`, matched by text) the technician UNTICKED on
+  /// this report. An unticked group keeps its values but is left off every printed copy (provisional and final); every group is
+  /// ticked until listed here. A ticked group with no value prints nothing either. The notes and Overall Result of a parameter
+  /// follow its group. Reset with the values: when the report is returned for a repeat and when it is re-run; an Edit Report,
+  /// a Reject or an Error Reported keeps it.
+  unprintedGroups String[] @default([]) @map("unprinted_groups")
+
   status LabReportStatus @default(PENDING)
 
   savedAt     DateTime? @map("saved_at")
@@ -8145,6 +8152,13 @@ model LabReportVersion {
   endedById  String?                   @map("ended_by_id")
   /// Free text for the Audit Trail view only; never printed (for a Reject: the technician's reason).
   endNote    String?                   @map("end_note")
+
+  /// "Update Results" (CR-04 v4.0): the version was corrected in place, with no new version. Only the last
+  /// time and person are kept here; the old and new values of each correction are in `lab_report_history`
+  /// (action PROVISIONAL_VERSION_UPDATED). NULL = never corrected.
+  correctedAt     DateTime? @map("corrected_at")
+  correctedById   String?   @map("corrected_by_id")
+  correctedByName String?   @map("corrected_by_name")
 
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")

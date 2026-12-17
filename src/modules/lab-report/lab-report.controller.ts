@@ -32,6 +32,7 @@ import { ScheduledTestService } from './scheduled-test.service';
 import { MultiStepProcessService } from './multi-step-process.service';
 import { ListLabReportsDto } from './dto/list-lab-reports.dto';
 import { LabReportCatalogueOptionsQueryDto } from './dto/lab-report-catalogue-options-query.dto';
+import { ClearGroupResultsDto } from './dto/clear-group-results.dto';
 import { UpsertResultValuesDto } from './dto/upsert-result-values.dto';
 import { ReferenceRangeQueryDto } from './dto/reference-range-query.dto';
 import { ReferenceRangeMethodsQueryDto } from './dto/reference-range-methods-query.dto';
@@ -58,6 +59,7 @@ import {
 } from './dto/notes-attachments.dto';
 import { ApproveReportDto } from './dto/approve-report.dto';
 import { ReleaseProvisionalDto } from './dto/release-provisional.dto';
+import { UpdateProvisionalResultsDto } from './dto/update-provisional-results.dto';
 import { UpdateContentSectionsDto } from './dto/update-content-sections.dto';
 import { UpdateNotePrintSectionsDto } from './dto/update-note-print-sections.dto';
 import { UpdateOverallResultDto } from './dto/update-overall-result.dto';
@@ -520,6 +522,33 @@ export class LabReportController {
     res.end(pdf);
   }
 
+  /**
+   * Clear Results (CR-04 v4.0): empties every value of one result group (typed, default, analyzer and calculated) while the report
+   * is Pending, Partial Pending or Saved. Needs the same permission as entering a result.
+   */
+  @Post(':id/clear-group-results')
+  @RequirePermission(PERMISSION_KEYS.LAB_ENTER_RESULT)
+  @Audit({
+    module: AuditModule.LAB_REPORT,
+    action: AuditAction.UPDATE,
+    description: 'Cleared the results of a lab report result group',
+  })
+  clearGroupResults(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Param('id') id: string,
+    @Body() dto: ClearGroupResultsDto,
+  ) {
+    return this.labReportService.clearGroupResults(
+      id,
+      tenantId,
+      profile.branchId,
+      dto,
+      personId,
+    );
+  }
+
   @Patch(':id/results')
   @RequirePermission(PERMISSION_KEYS.LAB_ENTER_RESULT)
   @Audit({
@@ -770,6 +799,47 @@ export class LabReportController {
           },
           STATUS_ACCESS_KEYS[status],
         ),
+    );
+  }
+
+  /**
+   * "Update Results" (CR-04 v4.0): correct a Provisionally Approved report in place. Same status, same version, no new release;
+   * Registration, B2B and the Order Console print the corrected copy at once. Every corrected parameter is written to the Audit
+   * Trail with its old and new value.
+   */
+  @Post(':id/update-results')
+  @RequirePermission(PERMISSION_KEYS.LAB_RELEASE_PROVISIONAL)
+  @Audit({
+    module: AuditModule.LAB_REPORT,
+    action: AuditAction.UPDATE,
+    description: 'Updated the results of a provisional lab report',
+  })
+  async updateProvisionalResults(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Param('id') id: string,
+    @Body() dto: UpdateProvisionalResultsDto,
+  ) {
+    const who = {
+      tenantId,
+      personId,
+      branchId: profile.branchId,
+      profileKey: profile.profileKey,
+    };
+    const canChangeAbnormalStyle = await this.permissionCheck.has(
+      who,
+      PERMISSION_KEYS.LAB_CHANGE_ABNORMAL_STYLE,
+    );
+    return this.labReportService.updateProvisionalResults(
+      id,
+      tenantId,
+      profile.branchId,
+      personId,
+      dto,
+      { canChangeAbnormalStyle },
+      // The Provisionally Approved tab's own access permission, as for the release and the version list.
+      (status) => this.permissionCheck.assert(who, STATUS_ACCESS_KEYS[status]),
     );
   }
 

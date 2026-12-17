@@ -16,7 +16,7 @@ auth:bearer {
 
 docs {
   Trend Report on Test Entry, part 1: the table rows. Needs "View trend report". The report must be
-  Approved or Published (the Trend icon is hidden in every other status).
+  Result Done, Provisionally Approved, Approved or Published (CR-04 v4.0; the Trend icon is hidden in every other status).
 
   Returns `{ reportId, testName, patient: { name, uhid }, timezone, parameters }`. `timezone` is the lab's
   IANA time zone: show every date on that clock. Each parameter: `{ resultParamId, name, code, groupName,
@@ -31,6 +31,6 @@ docs {
   report with no frozen copy keeps the live names; an empty frozen test name falls back to the live one.
 
   Errors: 404 `LAB_REPORT_NOT_FOUND` (not in your branch, or another panel's report for a B2B session),
-  409 `TREND_REPORT_NOT_AVAILABLE` (not Approved or Published), 409 `TREND_REPORT_NO_TEST` (report is not
+  409 `TREND_REPORT_NOT_AVAILABLE` (not Result Done, Provisionally Approved, Approved or Published), 409 `TREND_REPORT_NO_TEST` (report is not
   linked to a catalogue test), 403 without the permission, 422 `ACTIVE_BRANCH_REQUIRED`.
 }

@@ -69,6 +69,7 @@ import {
   ShareInfo,
 } from './dto/share-order-report.dto';
 import { ListLabReportsDto } from './dto/list-lab-reports.dto';
+import { ClearGroupResultsDto } from './dto/clear-group-results.dto';
 import { UpsertResultValuesDto } from './dto/upsert-result-values.dto';
 import { ReferenceRangeQueryDto } from './dto/reference-range-query.dto';
 import { ReferenceRangeMethodsQueryDto } from './dto/reference-range-methods-query.dto';
@@ -143,6 +144,7 @@ import {
 import { resolveActorNames } from './entities/worklist.entity';
 import { ApproveReportDto } from './dto/approve-report.dto';
 import { ReleaseProvisionalDto } from './dto/release-provisional.dto';
+import { UpdateProvisionalResultsDto } from './dto/update-provisional-results.dto';
 import {
   ActiveBranchRequiredException,
   InvalidLabReportTransitionException,
@@ -153,6 +155,11 @@ import {
   LabReportPrintItemRemovedException,
   LabReportPrintNotApprovedForPanelException,
   LabReportSampleMissingException,
+  LabReportGroupNotFoundException,
+  LabReportGroupRenamedException,
+  LabReportNoValueInPrintedGroupException,
+  LabReportNothingToChangeException,
+  LabReportStaleGroupSelectionException,
   LabReportResultsRequiredException,
   LabReportResultsNotEditableException,
   LabReportOverallResultNotEditableException,
@@ -161,6 +168,8 @@ import {
   LabReportNotFoundException,
   LabReportVersionNotFoundException,
   ProvisionalReleaseConflictException,
+  ProvisionalUpdateConflictException,
+  LabReportUpdateResultsNotAllowedException,
   ProvisionalReportNotAllowedException,
   LabReportValueChangedException,
   LabReportDefinitionChangedException,
@@ -195,11 +204,9 @@ import {
 } from './utils/print-snapshot.util';
 import {
   clearReportFreeze,
-  freezeDigest,
   freezeReport,
   FreezeMode,
   loadFrozenContent,
-  planFreeze,
 } from './utils/report-freeze.util';
 import {
   loadFrozenSignatories,
@@ -207,8 +214,14 @@ import {
 } from './utils/frozen-signatories.util';
 import {
   AUDITED_READING_SELECT,
+  PRINT_READING_SELECT,
+  PROVISIONAL_VERSION_UPDATED_ACTION,
   RESULT_EDITED_AFTER_VALIDATION_ACTION,
   collectEditsAfterValidation,
+  collectPrintChoiceChanges,
+  describeTextCorrection,
+  provisionalCorrectionWording,
+  readingsNeedingNewSnapshot,
   RESULTS_CLEARED_BY_RERUN,
   RESULTS_CLEARED_FOR_REPEAT,
   describeResultsClearedByRerun,
@@ -254,6 +267,16 @@ import {
 } from './utils/sent-out-report.util';
 import { VALIDATED_REPORT_WHERE } from './utils/validated-report.util';
 import { reportStatusLabel } from './utils/report-status-label.util';
+import {
+  carriesGroupTicks,
+  groupKey,
+  groupRenamesSinceFrozen,
+  hasValueInPrintedGroup,
+  missingInPrintedGroups,
+  normaliseGroupNames,
+  selectPrintedGroups,
+  staleGroupSelections,
+} from './utils/group-selection.util';
 import {
   buildVersionSnapshot,
   markAwaitedResults,
@@ -490,6 +513,56 @@ type ParamReader = Pick<
   Prisma.TransactionClient,
   'labTestResultParam' | 'branchLabPanelTest' | 'branchLabTest'
 >;
+
+/** What the group-tick checks read: the report, its readings (for the frozen print look) and its test's parameters. */
+type GroupCheckReader = ParamReader &
+  Pick<
+    Prisma.TransactionClient,
+    'labReport' | 'labReportResultValue' | 'orderItem'
+  >;
+
+/**
+ * How a result save differs from the normal one. `provisionalCorrection` turns it into "Update Results" (CR-04 v4.0): it is
+ * allowed on a Provisionally Approved report only, its audit lines say which version was corrected, and what changed gets a
+ * new frozen print look.
+ */
+/**
+ * The Audit Trail line for a change of which result groups print (CR-04 v4.0 group tick box): which groups were unticked and
+ * which were ticked again.
+ *
+ * @param before the groups unticked until now
+ * @param after the groups unticked from now on
+ * @returns the line, for example `Group "Second 24H" unticked`
+ */
+export function describeGroupTickChange(
+  before: readonly string[],
+  after: readonly string[],
+): string {
+  const was = new Set(before);
+  const is = new Set(after);
+  const off = after.filter((g) => !was.has(g)).map((g) => `"${g}" unticked`);
+  const on = before.filter((g) => !is.has(g)).map((g) => `"${g}" ticked again`);
+  return `Result groups on the printed report changed: ${[...off, ...on].join(', ')}`;
+}
+
+/** The Audit Trail action of Clear Results (CR-04 v4.0). */
+export const RESULTS_CLEARED_ACTION = 'RESULTS_CLEARED';
+
+export interface ResultSaveOptions {
+  canChangeAbnormalStyle: boolean;
+  provisionalCorrection?: {
+    /** The released version being corrected (named in every audit line). */
+    versionNo: number;
+    /**
+     * Runs inside the same transaction as the values (Notes and Overall Results go in or out together with them). Returns
+     * the Audit Trail lines it produced.
+     */
+    inTransaction: (
+      tx: Prisma.TransactionClient,
+      nameOf: (resultParamId: string) => string,
+    ) => Promise<string[]>;
+  };
+}
 
 @Injectable()
 export class LabReportService {
@@ -929,6 +1002,8 @@ export class LabReportService {
         // setting decides the default again (like the Notes edits above).
         excludedNoteSections: [],
         hasChosenNotePrint: false,
+        // The values are wiped, so the group ticks start over (every group ticked).
+        unprintedGroups: [],
         lastReleasedVersionId: null,
         status: LabReportStatus.PENDING,
         savedAt: null,
@@ -3834,6 +3909,12 @@ export class LabReportService {
       contentFrozenAt: report.contentFrozenAt,
       frozenTestName: report.frozenTestName,
       notesPrint: await this.resolveNotesPrint(tenantId, report),
+      unprintedGroups: report.unprintedGroups,
+      staleUnprintedGroups: await this.staleGroupSelectionsOf(
+        this.prisma,
+        tenantId,
+        id,
+      ),
       overallResults: report.overallResults,
       parameterNotes: report.parameterNotes,
       definitionFingerprint: report.definitionFingerprint,
@@ -4517,6 +4598,132 @@ export class LabReportService {
   }
 
   /**
+   * The report's stored ticks, and per live parameter of its test the group name it prints under: the name frozen on its reading
+   * when it has a print look (a validated report), otherwise the live name. `null` when the report has no row.
+   *
+   * @param db the client to read with (a transaction, or the service client)
+   * @param tenantId the tenant that owns the report
+   * @param id the report
+   * @param onlyWithTicks stop early, with no parameters, when nothing is unticked (the common case: no extra queries)
+   */
+  private async readGroupNames(
+    db: GroupCheckReader,
+    tenantId: string,
+    id: string,
+    onlyWithTicks: boolean,
+  ): Promise<{
+    ticks: string[];
+    params: Array<{
+      paramId: string;
+      live: string | null;
+      frozen: string | null;
+    }>;
+  } | null> {
+    const report = await db.labReport.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: { unprintedGroups: true, labTestId: true, orderItemId: true },
+    });
+    if (!report) return null;
+    const ticks = report.unprintedGroups ?? [];
+    if (onlyWithTicks && ticks.length === 0) return { ticks, params: [] };
+    const orderItem = await db.orderItem.findUnique({
+      where: { id: report.orderItemId },
+      select: { branchLabPanelId: true },
+    });
+    const params = await this.getResultParams(
+      report.labTestId,
+      orderItem?.branchLabPanelId ?? null,
+      db,
+    );
+    const readings = await db.labReportResultValue.findMany({
+      where: { labReportId: id, tenantId, deletedAt: null },
+      select: { resultParamId: true, printSnapshot: true },
+    });
+    const frozenByParam = new Map(
+      readings.map((r) => [
+        r.resultParamId,
+        parseResultPrintSnapshot(r.printSnapshot)?.group ?? null,
+      ]),
+    );
+    return {
+      ticks,
+      params: params.map((p) => ({
+        paramId: p.id,
+        live: p.groupName ?? null,
+        frozen: frozenByParam.get(p.id) ?? null,
+      })),
+    };
+  }
+
+  /**
+   * The unticked groups of a report that match none of the group names it prints under (CR-04 v4.0 group tick box): the group was
+   * renamed or removed in Master Data after it was unticked, so the tick hides nothing.
+   *
+   * @param db the client to read with
+   * @param tenantId the tenant that owns the report
+   * @param id the report
+   * @returns the unmatched names; empty when every tick still matches a group
+   */
+  private async staleGroupSelectionsOf(
+    db: GroupCheckReader,
+    tenantId: string,
+    id: string,
+  ): Promise<string[]> {
+    const state = await this.readGroupNames(db, tenantId, id, true);
+    if (!state || state.ticks.length === 0) return [];
+    return staleGroupSelections(
+      state.ticks,
+      state.params.map((p) => p.frozen ?? p.live),
+    );
+  }
+
+  /**
+   * @throws LabReportStaleGroupSelectionException when a stored tick matches no group of the report any more
+   */
+  private async assertNoStaleGroupSelection(
+    db: GroupCheckReader,
+    tenantId: string,
+    id: string,
+  ): Promise<void> {
+    const stale = await this.staleGroupSelectionsOf(db, tenantId, id);
+    if (stale.length > 0)
+      throw new LabReportStaleGroupSelectionException(id, stale);
+  }
+
+  /**
+   * Update Results freezes a changed reading again with today's group name. Refuse when that name is not the one the reading was
+   * released under, because the corrected reading would print in a second group next to its unchanged neighbours.
+   *
+   * @param db the client to read with (the correction's transaction)
+   * @param tenantId the tenant that owns the report
+   * @param id the report
+   * @param changedReadingIds the readings (value rows) that will be frozen again
+   * @throws LabReportGroupRenamedException when one of them sits in a group renamed since the release
+   */
+  private async assertNoGroupRenamedSinceReleased(
+    db: GroupCheckReader,
+    tenantId: string,
+    id: string,
+    changedReadingIds: readonly string[],
+  ): Promise<void> {
+    if (changedReadingIds.length === 0) return;
+    const state = await this.readGroupNames(db, tenantId, id, false);
+    if (!state) return;
+    const changed = await db.labReportResultValue.findMany({
+      where: { id: { in: [...changedReadingIds] }, tenantId },
+      select: { resultParamId: true },
+    });
+    const changedParams = new Set(changed.map((r) => r.resultParamId));
+    const renames = groupRenamesSinceFrozen(
+      state.params
+        .filter((p) => changedParams.has(p.paramId))
+        .map((p) => ({ paramId: p.paramId, frozen: p.frozen, live: p.live })),
+    );
+    if (renames.length > 0)
+      throw new LabReportGroupRenamedException(id, renames);
+  }
+
+  /**
    * Shared by `save()` and `submit()` (LABORATORY.docx §2.2's transition
    * matrix names both triggers "Technician enters results -> Save/Submit" —
    * neither transition is meant to be reachable from a completely empty
@@ -4551,24 +4758,55 @@ export class LabReportService {
         labReportId: id,
         tenantId,
         deletedAt: null,
-        observed1: { not: null },
-        NOT: { observed1: '' },
+        OR: [
+          { observed1: { not: null }, NOT: { observed1: '' } },
+          { observed2: { not: null }, NOT: { observed2: '' } },
+        ],
       },
-      select: { resultParamId: true, observed1: true },
+      select: { resultParamId: true, observed1: true, observed2: true },
     });
-    const real = readings.filter((r) => (r.observed1 ?? '').trim() !== '');
+    // The print counts a value typed only in Observed 2, so this rule must too.
+    const real = readings.filter(
+      (r) =>
+        (r.observed1 ?? '').trim() !== '' || (r.observed2 ?? '').trim() !== '',
+    );
     if (real.length > 0) {
       // Only a value on a parameter that is STILL in the test counts. A value saved on a parameter that was removed since
       // stays stored (and is shown read-only), but it is not a current result: a report whose only value is one of those is
       // treated as empty here, exactly as the technician screen does, so it cannot be Saved or Submitted as a result.
-      const live = await this.prisma.labTestResultParam.findFirst({
+      const liveParams = await this.prisma.labTestResultParam.findMany({
         where: {
           id: { in: [...new Set(real.map((r) => r.resultParamId))] },
           deletedAt: null,
         },
-        select: { id: true },
+        select: { id: true, groupName: true },
       });
-      if (live) return;
+      if (liveParams.length > 0) {
+        // CR-04 v4.0 group tick box: a value in an unticked group is not printed, so it does not make the report ready either.
+        const ticks = await this.prisma.labReport.findFirst({
+          where: { id, tenantId, deletedAt: null },
+          select: { unprintedGroups: true },
+        });
+        const liveIds = new Set(liveParams.map((p) => p.id));
+        const groupOf = new Map(liveParams.map((p) => [p.id, p.groupName]));
+        const inPrinted = hasValueInPrintedGroup(
+          real
+            .filter((r) => liveIds.has(r.resultParamId))
+            .map((r) => ({
+              group: groupOf.get(r.resultParamId),
+              observed1: r.observed1,
+              observed2: r.observed2,
+            })),
+          ticks?.unprintedGroups ?? [],
+        );
+        if (inPrinted) return;
+        const hasFile = await this.prisma.labReportAttachment.findFirst({
+          where: { labReportId: id, tenantId, deletedAt: null },
+          select: { id: true },
+        });
+        if (!hasFile) throw new LabReportNoValueInPrintedGroupException(id);
+        return;
+      }
     }
 
     const hasAttachment = await this.prisma.labReportAttachment.findFirst({
@@ -4711,6 +4949,17 @@ export class LabReportService {
   // ── Test Entry: result values + reference-range resolution ────────────────
 
   /**
+   * Whether a report in `status` accepts a result write. A normal save: Pending, Partial Pending or Saved. A correction
+   * ("Update Results", CR-04 v4.0): Provisionally Approved and nothing else.
+   */
+  private resultsEditableIn(status: string, correction: boolean): boolean {
+    if (correction) return status === LabReportStatus.PROVISIONAL;
+    return (LAB_REPORT_RESULT_EDIT_STATUSES as readonly string[]).includes(
+      status,
+    );
+  }
+
+  /**
    * Save the technician's entered values (and, per value, their Default / Highlight /
    * Not Highlight choice) for a report that is still editable.
    *
@@ -4726,21 +4975,30 @@ export class LabReportService {
     branchId: string | null,
     dto: UpsertResultValuesDto,
     actorId: string,
-    options: { canChangeAbnormalStyle: boolean } = {
+    options: ResultSaveOptions = {
       canChangeAbnormalStyle: false,
     },
   ) {
     const activeBranchId = this.requireBranch(branchId);
     const report = await this.requireReport(id, tenantId, activeBranchId);
+    const correction = options.provisionalCorrection;
 
     // Values are only editable before the report is submitted: a stale screen (or any other client) must not change
-    // the result of a report that has already moved on. Refused before anything is read or written.
-    if (
-      !(LAB_REPORT_RESULT_EDIT_STATUSES as readonly string[]).includes(
-        report.status,
-      )
-    ) {
-      throw new LabReportResultsNotEditableException(id, report.status);
+    // the result of a report that has already moved on. Refused before anything is read or written. The ONE exception is
+    // "Update Results" (CR-04 v4.0), which corrects a Provisionally Approved report in place and is refused in any other status.
+    if (!this.resultsEditableIn(report.status, !!correction)) {
+      throw correction
+        ? new LabReportUpdateResultsNotAllowedException(id, report.status)
+        : new LabReportResultsNotEditableException(id, report.status);
+    }
+
+    // A screen sends only the rows it changed, so the list may be empty when a group tick is saved; a body with nothing at all
+    // to change is refused. (Update Results checks this itself, because it may carry only notes.) The one exception is a body
+    // that carries the screen's definition fingerprint: it is a "check only" (see the fingerprint check below) and writes nothing.
+    const nothingToChange =
+      !correction && dto.values.length === 0 && !carriesGroupTicks(dto);
+    if (nothingToChange && dto.definitionFingerprint === undefined) {
+      throw new LabReportNothingToChangeException(id);
     }
 
     // Reject any submitted resultParamId that isn't actually one of this
@@ -4763,6 +5021,9 @@ export class LabReportService {
     ) {
       throw new LabReportDefinitionChangedException(id);
     }
+    // A check-only request (nothing to write): the screen is not out of date, so there is nothing more to do.
+    if (nothingToChange)
+      return this.findByIdForApi(id, tenantId, activeBranchId);
     const validParamIds = new Set(resultParams.map((p) => p.id));
     const paramNameById = new Map(
       resultParams.map((p) => [p.id, p.parameterName]),
@@ -4873,15 +5134,13 @@ export class LabReportService {
       // written now would change a report whose print is already frozen: look again under the lock.
       const fresh = await tx.labReport.findFirst({
         where: { id, tenantId, deletedAt: null },
-        select: { status: true, validatedAt: true },
+        select: { status: true, validatedAt: true, unprintedGroups: true },
       });
       const statusNow = fresh?.status ?? report.status;
-      if (
-        !(LAB_REPORT_RESULT_EDIT_STATUSES as readonly string[]).includes(
-          statusNow,
-        )
-      ) {
-        throw new LabReportResultsNotEditableException(id, statusNow);
+      if (!this.resultsEditableIn(statusNow, !!correction)) {
+        throw correction
+          ? new LabReportUpdateResultsNotAllowedException(id, statusNow)
+          : new LabReportResultsNotEditableException(id, statusNow);
       }
       // W8, the authoritative check: the definition as it is NOW, under the lock and before anything is written. The early check
       // above used a read made before the lock; a definition change that committed since is caught here. Nothing was written yet,
@@ -4900,13 +5159,55 @@ export class LabReportService {
       }
       const now = new Date();
 
+      // The group tick box (CR-04 v4.0): the whole choice is saved with the values, under the same lock. Nothing is written when
+      // the list is omitted (an older client) or has not changed.
+      let groupTickLine: string | null = null;
+      let ticksNow: string[] = fresh?.unprintedGroups ?? [];
+      if (
+        dto.unprintedGroups !== undefined ||
+        dto.untickGroups !== undefined ||
+        dto.tickGroups !== undefined
+      ) {
+        // The whole list (an older client) replaces the choice; the changes of a screen (`tickGroups`, then `untickGroups`) are
+        // applied to what is stored NOW, under the lock, so a colleague's change made since the screen loaded is kept.
+        let next =
+          dto.unprintedGroups !== undefined
+            ? normaliseGroupNames(dto.unprintedGroups)
+            : ticksNow;
+        if (dto.tickGroups !== undefined || dto.untickGroups !== undefined) {
+          const ticked = new Set(normaliseGroupNames(dto.tickGroups));
+          next = normaliseGroupNames([
+            ...next.filter((g) => !ticked.has(g)),
+            ...normaliseGroupNames(dto.untickGroups),
+          ]);
+        }
+        const before = new Set(ticksNow);
+        const same =
+          next.length === before.size && next.every((g) => before.has(g));
+        if (!same) {
+          await tx.labReport.update({
+            where: { id },
+            data: { unprintedGroups: next },
+          });
+          groupTickLine = describeGroupTickChange(ticksNow, next);
+          ticksNow = next;
+        }
+      }
+
       // A report validated before (it was reopened with Edit Report) says something to whoever already received it: what
       // it said must stay provable. Keep the readings as they are now; the changes are written to the Audit Trail below.
-      const wasValidated = !!fresh?.validatedAt;
+      const wasValidated = !!fresh?.validatedAt || !!correction;
       const readingsBefore = wasValidated
         ? await tx.labReportResultValue.findMany({
             where: { labReportId: id, tenantId, deletedAt: null },
             select: AUDITED_READING_SELECT,
+          })
+        : [];
+      // A correction also needs how each reading PRINTS before and after, to refresh only the frozen look of what changed.
+      const printBefore = correction
+        ? await tx.labReportResultValue.findMany({
+            where: { labReportId: id, tenantId, deletedAt: null },
+            select: PRINT_READING_SELECT,
           })
         : [];
 
@@ -5159,6 +5460,38 @@ export class LabReportService {
       // One Audit Trail entry per parameter whose value, unit, range text or method changed on a report that had been
       // validated: who (the entry's actor), when (its time), what it said before and what it says now. An analyzer value
       // the technician overwrote already has its own entry above. A re-derived calculated value is a change too.
+      // Update Results has no Submit step to catch it: refuse, before anything is kept, a correction that would leave the
+      // paper without a single value in a printed group.
+      if (correction) {
+        await this.assertNoStaleGroupSelection(tx, tenantId, id);
+        const stored = await tx.labReportResultValue.findMany({
+          where: {
+            labReportId: id,
+            tenantId,
+            deletedAt: null,
+          },
+          select: { resultParamId: true, observed1: true, observed2: true },
+        });
+        const groups = await tx.labTestResultParam.findMany({
+          where: {
+            id: { in: [...new Set(stored.map((r) => r.resultParamId))] },
+            deletedAt: null,
+          },
+          select: { id: true, groupName: true },
+        });
+        const groupOf = new Map(groups.map((p) => [p.id, p.groupName]));
+        const inPrinted = hasValueInPrintedGroup(
+          stored
+            .filter((r) => groupOf.has(r.resultParamId))
+            .map((r) => ({
+              group: groupOf.get(r.resultParamId),
+              observed1: r.observed1,
+              observed2: r.observed2,
+            })),
+          ticksNow,
+        );
+        if (!inPrinted) throw new LabReportNoValueInPrintedGroupException(id);
+      }
       if (wasValidated) {
         const readingsAfter = await tx.labReportResultValue.findMany({
           where: { labReportId: id, tenantId, deletedAt: null },
@@ -5167,19 +5500,59 @@ export class LabReportService {
         const alreadyLogged = new Set(
           overwritten.map((p) => p.value.resultParamId),
         );
-        for (const line of collectEditsAfterValidation(
+        const nameOf = (resultParamId: string) =>
+          paramNameById.get(resultParamId) ?? resultParamId;
+        const lines = collectEditsAfterValidation(
           readingsBefore,
           readingsAfter,
-          (resultParamId) => paramNameById.get(resultParamId) ?? resultParamId,
+          nameOf,
           alreadyLogged,
-        )) {
+          correction
+            ? provisionalCorrectionWording(correction.versionNo)
+            : undefined,
+        );
+        if (groupTickLine) lines.push(groupTickLine);
+        if (correction) {
+          const printAfter = await tx.labReportResultValue.findMany({
+            where: { labReportId: id, tenantId, deletedAt: null },
+            select: PRINT_READING_SELECT,
+          });
+          lines.push(
+            ...collectPrintChoiceChanges(
+              printBefore,
+              printAfter,
+              nameOf,
+              correction.versionNo,
+            ),
+            // Parameter Notes and Overall Results are saved by the caller in this same transaction.
+            ...(await correction.inTransaction(tx, nameOf)),
+          );
+          // What changed prints with a new look: drop ONLY the frozen look of the readings that changed and freeze them again
+          // from the rules of today. A reading left alone keeps exactly the look it was validated with.
+          const stale = readingsNeedingNewSnapshot(printBefore, printAfter);
+          // A reading frozen again takes today's group name: refuse when that is not the name it was released under.
+          await this.assertNoGroupRenamedSinceReleased(tx, tenantId, id, stale);
+          if (stale.length > 0) {
+            await tx.$executeRaw`UPDATE lab_report_result_values SET print_snapshot = NULL WHERE tenant_id = ${tenantId} AND id = ANY(${stale}::text[])`;
+          }
+          await this.freezeReport(
+            tx,
+            tenantId,
+            id,
+            LabReportFreezeSource.RELEASE_PROVISIONAL,
+            'keep',
+          );
+        }
+        for (const line of lines) {
           await this.recordHistory(
             tx,
             tenantId,
             id,
             statusNow,
             statusNow,
-            RESULT_EDITED_AFTER_VALIDATION_ACTION,
+            correction
+              ? PROVISIONAL_VERSION_UPDATED_ACTION
+              : RESULT_EDITED_AFTER_VALIDATION_ACTION,
             actorId,
             line,
           );
@@ -5194,6 +5567,136 @@ export class LabReportService {
     // useUpsertResultValues ignores this response entirely, so this was
     // dormant/harmless — fixed anyway so a future consumer doesn't inherit
     // the same silent-blank-fields bug.
+    return this.findByIdForApi(id, tenantId, activeBranchId);
+  }
+
+  /**
+   * Clear Results (CR-04 v4.0): empty every value of ONE result group, whatever put it there (typed, default, analyzer or
+   * calculated). Only while the values are editable (Pending, Partial Pending, Saved). Every parameter of the group ends with an
+   * explicit EMPTY reading, so a configured default value does not come back on screen. A calculated value is worked out again
+   * on the next Save while its inputs still have values; that is the formula, not a leftover. The group's Notes and Overall
+   * Results are left alone. Each value that held something is written to the Audit Trail (old value to empty).
+   *
+   * @param id the report
+   * @param tenantId the lab
+   * @param branchId the active branch
+   * @param dto the group to clear
+   * @param actorId who clears it
+   * @returns the report as the detail screen shows it
+   */
+  async clearGroupResults(
+    id: string,
+    tenantId: string,
+    branchId: string | null,
+    dto: ClearGroupResultsDto,
+    actorId: string,
+  ) {
+    const activeBranchId = this.requireBranch(branchId);
+    const report = await this.requireReport(id, tenantId, activeBranchId);
+    if (!this.resultsEditableIn(report.status, false)) {
+      throw new LabReportResultsNotEditableException(id, report.status);
+    }
+    const group = groupKey(dto.groupName);
+    const orderItem = await this.prisma.orderItem.findUnique({
+      where: { id: report.orderItemId },
+      select: { branchLabPanelId: true },
+    });
+    const params = (
+      await this.getResultParams(
+        report.labTestId,
+        orderItem?.branchLabPanelId ?? null,
+      )
+    ).filter((p) => groupKey(p.groupName) === group);
+    if (group === '' || params.length === 0) {
+      throw new LabReportGroupNotFoundException(id, dto.groupName);
+    }
+    const nameOf = new Map(params.map((p) => [p.id, p.parameterName]));
+
+    await this.prisma.withTenant(tenantId, async (tx) => {
+      await this.lockReportForWrite(tx, tenantId, id);
+      const fresh = await tx.labReport.findFirst({
+        where: { id, tenantId, deletedAt: null },
+        select: { status: true },
+      });
+      const statusNow = fresh?.status ?? report.status;
+      if (!this.resultsEditableIn(statusNow, false)) {
+        throw new LabReportResultsNotEditableException(id, statusNow);
+      }
+      const now = new Date();
+      const ids = params.map((p) => p.id);
+      const stored = await tx.labReportResultValue.findMany({
+        where: {
+          labReportId: id,
+          tenantId,
+          deletedAt: null,
+          resultParamId: { in: ids },
+        },
+        select: { resultParamId: true, observed1: true, observed2: true },
+      });
+      await tx.labReportResultValue.updateMany({
+        where: {
+          labReportId: id,
+          tenantId,
+          deletedAt: null,
+          resultParamId: { in: ids },
+        },
+        data: {
+          observed1: '',
+          observed2: '',
+          flagOption: ResultFlagOption.DEFAULT,
+          highlightLogic: null,
+        },
+      });
+      // A parameter with no row yet gets an explicit empty one, so its default value is not shown again.
+      const have = new Set(stored.map((r) => r.resultParamId));
+      const missing = ids.filter((pid) => !have.has(pid));
+      if (missing.length > 0) {
+        await tx.labReportResultValue.createMany({
+          data: missing.map((resultParamId) => ({
+            tenantId,
+            labReportId: id,
+            resultParamId,
+            observed1: '',
+            observed2: '',
+            source: ResultValueSource.MANUAL,
+            enteredAt: now,
+            enteredBy: actorId,
+          })),
+          skipDuplicates: true,
+        });
+      }
+      // The frozen look of a cleared reading is stale; it is frozen again from what is entered next.
+      await tx.$executeRaw`UPDATE lab_report_result_values SET print_snapshot = NULL WHERE tenant_id = ${tenantId} AND lab_report_id = ${id} AND result_param_id = ANY(${ids}::text[])`;
+      const lines = stored
+        .filter(
+          (r) =>
+            (r.observed1 ?? '').trim() !== '' ||
+            (r.observed2 ?? '').trim() !== '',
+        )
+        .map((r) => {
+          const was = [r.observed1, r.observed2]
+            .filter((v) => (v ?? '').trim() !== '')
+            .join(' / ');
+          return `Cleared "${nameOf.get(r.resultParamId) ?? r.resultParamId}" in group "${group}": ${was} -> (empty)`;
+        });
+      if (lines.length === 0 && missing.length > 0) {
+        // Parameters with no stored row only showed their default value; clearing them is a real change.
+        lines.push(`Cleared group "${group}": it had no values`);
+      }
+      // Nothing stored and nothing created: a second Clear (or a double click) changed nothing, so it records nothing.
+      for (const line of lines) {
+        await this.recordHistory(
+          tx,
+          tenantId,
+          id,
+          statusNow,
+          statusNow,
+          RESULTS_CLEARED_ACTION,
+          actorId,
+          line,
+        );
+      }
+    });
     return this.findByIdForApi(id, tenantId, activeBranchId);
   }
 
@@ -6143,9 +6646,11 @@ export class LabReportService {
     const printedTestName = report.contentFrozen
       ? (report.frozenTestName ?? '')
       : printedTestNameOf(report.orderItem);
+    // The group tick box (CR-04 v4.0): an unticked group, and a ticked group with no value, are left off every printed copy,
+    // provisional or final. The Note and Overall Result of a parameter are fields of its row, so they go with it.
     const results = hideResults
       ? [pendingResultRow(printedTestName)]
-      : realResults;
+      : selectPrintedGroups(realResults, report.unprintedGroups);
     // Which Notes sections are left out of this report's print: the technician's
     // saved choice, or, until one exists, the default from the matching Lab Test /
     // Lab Panel setting (ON = none left out, OFF = all left out).
@@ -6213,8 +6718,12 @@ export class LabReportService {
         // From the order line (`branchLabPanelId`), so a panel's member reports and
         // an old combined panel report all carry it; a single test does not.
         ...labPanelTags(report.orderItem),
-        // The status in the screen's wording ("Validation Pending", "Approved", ...), for `{report_status}`.
-        report_status: reportStatusLabel(
+        // `{report_status}` is the raw status key (`PENDING`, `APPROVED`, `PROVISIONAL`, ...): a print template
+        // can compare it, and it printed the key before the readable label existed (CR-04 v4.0, decision of
+        // 2026-12-16). `{report_status_label}` is the screen's wording ("Validation Pending", "Approved",
+        // "Provisionally Approved", ...).
+        report_status: hideResults ? LabReportStatus.PENDING : report.status,
+        report_status_label: reportStatusLabel(
           hideResults ? LabReportStatus.PENDING : report.status,
         ),
         // `{is_provisional}`: "Yes" on a provisional copy (set below when a released version is printed), always
@@ -6396,7 +6905,8 @@ export class LabReportService {
           // status (for example Approved) above a "Result pending" row.
           variables: {
             ...context.variables,
-            report_status: reportStatusLabel(LabReportStatus.PROVISIONAL),
+            report_status: LabReportStatus.PROVISIONAL,
+            report_status_label: reportStatusLabel(LabReportStatus.PROVISIONAL),
             is_provisional: 'Yes',
           },
           sections: {
@@ -6417,7 +6927,8 @@ export class LabReportService {
         variables: {
           ...context.variables,
           ...snap.variables,
-          report_status: reportStatusLabel(LabReportStatus.PROVISIONAL),
+          report_status: LabReportStatus.PROVISIONAL,
+          report_status_label: reportStatusLabel(LabReportStatus.PROVISIONAL),
           // `provisional_banner` asks the PDF for the page-wide red banner, watermark and disclaimer
           // (only used when the whole document is provisional, see `provisionalBannerFor`).
           is_provisional: 'Yes',
@@ -6921,6 +7432,7 @@ export class LabReportService {
           // (`$report->report_status`, e.g. PROVISIONAL / APPROVED), so a template can group or style by it.
           is_provisional: toText(c?.variables?.provisional_banner) === 'Yes',
           report_status: toText(c?.variables?.report_status),
+          report_status_label: toText(c?.variables?.report_status_label),
           // Does this test belong to a lab panel (`$report->is_lab_panel`, a real
           // boolean for `{if}`), and which one.
           is_lab_panel: toText(c?.variables?.is_lab_panel) !== '',
@@ -6988,6 +7500,7 @@ export class LabReportService {
             lab_panel_name: toText(v.lab_panel_name),
             lab_panel_code: toText(v.lab_panel_code),
             report_status: toText(v.report_status),
+            report_status_label: toText(v.report_status_label),
             // "Yes" when this test prints as a provisional copy, else empty (`{{#if is_provisional}}`).
             is_provisional: rep.is_provisional ? 'Yes' : '',
             sample_collected_date: rep.sample_collected_date,
@@ -7152,9 +7665,10 @@ export class LabReportService {
     }));
     const test = {
       test_name: toText(v.test_name),
-      // The test's status wording and a real boolean for a provisional copy
+      // The test's status (raw key and readable label) and a real boolean for a provisional copy
       // (`{if $test->is_provisional}`), like `$report->…` in the all-reports context.
       report_status: toText(v.report_status),
+      report_status_label: toText(v.report_status_label),
       is_provisional: toText(v.is_provisional) !== '',
       // A real boolean so `{if $test->is_lab_panel}` branches; name/code are text.
       is_lab_panel: toText(v.is_lab_panel) !== '',
@@ -7883,6 +8397,8 @@ export class LabReportService {
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
       await this.assertTransitionUnderLock(tx, id, 'submit');
+      // A tick that matches no group any more would let a group the technician hid print again: refuse while they can fix it.
+      await this.assertNoStaleGroupSelection(tx, tenantId, id);
       const updated = await tx.labReport.update({
         where: { id },
         data: {
@@ -7935,6 +8451,8 @@ export class LabReportService {
         select: { status: true },
       });
       if (locked) this.assertTransition('validate', locked.status);
+      // The print is frozen below with today's group names: a tick that matches none of them would print its group.
+      await this.assertNoStaleGroupSelection(tx, tenantId, id);
       // The report becomes printable here, so this is the moment its print is frozen: the same
       // transaction as the status change, so there is never a printable report without its snapshot.
       await this.freezeReport(
@@ -7981,11 +8499,11 @@ export class LabReportService {
   // ── Provisional Report (CR-04) ─────────────────────────────────────────────
 
   /**
-   * Release a Provisional Report: an early, clearly marked copy of the result, while other
-   * parts of the test are still awaited. Allowed from Validation Pending (this also validates
-   * the report, so the Validate step is skipped) and from Result Done. Each release is an
-   * immutable numbered version ({@link ReleaseProvisionalDto}); a new release replaces the
-   * previous one as the current copy but keeps it in the history.
+   * Release a Provisional Report ("Provisionally Approve", CR-04 v4.0): an early, clearly marked copy
+   * of the result, while other parts of the test are still awaited. Allowed from Result Done only: the
+   * report is always Validated first (the earlier release from Validation Pending was removed on
+   * 2026-12-16). Each release is an immutable numbered version ({@link ReleaseProvisionalDto}); a new
+   * release replaces the previous one as the current copy but keeps it in the history.
    *
    * Everything happens in one transaction under the report's row lock: the print is frozen, the
    * version is stored, the status becomes Provisional. The version copies resolved text and
@@ -8014,27 +8532,9 @@ export class LabReportService {
     const activeBranchId = this.requireBranch(branchId);
     const report = await this.requireReport(id, tenantId, activeBranchId);
     this.assertTransition('provisional', report.status);
-    // The release also does the step of the status the report is in (Validate from Validation Pending,
-    // Result Done access from Result Done), so the caller needs that status's own permission too.
+    // The caller also needs the access permission of the status the report is in (Result Done).
     await assertStatusAccess(report.status);
     await this.assertProvisionalAllowed(report, tenantId);
-
-    // Releasing from Validation Pending freezes the report in the transaction below. The released copy is built from
-    // today's Master Data BEFORE that, so take a digest of what the freeze would write first: if Master Data (the test
-    // name or texts, a parameter's name, group, order or style, a reference range) changes before the transaction
-    // freezes, the digests differ and the release is refused (409) instead of storing a copy that disagrees with the
-    // frozen report. Taken before the copy is built, so a change in between can only cause a refusal, never a mismatch.
-    const digestBefore =
-      report.status === LabReportStatus.VALIDATION_PENDING
-        ? freezeDigest(
-            await planFreeze(this.prisma, tenantId, id, {
-              src: LabReportFreezeSource.RELEASE_PROVISIONAL,
-              at: new Date(),
-              mode: 'refresh',
-              logger: this.logger,
-            }),
-          )
-        : null;
 
     // The released copy is what the report prints right now: build it from the live rules before the
     // transaction (the freeze below applies the very same rules). The row lock then re-checks that the
@@ -8046,16 +8546,15 @@ export class LabReportService {
       false,
       { workingCopy: true },
     );
-    const missing = await this.missingResultParameters(report, tenantId);
-    const rows = markAwaitedResults(context.sections?.results ?? [], missing);
+    const printedRows = context.sections?.results ?? [];
+    const missing = missingInPrintedGroups(
+      await this.missingResultParameters(report, tenantId),
+      printedRows,
+    );
+    const rows = markAwaitedResults(printedRows, missing);
     const snapshot = buildVersionSnapshot(context.variables, rows);
     const templateId = await this.getTestReportTemplateId(id, tenantId);
     const releasedByName = await this.personDisplayName(actorId);
-    const deferral = await this.tatService.resolveReportingDeferral(
-      id,
-      tenantId,
-      activeBranchId,
-    );
     const notePrintChoice = await this.freezeNotePrintChoice(tenantId, report);
 
     return this.prisma.withTenant(tenantId, async (tx) => {
@@ -8083,36 +8582,15 @@ export class LabReportService {
       }
 
       const now = new Date();
-      const fromValidationPending =
-        locked.status === LabReportStatus.VALIDATION_PENDING;
-      // Releasing from Validation Pending validates the report on the way, so it is frozen now. Releasing from Result Done
-      // keeps what the earlier Validate froze: re-freezing would replace it with today's Master Data (D3b).
+      // Releasing from Result Done keeps what the earlier Validate froze: re-freezing would replace it with
+      // today's Master Data (D3b).
       await this.freezeReport(
         tx,
         tenantId,
         id,
         LabReportFreezeSource.RELEASE_PROVISIONAL,
-        fromValidationPending ? 'refresh' : 'keep',
-        fromValidationPending && digestBefore !== null
-          ? (digest) => {
-              if (digest !== digestBefore) {
-                throw new ProvisionalReleaseConflictException(id);
-              }
-            }
-          : undefined,
+        'keep',
       );
-      if (fromValidationPending) {
-        // Releasing from Validation Pending validates the report on the way (no Validate click).
-        await this.recordHistory(
-          tx,
-          tenantId,
-          id,
-          LabReportStatus.VALIDATION_PENDING,
-          LabReportStatus.RESULT_DONE,
-          'validate',
-          actorId,
-        );
-      }
       const versionNo = locked.provisionalCount + 1;
       const version = await tx.labReportVersion.create({
         data: {
@@ -8147,13 +8625,6 @@ export class LabReportService {
           lastReleasedVersionId: version.id,
           provisionalCount: versionNo,
           firstProvisionalAt: locked.firstProvisionalAt ?? now,
-          ...(fromValidationPending
-            ? {
-                validatedAt: now,
-                validatedBy: actorId,
-                reportingDeferredUntil: deferral.deferredUntil,
-              }
-            : {}),
           ...notePrintChoice,
         },
       });
@@ -8169,6 +8640,301 @@ export class LabReportService {
       );
       return { ...updated, version: { id: version.id, versionNo } };
     });
+  }
+
+  /**
+   * "Update Results" (CR-04 v4.0): correct a Provisionally Approved report in place. The values, their Default / Highlight /
+   * Not Highlight choice, the parameter Notes and the Overall Results are saved; the status and the version number stay, no
+   * new version is made, and the released copy that Registration, B2B and the Order Console print is replaced by the corrected
+   * one at once. There is no Submit or Validate step.
+   *
+   * What the report said before is kept ONLY in the Audit Trail: one `PROVISIONAL_VERSION_UPDATED` line per corrected
+   * parameter (old value, new value, who, when). The version row remembers the last correction (`correctedAt`, `correctedBy*`).
+   *
+   * All the writes (values, calculated values, Notes, Overall Results, audit lines, the new frozen look of what changed) are one
+   * transaction under the report's row lock. The released copy is then rebuilt from the saved report and swapped in under the
+   * lock again; if the report changed in between it is rebuilt, and if it cannot be settled the caller gets a 409 and presses
+   * Update again (the values are already saved, so the second press only replaces the copy).
+   *
+   * @param actorId the person correcting it (permission "Release provisional report")
+   * @param options.canChangeAbnormalStyle whether the caller may pick any Highlight style
+   * @param assertStatusAccess throws when the caller lacks the access permission of the Provisionally Approved tab
+   * @throws LabReportUpdateResultsNotAllowedException when the report is not Provisionally Approved
+   * @throws ProvisionalUpdateConflictException when the report changed while the copy was replaced
+   */
+  async updateProvisionalResults(
+    id: string,
+    tenantId: string,
+    branchId: string | null,
+    actorId: string,
+    dto: UpdateProvisionalResultsDto,
+    options: { canChangeAbnormalStyle: boolean },
+    assertStatusAccess: (status: LabReportStatus) => Promise<void>,
+  ) {
+    this.assertStaffOnly(id);
+    const activeBranchId = this.requireBranch(branchId);
+    const report = await this.requireReport(id, tenantId, activeBranchId);
+    if (
+      report.status !== LabReportStatus.PROVISIONAL ||
+      !report.lastReleasedVersionId
+    ) {
+      throw new LabReportUpdateResultsNotAllowedException(id, report.status);
+    }
+    await assertStatusAccess(report.status);
+    // Only what changed is sent, so the value list may be empty when a note, an Overall Result or a tick is what was corrected.
+    if (
+      dto.values.length === 0 &&
+      !carriesGroupTicks(dto) &&
+      (dto.parameterNotes ?? []).length === 0 &&
+      (dto.overallResults ?? []).length === 0
+    ) {
+      throw new LabReportNothingToChangeException(id);
+    }
+    const version = await this.prisma.labReportVersion.findFirst({
+      where: {
+        id: report.lastReleasedVersionId,
+        tenantId,
+        labReportId: id,
+        deletedAt: null,
+      },
+      select: { id: true, versionNo: true },
+    });
+    if (!version) throw new ProvisionalUpdateConflictException(id);
+
+    // A Note or Overall Result may only be set for a parameter of this report's own test.
+    const textParamIds = [
+      ...new Set([
+        ...(dto.parameterNotes ?? []).map((n) => n.resultParamId),
+        ...(dto.overallResults ?? []).map((o) => o.resultParamId),
+      ]),
+    ];
+    if (textParamIds.length > 0) {
+      const orderItem = await this.prisma.orderItem.findUnique({
+        where: { id: report.orderItemId },
+        select: { branchLabPanelId: true },
+      });
+      const params = await this.getResultParams(
+        report.labTestId,
+        orderItem?.branchLabPanelId ?? null,
+      );
+      const valid = new Set(params.map((p) => p.id));
+      for (const paramId of textParamIds) {
+        if (!valid.has(paramId)) {
+          throw new ValidationException(
+            `resultParamId does not belong to this report's test`,
+            { resultParamId: paramId },
+          );
+        }
+      }
+    }
+    const settings = await this.technicianSettingsService.getForBranch(
+      tenantId,
+      activeBranchId,
+    );
+    const overallEditable = settings.isOverallResultEditable;
+
+    await this.upsertResultValues(id, tenantId, branchId, dto, actorId, {
+      canChangeAbnormalStyle: options.canChangeAbnormalStyle,
+      provisionalCorrection: {
+        versionNo: version.versionNo,
+        inTransaction: async (tx, nameOf) => {
+          const lines: string[] = [];
+          const same = (a: string | null | undefined, b: string) =>
+            (a ?? '').trim() === b.trim();
+          for (const item of dto.parameterNotes ?? []) {
+            const existing = await tx.labReportParameterNote.findFirst({
+              where: {
+                labReportId: id,
+                tenantId,
+                resultParamId: item.resultParamId,
+                deletedAt: null,
+              },
+              select: { content: true },
+            });
+            if (existing && same(existing.content, item.content)) continue;
+            await tx.labReportParameterNote.upsert({
+              where: {
+                labReportId_resultParamId: {
+                  labReportId: id,
+                  resultParamId: item.resultParamId,
+                },
+              },
+              create: {
+                tenantId,
+                labReportId: id,
+                resultParamId: item.resultParamId,
+                content: item.content,
+              },
+              update: { content: item.content, deletedAt: null },
+            });
+            lines.push(
+              describeTextCorrection(
+                'Note',
+                nameOf(item.resultParamId),
+                version.versionNo,
+                existing?.content,
+                item.content,
+              ),
+            );
+          }
+          if (overallEditable) {
+            for (const item of dto.overallResults ?? []) {
+              const existing = await tx.labReportOverallResult.findFirst({
+                where: {
+                  labReportId: id,
+                  tenantId,
+                  resultParamId: item.resultParamId,
+                  deletedAt: null,
+                },
+                select: { content: true },
+              });
+              if (existing && same(existing.content, item.content)) continue;
+              await tx.labReportOverallResult.upsert({
+                where: {
+                  labReportId_resultParamId: {
+                    labReportId: id,
+                    resultParamId: item.resultParamId,
+                  },
+                },
+                create: {
+                  tenantId,
+                  labReportId: id,
+                  resultParamId: item.resultParamId,
+                  templateId: null,
+                  content: item.content,
+                },
+                // The template the text started from stays as it was; `deletedAt: null` revives a repeat-cleared row.
+                update: { content: item.content, deletedAt: null },
+              });
+              lines.push(
+                describeTextCorrection(
+                  'Overall Result',
+                  nameOf(item.resultParamId),
+                  version.versionNo,
+                  existing?.content,
+                  item.content,
+                ),
+              );
+            }
+          }
+          return lines;
+        },
+      },
+    });
+
+    await this.replaceProvisionalCopy(
+      id,
+      tenantId,
+      activeBranchId,
+      actorId,
+      version.id,
+    );
+    return this.findByIdForApi(id, tenantId, activeBranchId);
+  }
+
+  /**
+   * Rebuild the CURRENT released copy from the report as it is saved now and swap it in, in place ("Update Results").
+   * The copy is built from the live report outside the transaction (the print builder reads through the shared client);
+   * under the row lock the report must still be Provisionally Approved with the same current version, and nothing it prints
+   * may have been written since the copy was built (`workingCopyStamp`), or the copy is built again (three tries, then 409).
+   */
+  private async replaceProvisionalCopy(
+    id: string,
+    tenantId: string,
+    branchId: string,
+    actorId: string,
+    versionId: string,
+  ): Promise<void> {
+    const report = await this.requireReport(id, tenantId, branchId);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const stampBefore = await this.workingCopyStamp(
+        this.prisma,
+        tenantId,
+        id,
+      );
+      const context = await this.buildPrintContext(
+        id,
+        tenantId,
+        branchId,
+        false,
+        { workingCopy: true },
+      );
+      const printedRows = context.sections?.results ?? [];
+      const missing = missingInPrintedGroups(
+        await this.missingResultParameters(report, tenantId),
+        printedRows,
+      );
+      const rows = markAwaitedResults(printedRows, missing);
+      const snapshot = buildVersionSnapshot(context.variables, rows);
+      const correctedByName = await this.personDisplayName(actorId);
+      const swapped = await this.prisma.withTenant(tenantId, async (tx) => {
+        await this.lockReportForWrite(tx, tenantId, id);
+        const locked = await tx.labReport.findUnique({
+          where: { id },
+          select: { status: true, lastReleasedVersionId: true },
+        });
+        if (
+          !locked ||
+          locked.status !== LabReportStatus.PROVISIONAL ||
+          locked.lastReleasedVersionId !== versionId
+        ) {
+          throw new ProvisionalUpdateConflictException(id);
+        }
+        if ((await this.workingCopyStamp(tx, tenantId, id)) !== stampBefore) {
+          return false;
+        }
+        await tx.labReportVersion.update({
+          where: { id: versionId },
+          data: {
+            snapshot: snapshot as unknown as Prisma.InputJsonValue,
+            correctedAt: new Date(),
+            correctedById: actorId,
+            correctedByName,
+          },
+        });
+        return true;
+      });
+      if (swapped) return;
+    }
+    throw new ProvisionalUpdateConflictException(id);
+  }
+
+  /**
+   * A fingerprint of everything a report's printed copy is built from that a technician can write: the values, the Overall
+   * Results and the parameter Notes (how many rows, deleted ones included, and the newest change). Two equal stamps mean
+   * nothing was written between them. Works on the client or on a transaction.
+   */
+  private async workingCopyStamp(
+    db: Pick<
+      Prisma.TransactionClient,
+      | 'labReportResultValue'
+      | 'labReportOverallResult'
+      | 'labReportParameterNote'
+    >,
+    tenantId: string,
+    reportId: string,
+  ): Promise<string> {
+    const where = { labReportId: reportId, tenantId };
+    const [values, overall, notes] = await Promise.all([
+      db.labReportResultValue.aggregate({
+        where,
+        _count: true,
+        _max: { updatedAt: true },
+      }),
+      db.labReportOverallResult.aggregate({
+        where,
+        _count: true,
+        _max: { updatedAt: true },
+      }),
+      db.labReportParameterNote.aggregate({
+        where,
+        _count: true,
+        _max: { updatedAt: true },
+      }),
+    ]);
+    return [values, overall, notes]
+      .map((a) => `${a._count}:${a._max.updatedAt?.getTime() ?? 0}`)
+      .join('|');
   }
 
   /**
@@ -8355,6 +9121,8 @@ export class LabReportService {
         endState: true,
         endedAt: true,
         endNote: true,
+        correctedAt: true,
+        correctedByName: true,
       },
     });
     return rows.map((v) => ({
@@ -8416,6 +9184,8 @@ export class LabReportService {
       endState: version.endState,
       endedAt: version.endedAt,
       endNote: version.endNote,
+      correctedAt: version.correctedAt,
+      correctedByName: version.correctedByName,
       isCurrent: version.id === report.lastReleasedVersionId,
       view: snap
         ? {
@@ -9243,6 +10013,8 @@ export class LabReportService {
           references: null,
           excludedNoteSections: [],
           hasChosenNotePrint: false,
+          // The values are wiped, so the group ticks start over (every group ticked).
+          unprintedGroups: [],
           status: LabReportStatus.PENDING,
           savedAt: null,
           savedBy: null,

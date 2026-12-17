@@ -20,9 +20,9 @@ describe('reportStatusLabel', () => {
     );
   });
 
-  it('a provisional copy reads "Provisional Result Done", like the screen chip', () => {
+  it('a provisional copy reads "Provisionally Approved", like the screen chip (CR-04 v4.0)', () => {
     expect(reportStatusLabel(LabReportStatus.PROVISIONAL)).toBe(
-      'Provisional Result Done',
+      'Provisionally Approved',
     );
   });
 

@@ -23,6 +23,10 @@ docs {
   Get Report) but does not count: a report whose only value is one of those is refused with 422 `LAB_REPORT_RESULTS_REQUIRED`
   (nothing changes, nothing is deleted). Reports already Saved or Submitted are not changed by this rule.
 
+  Group tick box (CR-04 v4.0): a hidden group whose name no group of the test has any more (renamed or removed in Master Data) hides
+  nothing, so Submit refuses it with 409 `LAB_REPORT_STALE_GROUP_SELECTION` (the message names the groups). `staleUnprintedGroups` on
+  Get Report lists them; send `PATCH /lab-reports/:id/results` with `unprintedGroups` without those names, then Submit again.
+
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409
   `INVALID_LAB_REPORT_TRANSITION` if the report isn't in an allowed status.
 }

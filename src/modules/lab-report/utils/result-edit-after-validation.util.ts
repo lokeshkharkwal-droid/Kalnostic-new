@@ -49,6 +49,135 @@ function show(r: Pick<AuditedReading, 'observed1' | 'observed2' | 'unit'>) {
     .join(' ');
 }
 
+/**
+ * The reading fields that decide how a result PRINTS (its look is frozen in `print_snapshot` at Validate): the value, the
+ * technician's Default / Highlight / Not Highlight choice and the range it is judged against. Used by "Update Results" to
+ * find the readings whose frozen look no longer fits.
+ */
+export const PRINT_READING_SELECT = {
+  id: true,
+  resultParamId: true,
+  observed1: true,
+  observed2: true,
+  unit: true,
+  flagOption: true,
+  highlightLogic: true,
+  referenceRangeId: true,
+} satisfies Prisma.LabReportResultValueSelect;
+
+export interface PrintReading {
+  id: string;
+  resultParamId: string;
+  observed1: string | null;
+  observed2: string | null;
+  unit: string | null;
+  flagOption: string;
+  highlightLogic: string | null;
+  referenceRangeId: string | null;
+}
+
+/**
+ * The readings whose frozen print look must be re-worked after a correction: a reading whose value, unit, print choice
+ * or range changed, and a reading that did not exist before. A reading left alone keeps the look it was frozen with, so a
+ * correction never silently restyles a result nobody touched.
+ *
+ * @param before the report's live readings before the correction
+ * @param after the report's live readings after the correction (calculated values already re-derived)
+ * @returns the ids of the `after` readings that need a new snapshot
+ */
+export function readingsNeedingNewSnapshot(
+  before: readonly PrintReading[],
+  after: readonly PrintReading[],
+): string[] {
+  const beforeById = new Map(before.map((r) => [r.resultParamId, r]));
+  const ids: string[] = [];
+  for (const now of after) {
+    const was = beforeById.get(now.resultParamId);
+    const changed =
+      !was ||
+      was.id !== now.id ||
+      text(was.observed1) !== text(now.observed1) ||
+      text(was.observed2) !== text(now.observed2) ||
+      text(was.unit) !== text(now.unit) ||
+      was.flagOption !== now.flagOption ||
+      (was.highlightLogic ?? '') !== (now.highlightLogic ?? '') ||
+      text(was.referenceRangeId) !== text(now.referenceRangeId);
+    if (changed) ids.push(now.id);
+  }
+  return ids;
+}
+
+/** `Default`, `Highlight (BOLD_RED)`, `Not Highlight`: a print choice as the Audit Trail writes it. */
+function showPrintChoice(
+  r: Pick<PrintReading, 'flagOption' | 'highlightLogic'>,
+) {
+  if (r.flagOption === 'HIGHLIGHT') {
+    return r.highlightLogic ? `Highlight (${r.highlightLogic})` : 'Highlight';
+  }
+  return r.flagOption === 'NOT_HIGHLIGHT' ? 'Not Highlight' : 'Default';
+}
+
+/**
+ * The Audit Trail lines for a changed Default / Highlight / Not Highlight choice of a correction (one per parameter).
+ * The value itself is covered by {@link collectEditsAfterValidation}.
+ *
+ * @param before the live readings before the correction
+ * @param after the live readings after the correction
+ * @param nameOf the parameter's printed name
+ * @param versionNo the version being corrected
+ */
+export function collectPrintChoiceChanges(
+  before: readonly PrintReading[],
+  after: readonly PrintReading[],
+  nameOf: (resultParamId: string) => string,
+  versionNo: number,
+): string[] {
+  const beforeById = new Map(before.map((r) => [r.resultParamId, r]));
+  const lines: string[] = [];
+  for (const now of after) {
+    const was = beforeById.get(now.resultParamId);
+    if (!was) continue;
+    if (
+      was.flagOption === now.flagOption &&
+      (was.highlightLogic ?? '') === (now.highlightLogic ?? '')
+    ) {
+      continue;
+    }
+    lines.push(
+      `Print choice corrected on v${versionNo} (Update Results) — ${nameOf(now.resultParamId)}: ${showPrintChoice(was)} → ${showPrintChoice(now)}`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * The Audit Trail line for a parameter Note or Overall Result changed by a correction. The old and the new text are
+ * both written (shortened to 200 characters each), so the history can say what the report said before.
+ *
+ * @param kind which text changed
+ * @param name the parameter's printed name
+ * @param versionNo the version being corrected
+ * @param oldText the text before (null/empty = none)
+ * @param newText the text after (empty = cleared)
+ */
+export function describeTextCorrection(
+  kind: 'Note' | 'Overall Result',
+  name: string,
+  versionNo: number,
+  oldText: string | null | undefined,
+  newText: string,
+): string {
+  const short = (t: string) => {
+    const plain = t
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!plain) return '(none)';
+    return plain.length > 200 ? `${plain.slice(0, 200)}…` : plain;
+  };
+  return `${kind} corrected on v${versionNo} (Update Results) — ${name}: ${short(oldText ?? '')} → ${short(newText)}`;
+}
+
 /** One parameter whose reading changed (or got its first value) between two snapshots of a report's readings. */
 export interface ReadingChange {
   resultParamId: string;
@@ -115,6 +244,34 @@ export function diffReadings(
   return changes;
 }
 
+/** The two opening phrases of an audit line: a value that changed, and a value that was entered for the first time. */
+export interface EditWording {
+  edited: string;
+  added: string;
+}
+
+/** The wording of an edit on a report that was validated before (the default). */
+export const AFTER_VALIDATION_WORDING: EditWording = {
+  edited: 'Result edited after validation',
+  added: 'Result added after validation',
+};
+
+/** The history action of a correction made with "Update Results" on a Provisionally Approved report (CR-04 v4.0). */
+export const PROVISIONAL_VERSION_UPDATED_ACTION = 'PROVISIONAL_VERSION_UPDATED';
+
+/**
+ * The wording of a correction to the CURRENT provisional version, which names the version so the history says which
+ * released copy was corrected (there is no new version, so the number is the only way to tell).
+ *
+ * @param versionNo the version being corrected (1, 2, ...)
+ */
+export function provisionalCorrectionWording(versionNo: number): EditWording {
+  return {
+    edited: `Result corrected on v${versionNo} (Update Results)`,
+    added: `Result added on v${versionNo} (Update Results)`,
+  };
+}
+
 /**
  * Compare a report's readings before and after a technician's Save and write one Audit Trail line per parameter whose value,
  * unit, range text or method changed, or that got its first value. Nothing for a parameter left alone, and nothing for an empty
@@ -131,11 +288,12 @@ export function collectEditsAfterValidation(
   after: readonly AuditedReading[],
   nameOf: (resultParamId: string) => string,
   skipParamIds: ReadonlySet<string> = new Set(),
+  wording: EditWording = AFTER_VALIDATION_WORDING,
 ): string[] {
   return diffReadings(before, after, skipParamIds).map((c) => {
     const name = nameOf(c.resultParamId);
     if (c.kind === 'added' || !c.before) {
-      return `Result added after validation — ${name}: ${show(c.after)}`;
+      return `${wording.added} — ${name}: ${show(c.after)}`;
     }
     const was = c.before;
     const now = c.after;
@@ -156,7 +314,7 @@ export function collectEditsAfterValidation(
       c.valueChanged && now.source === ResultValueSource.CALCULATED
         ? ' (recalculated)'
         : '';
-    return `Result edited after validation — ${name}: ${parts.join('; ')}${recalculated}`;
+    return `${wording.edited} — ${name}: ${parts.join('; ')}${recalculated}`;
   });
 }
 

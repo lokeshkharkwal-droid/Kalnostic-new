@@ -184,17 +184,20 @@ describe('printing: unfinished results print as "Result pending"', () => {
       ]) {
         expect(ctx.variables[k]).toBe('');
       }
-      // the readable status of the screen ("Pending"), and the always-present, empty provisional tag
-      expect(ctx.variables.report_status).toBe('Pending');
+      // the raw status key (`{report_status}`), its readable label (`{report_status_label}`), and the
+      // always-present, empty provisional tag
+      expect(ctx.variables.report_status).toBe('PENDING');
+      expect(ctx.variables.report_status_label).toBe('Pending');
       expect(ctx.variables.is_provisional).toBe('');
     },
   );
 
-  it('a finished report prints its status in the screen wording and is not provisional', async () => {
+  it('a finished report prints its raw status key and its screen wording and is not provisional', async () => {
     const ctx = await ctxFor(reportIn(LabReportStatus.RESULT_DONE), {
       maskUnfinished: true,
     });
-    expect(ctx.variables.report_status).toBe('Result Done');
+    expect(ctx.variables.report_status).toBe('RESULT_DONE');
+    expect(ctx.variables.report_status_label).toBe('Result Done');
     expect(ctx.variables.is_provisional).toBe('');
   });
 

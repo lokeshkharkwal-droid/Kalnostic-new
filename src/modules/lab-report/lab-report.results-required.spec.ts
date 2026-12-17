@@ -23,7 +23,15 @@ function build(
       ),
   };
   const labTestResultParam = {
-    findFirst: jest.fn().mockResolvedValue(liveParams ? { id: 'p0' } : null),
+    // The live parameters among the ones that hold a real value; none in a group (so no group is unticked here).
+    findMany: jest.fn(({ where }: { where: { id: { in: string[] } } }) =>
+      Promise.resolve(
+        liveParams ? where.id.in.map((id) => ({ id, groupName: null })) : [],
+      ),
+    ),
+  };
+  const labReport = {
+    findFirst: jest.fn().mockResolvedValue({ unprintedGroups: [] }),
   };
   const labReportAttachment = {
     findFirst: jest
@@ -31,7 +39,12 @@ function build(
       .mockResolvedValue(attachments > 0 ? { id: 'att1' } : null),
   };
   const deps = Array(11).fill(undefined) as unknown[];
-  deps[0] = { labReportResultValue, labReportAttachment, labTestResultParam };
+  deps[0] = {
+    labReportResultValue,
+    labReportAttachment,
+    labTestResultParam,
+    labReport,
+  };
   const service = new LabReportService(
     ...(deps as ConstructorParameters<typeof LabReportService>),
   );
@@ -120,15 +133,15 @@ describe('a value on a removed parameter does not count', () => {
   it('asks only about the parameters that hold a real value, and only live (non-deleted) ones', async () => {
     const m = build(['', '95', '   ', '7.2'], 0, true);
     await m.check();
-    expect(m.labTestResultParam.findFirst).toHaveBeenCalledWith({
+    expect(m.labTestResultParam.findMany).toHaveBeenCalledWith({
       where: { id: { in: ['p0', 'p2'] }, deletedAt: null },
-      select: { id: true },
+      select: { id: true, groupName: true },
     });
   });
 
   it('no real value at all never asks about parameters', async () => {
     const m = build(['', '   '], 1, false);
     await m.check();
-    expect(m.labTestResultParam.findFirst).not.toHaveBeenCalled();
+    expect(m.labTestResultParam.findMany).not.toHaveBeenCalled();
   });
 });

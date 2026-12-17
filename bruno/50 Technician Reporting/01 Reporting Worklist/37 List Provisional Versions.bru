@@ -19,7 +19,7 @@ docs {
   "Access to provisional".
 
   Each row: `{ id, versionNo, note, nextUpdateText, releasedById, releasedByName, releasedAt,
-  endState, endedAt, endNote, isCurrent }`. `endState` is null for the current copy, otherwise
+  endState, endedAt, endNote, correctedAt, correctedByName, isCurrent }`. `correctedAt` / `correctedByName` are set when the version was corrected with Update Results (null = never). `endState` is null for the current copy, otherwise
   REPLACED (a newer update was released), SUPERSEDED_BY_FINAL (the report was approved),
   WITHDRAWN_RERUN (Re-Run) or REJECTED (Reject).
 
