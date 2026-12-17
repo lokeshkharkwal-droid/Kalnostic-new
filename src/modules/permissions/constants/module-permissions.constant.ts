@@ -332,6 +332,10 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
 
   business_admin: [
     {
+      label: 'Lab Test List',
+      permissions: ['Import sync all lists'],
+    },
+    {
       label: 'Master Data',
       permissions: [
         'Add test',
@@ -486,6 +490,7 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Clone list',
         'Rename list',
         'Import master data into test list',
+        'Import sync all lists',
       ],
     },
     {
@@ -1034,6 +1039,8 @@ export const PERMISSION_KEYS = {
   BR_LTL_DELETE: 'branch_admin:lab_test_list__delete_test_list',
   BR_LTL_CLONE: 'branch_admin:lab_test_list__clone_list',
   BR_LTL_RENAME: 'branch_admin:lab_test_list__rename_list',
+  BR_LTL_IMPORT_SYNC_ALL:
+    'branch_admin:lab_test_list__import_sync_all_lists',
   BR_LPL_ADD: 'branch_admin:lab_panel_list__add_lab_panel_list',
   BR_LPL_BULK_EDIT: 'branch_admin:lab_panel_list__bulk_edit_panel_list',
   BR_LPL_DELETE: 'branch_admin:lab_panel_list__delete_panel_list',
