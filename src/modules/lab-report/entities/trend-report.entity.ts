@@ -75,6 +75,8 @@ export interface TrendParameterResult {
 /** `GET /lab-reports/:id/trend-report/results`: the history, newest column first. */
 export interface TrendResultsResponse {
   reportId: string;
+  /** The status of the opened report (`RESULT_DONE`, `PROVISIONAL`, `APPROVED` or `PUBLISHED`). */
+  thisOrderStatus: string;
   columns: TrendColumn[];
   parameters: TrendParameterResult[];
 }

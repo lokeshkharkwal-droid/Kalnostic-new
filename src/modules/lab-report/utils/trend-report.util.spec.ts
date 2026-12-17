@@ -10,6 +10,7 @@ import {
   decideTrendPoint,
   effectiveRangeUnit,
   isTrendHistoryStatus,
+  isTrendOpenableStatus,
   parseTrendValue,
   pickColumnDate,
   rangeDiffersFromThisOrder,
@@ -32,6 +33,25 @@ describe('isTrendHistoryStatus', () => {
       isTrendHistoryStatus(s),
     );
     expect(accepted.sort()).toEqual(['APPROVED', 'PUBLISHED']);
+  });
+});
+
+describe('isTrendOpenableStatus (CR-04 v4.0)', () => {
+  it('the Trend Report may be opened from Result Done, Provisionally Approved, Approved and Published only', () => {
+    const accepted = Object.values(LabReportStatus).filter((s) =>
+      isTrendOpenableStatus(s),
+    );
+    expect(accepted.sort()).toEqual([
+      'APPROVED',
+      'PROVISIONAL',
+      'PUBLISHED',
+      'RESULT_DONE',
+    ]);
+  });
+
+  it('but a Result Done or Provisionally Approved report never counts as HISTORY for another report', () => {
+    expect(isTrendHistoryStatus(LabReportStatus.RESULT_DONE)).toBe(false);
+    expect(isTrendHistoryStatus(LabReportStatus.PROVISIONAL)).toBe(false);
   });
 });
 

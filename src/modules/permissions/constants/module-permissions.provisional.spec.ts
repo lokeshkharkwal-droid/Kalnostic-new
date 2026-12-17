@@ -7,8 +7,8 @@ import {
 /**
  * CR-04 Provisional Report: two permissions under Laboratory > Reporting. "Access to provisional" opens the
  * Provisional tab (like every `access_to_*` key). "Release provisional report" starts ON only for people who
- * already hold both "Access to validation pending" and "Access to result done" (decision B7); an explicit
- * allow or deny always wins over that default.
+ * already hold "Access to result done" (CR-04 v4.0: release is from Result Done only; "Access to validation pending"
+ * no longer matters); an explicit allow or deny always wins over that default.
  */
 describe('Provisional Report permissions', () => {
   it('have the keys the frontend uses, under Laboratory > Reporting', () => {
@@ -30,20 +30,17 @@ describe('Provisional Report permissions', () => {
       (k: string) =>
         held.includes(k);
 
-    it('is ON when both dependencies are allowed', () => {
+    it('is ON when "Access to result done" is allowed', () => {
       expect(
         derivedDefaultAllowed(
           key,
-          holding(
-            PERMISSION_KEYS.LAB_ACCESS_VALIDATION_PENDING,
-            PERMISSION_KEYS.LAB_ACCESS_RESULT_DONE,
-          ),
+          holding(PERMISSION_KEYS.LAB_ACCESS_RESULT_DONE),
           true,
         ),
       ).toBe(true);
     });
 
-    it('is OFF when "Access to result done" is missing', () => {
+    it('is OFF when "Access to result done" is missing, even with "Access to validation pending"', () => {
       expect(
         derivedDefaultAllowed(
           key,
@@ -53,24 +50,21 @@ describe('Provisional Report permissions', () => {
       ).toBe(false);
     });
 
-    it('is OFF when "Access to validation pending" is missing', () => {
+    it('does not need "Access to validation pending" any more', () => {
       expect(
         derivedDefaultAllowed(
           key,
           holding(PERMISSION_KEYS.LAB_ACCESS_RESULT_DONE),
           true,
         ),
-      ).toBe(false);
+      ).toBe(true);
     });
 
-    it('never WIDENS a baseline: a role whose baseline lacks the key stays without it, even holding both dependencies (B2B)', () => {
+    it('never WIDENS a baseline: a role whose baseline lacks the key stays without it, even holding the dependency (B2B)', () => {
       expect(
         derivedDefaultAllowed(
           key,
-          holding(
-            PERMISSION_KEYS.LAB_ACCESS_VALIDATION_PENDING,
-            PERMISSION_KEYS.LAB_ACCESS_RESULT_DONE,
-          ),
+          holding(PERMISSION_KEYS.LAB_ACCESS_RESULT_DONE),
           false,
         ),
       ).toBe(false);

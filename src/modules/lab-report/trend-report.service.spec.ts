@@ -173,9 +173,14 @@ describe('TrendReportService', () => {
       });
     });
 
+    // CR-04 v4.0 (decision of 2026-12-16): Result Done and Provisionally Approved reports may also be opened.
     it.each(
       Object.values(LabReportStatus).filter(
-        (s) => s !== 'APPROVED' && s !== 'PUBLISHED',
+        (s) =>
+          s !== 'APPROVED' &&
+          s !== 'PUBLISHED' &&
+          s !== 'RESULT_DONE' &&
+          s !== 'PROVISIONAL',
       ),
     )('refuses a %s report', async (status) => {
       const { service, prisma } = build();
@@ -184,6 +189,22 @@ describe('TrendReportService', () => {
         TrendReportNotAvailableException,
       );
     });
+
+    it.each(['RESULT_DONE', 'PROVISIONAL', 'APPROVED', 'PUBLISHED'] as const)(
+      'does not refuse a %s report (its Trend Report can be opened)',
+      async (status) => {
+        const { service, prisma } = build();
+        prisma.labReport.findFirst.mockResolvedValue(openedRow({ status }));
+        // The rest of the call may need more mocks than this access test sets up; only the status gate matters here.
+        const error: unknown = await service
+          .getTemplate('r', TENANT, BRANCH)
+          .then(
+            () => null,
+            (e: unknown) => e,
+          );
+        expect(error).not.toBeInstanceOf(TrendReportNotAvailableException);
+      },
+    );
 
     it('refuses a report with no catalogue test', async () => {
       const { service, prisma } = build();
@@ -471,6 +492,17 @@ describe('TrendReportService', () => {
         orderCode: 'ORD-3',
       });
     });
+
+    it.each(['RESULT_DONE', 'PROVISIONAL', 'APPROVED'] as const)(
+      'says which status the opened report has (%s), so the screen can tag the "This order" column',
+      async (status) => {
+        const { service, prisma } = setup();
+        prisma.labReport.findFirst.mockResolvedValue(openedRow({ status }));
+        prisma.labReportResultValue.findMany.mockResolvedValue([]);
+        const out = await service.getResults('r-open', TENANT, BRANCH);
+        expect(out.thisOrderStatus).toBe(status);
+      },
+    );
 
     it('uses the earliest sample collection time as the column date', async () => {
       const { service, prisma } = setup();
