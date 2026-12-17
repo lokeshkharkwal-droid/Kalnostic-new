@@ -1741,6 +1741,10 @@ tests never appear regardless of status.</div>
   (Bill only / Disable discount / Outsource / Sample flow omitted); TAT "Reporting time" omitted;
   BASIC_DETAILS "Approval" → <code>approvalWorkflowId</code>; SAMPLE "Sample/Sample type" → <code>sampleNameId</code> + <code>containerType</code>;
   OVERVIEW "Max value" → <code>priceMaximum</code>.</div>
+  <div class="note"><b>VERSION_CONTROL names:</b> the stored <code>versionHistory</code> holds <code>Person.id</code>s; this view
+  resolves them server-side (one lookup per page), so <code>modifiedBy</code> and every <code>versionHistory[]</code> entry's
+  <code>modifiedBy</code>/<code>approvedBy</code> are display names, or <code>null</code> when there is no id or no such person
+  (never the raw id).</div>
 </div>
 
 <div class="ep" id="lt-bulk">
