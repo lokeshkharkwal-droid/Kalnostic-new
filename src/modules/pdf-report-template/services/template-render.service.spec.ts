@@ -625,3 +625,23 @@ describe('TemplateRenderService — barcode image tags', () => {
     expect(bodyHtml).toContain('<p>{order_id_barcode}</p>');
   });
 });
+
+describe('TemplateRenderService — patient consent form body', () => {
+  const service = new TemplateRenderService();
+
+  it('prints {certificate_data} as HTML while plain tags stay escaped', () => {
+    const { bodyHtml } = service.render(
+      meta({
+        body_html: '<div>{certificate_data}</div><span>{patient_name}</span>',
+      }),
+      {
+        variables: {
+          certificate_data: '<p><strong>I agree</strong></p>',
+          patient_name: '<b>Asha</b>',
+        },
+      },
+    );
+    expect(bodyHtml).toContain('<div><p><strong>I agree</strong></p></div>');
+    expect(bodyHtml).toContain('<span>&lt;b&gt;Asha&lt;/b&gt;</span>');
+  });
+});

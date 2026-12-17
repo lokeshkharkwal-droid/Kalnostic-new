@@ -205,6 +205,8 @@
   <a href="#phleb-collections-reports">Reports</a>
   <h3>Overall Result Templates</h3>
   <a href="#overall-result-templates">Templates (CRUD) + Technician apply/edit</a>
+  <h3>Consent Forms</h3>
+  <a href="#consent-form-templates">Templates (CRUD) + patient Add Form / Print</a>
   <h3>User Preferences</h3>
   <a href="#user-preferences">Default date filter (per user, per screen)</a>
   <a href="#technician-worklist-dates">Technician special worklists — date filter</a>
@@ -2861,6 +2863,21 @@ config (Order/Quotation/Appointment/Patient-UMID external ids) is a separate sib
   <span class="pill">404 BRANCH_NOT_FOUND</span>.</p>
 </div>
 
+<div class="ep" id="registration-settings-patient-address-default">
+  <div><span class="m get">GET</span><span class="path">/api/v1/registration-settings/patient-address-default</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">login-only</span></div>
+  <p>What a <b>new</b> patient's address starts with on the active branch (Branch Admin › Branch Settings ›
+  Registration Settings › "Use Branch Address for Patient", saved through
+  <code>PUT /branch-settings/registration</code>). Returns <code>{ enabled: boolean, address: { addressLine1,
+  country, state, city, pincode } | null }</code>: <code>address</code> is the branch's own address in the
+  patient's field names (<code>addressLine1</code> from the branch's <code>address_line</code>; parts trimmed,
+  blanks <code>null</code>), only when the switch is on; <code>null</code> when it is off or the branch has no
+  address. Create Patient and the new-patient form in Create Order pre-fill from it; it is only a form default
+  and never reads or changes an existing patient. Read-only (creates no settings row). Login-only: order
+  creators need it without any settings permission. Tenant + branch from the JWT, so after a branch switch it
+  is the new branch's address; no active branch (business tier) → <code>enabled: false</code>.</p>
+</div>
+
 <div class="ep" id="registration-settings-business-get">
   <div><span class="m get">GET</span><span class="path">/api/v1/registration-settings/business</span></div>
   <div class="tags"><span class="tag biz">business JWT</span><span class="tag biz">requires <code>registration:registration_settings__view_registration_settings</code></span></div>
@@ -3759,6 +3776,81 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   endpoint does not check <code>LabReportStatus</code> — a <code>PUBLISHED</code> report's overall
   result can still be edited through this route (the lock check above is the only lifecycle guard
   currently enforced here). Tracked, not yet fixed.</p>
+</div>
+
+<h2 id="consent-form-templates">Consent Forms <span style="font-size:13px;color:var(--muted)">(Business Admin templates → patient Consent tab "Add Form" → print)</span></h2>
+<div class="note">The legacy ezHealthTrack consent form workflow. Business Admin keeps consent form
+<b>text</b> templates (<code>/consent-form-templates</code>, tenant-level). On a patient's
+<b>Consent</b> tab, <b>Add Form</b> picks an active template, the backend fills in the patient's
+<code>{display_name}</code> / <code>{age}</code> / <code>{gender}</code> / <code>{date}</code>, staff edit
+it and save it as a <code>CONSENT</code> patient document carrying <code>contentHtml</code> (an
+uploaded signed copy — <b>Upload Form</b> — carries <code>documentUrl</code> instead; exactly one of the
+two). A created form prints through a <code>consent_form</code> ("Patient Consent Form") print
+template, its body as <code>{certificate_data}</code> — tags in <code>docs/PRINT-TEMPLATES.md</code> §5.5.
+Every patient-document route reads through <code>(tenant, patient)</code>, so another patient's form
+is a 404.</div>
+
+<div class="ep" id="cft-create">
+  <div><span class="m post">POST</span><span class="path">/api/v1/consent-form-templates</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p><code>{ name, content, isActive? }</code>. <code>content</code> is rich-text HTML, sanitized on
+  write, must show text (<span class="pill">400 CONSENT_FORM_TEMPLATE_CONTENT_EMPTY</span>).
+  <span class="pill">409 CONSENT_FORM_TEMPLATE_NAME_CONFLICT</span> for a name already used by an
+  active template of the tenant. Requires <code>business_admin:templates__add_consent_form</code>.</p>
+</div>
+
+<div class="ep" id="cft-list">
+  <div><span class="m get">GET</span><span class="path">/api/v1/consent-form-templates?page=1&amp;limit=20&amp;search=&amp;isActive=true</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Alphabetical, paginated. Open to any authenticated business user — the patient "Add Form"
+  picker calls it with <code>isActive=true</code>.</p>
+</div>
+
+<div class="ep" id="cft-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/consent-form-templates/:id</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p><span class="pill">404 CONSENT_FORM_TEMPLATE_NOT_FOUND</span> if missing, deleted or another tenant's.</p>
+</div>
+
+<div class="ep" id="cft-update">
+  <div><span class="m patch">PATCH</span><span class="path">/api/v1/consent-form-templates/:id</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Partial update of <code>name</code> / <code>content</code> / <code>isActive</code>. Requires
+  <code>business_admin:templates__edit_consent_form</code>. Forms already created from it keep their own text.</p>
+</div>
+
+<div class="ep" id="cft-delete">
+  <div><span class="m delete">DELETE</span><span class="path">/api/v1/consent-form-templates/:id</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Soft delete. Requires <code>business_admin:templates__delete_consent_form</code>.</p>
+</div>
+
+<div class="ep" id="consent-prefill">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patients/:patientId/documents/consent-templates/:templateId/prefill</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p><code>{ templateId, name, contentHtml }</code> — the template with the patient's details filled in
+  (HTML-escaped). <span class="pill">400 CONSENT_FORM_TEMPLATE_INACTIVE</span> for an inactive template.</p>
+</div>
+
+<div class="ep" id="consent-save">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patients/:patientId/documents</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>A created consent form: <code>{ category: "CONSENT", name, type, documentDate, contentHtml,
+  validUpto?, consentFormTemplateId? }</code> (no <code>documentUrl</code>). An upload sends
+  <code>documentUrl</code> as before. <span class="pill">400 PATIENT_DOCUMENT_SOURCE_INVALID</span>
+  for neither/both; consent-only fields on a <code>DOCUMENT</code> row are a 400; on PATCH a row keeps
+  its kind (<span class="pill">400 PATIENT_DOCUMENT_KIND_CHANGE</span>) and <code>validUpto</code> /
+  <code>consentFormTemplateId</code> accept <code>null</code> to clear.</p>
+</div>
+
+<div class="ep" id="consent-print">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patients/:patientId/documents/:id/print</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p><code>{ templateId? }</code> → <code>application/pdf</code> (200, not the JSON envelope). Omit
+  <code>templateId</code> for the Configuration default of the Patient Consent Form slot.
+  <span class="pill">400 PATIENT_CONSENT_NOT_PRINTABLE</span> for an uploaded copy;
+  <span class="pill">400 PATIENT_CONSENT_PRINT_TEMPLATE_TYPE</span> /
+  <span class="pill">…_INACTIVE</span> for a wrong or switched-off template.</p>
 </div>
 
 <h2 id="user-preferences">User Preferences <span style="font-size:13px;color:var(--muted)">(the signed-in user's own UI preferences)</span></h2>

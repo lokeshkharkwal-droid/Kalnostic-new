@@ -68,6 +68,10 @@ const RICH_TEXT_KEYS = new Set([
   'test_file_attachment_without_header',
   'observed1',
   'observed2',
+  // A patient consent form's body (the "Patient Consent Form" print template's
+  // legacy `{certificate_data}` tag) — staff-written rich text, sanitized when
+  // it was saved (`@RichTextNote` on the patient-document DTOs).
+  'certificate_data',
 ]);
 
 /**
