@@ -2648,6 +2648,8 @@ model AuditLog {
   @@index([actorPersonId])
   @@index([createdAt])
   @@index([deletedAt])
+  /// Order Audit Trail lookups: every change to one order (resource_id = order id), newest first.
+  @@index([tenantId, resourceId, createdAt])
   @@map("audit_logs")
 }
 

@@ -211,6 +211,7 @@
   <a href="#user-preferences">Default date filter (per user, per screen)</a>
   <a href="#technician-worklist-dates">Technician special worklists — date filter</a>
   <h3>Notes</h3>
+  <a href="#order-audit-trail">Order Audit Trail (who changed what on an order)</a>
   <a href="#order-notes">Order &amp; Technician notes</a>
   <h3>Registration Reports</h3>
   <a href="#registration-reports">Own Userwise reports (scope / summary / records / by-user)</a>
@@ -3853,6 +3854,44 @@ screen; the frontend applies it to every tab of that screen. Allowed for B2B ref
   Rows are limited to reports whose <b>order date</b> (<code>orders.order_date</code>) is in range, the
   same column and semantics as <code>GET /lab-reports</code>. Omitted = no date limit (unchanged
   behaviour). An invalid date → <span class="pill">400 VALIDATION_ERROR</span>.</p>
+</div>
+
+<h2 id="order-audit-trail">Order Audit Trail <span style="font-size:13px;color:var(--muted)">(Registration › Billings → Actions → Audit Trail)</span></h2>
+<p>Every change to an order is recorded in the shared <code>audit_logs</code> table (no separate audit store):
+one row per action with <code>resource_id</code> = the order id, <code>metadata.trail = 'ORDER'</code> and the
+field-level previous → new values in <code>metadata.changes</code>. Rows are written <strong>in the same transaction
+as the change</strong> (a change is never saved without its row), are append-only (no API edits or deletes them) and
+are <strong>kept forever</strong>: the daily <code>AUDIT_RETENTION_DAYS</code> purge skips them. Recorded actions:
+<code>POST /orders</code> (<code>ORDER_CREATED</code>), <code>PATCH /orders/:id</code> from any screen
+(<code>ORDER_UPDATED</code>: referral, order details, lab tests / panels added or removed by <code>OrderItem.id</code>,
+line price / discount / outsource center / panel tests, diagnostics, OPD, radiology, billing rollups),
+<code>PATCH /orders/:id/cancel</code>, <code>POST /orders/:id/refund</code>, <code>POST /orders/:id/notes</code>,
+<code>POST|PATCH|DELETE /payments</code> + <code>POST /payments/:id/revert</code> (module <code>PAYMENT_DETAILS</code>),
+<code>PATCH /phlebotomist-collections/:id/reschedule</code> (module <code>PHLEBOTOMIST</code>) and
+<code>PATCH /patients/:id?orderId=</code> (module <code>PATIENT</code>, only when <code>orderId</code> is an order of
+that patient — Create Order › Update Order sends it). These routes no longer emit the generic <code>@Audit</code> row,
+so Operations › Audit still shows one row per action, now with <code>metadata.previousValue</code> /
+<code>metadata.newValue</code> text summaries. Not on the trail: prints, shares, sample collection, accession and
+lab-report workflow (they have their own histories).</p>
+
+<div class="ep" id="order-audit-trail-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/orders/:id/audit-trail</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The order's history, newest first: <code>{ order: { id, orderCode, patientName }, entries: [{ id, event, module,
+  action, description, createdAt, actorPersonId, actorName, actorRoleLabel, changes: [{ section, field, label, type,
+  change, oldValue, newValue }] }] }</code>. <code>change</code> = <code>ADDED</code> | <code>REMOVED</code> |
+  <code>CHANGED</code>; <code>type</code> = <code>text</code> | <code>money</code> (rupees) | <code>date</code>
+  (<code>YYYY-MM-DD</code>) | <code>datetime</code> (ISO) | <code>boolean</code> | <code>list</code>. Saves that changed
+  nothing tracked are left out. Same access as <code>GET /orders/:id</code> (no extra permission; a B2B panel session
+  only for its own panel's orders). <span class="pill">404 ORDER_NOT_FOUND</span></p>
+</div>
+
+<div class="ep" id="audits-resource-filter">
+  <div><span class="m get">GET</span><span class="path">/api/v1/audits?resourceId=</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>New optional filter on the tenant audit list: <code>resourceId</code> (max 64 chars) = the affected resource's id,
+  e.g. an order id returns that order's trail rows. Backed by the new index
+  <code>audit_logs (tenant_id, resource_id, created_at)</code>.</p>
 </div>
 
 <h2 id="order-notes">Order &amp; Technician notes <span style="font-size:13px;color:var(--muted)">(Order / Sample / Tech Notes on the Order Console and the Technician worklist)</span></h2>

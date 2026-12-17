@@ -10,6 +10,10 @@ patch {
   auth: bearer
 }
 
+params:query {
+  ~orderId: {{orderId}}
+}
+
 headers {
   Content-Type: application/json
 }
@@ -111,4 +115,12 @@ docs {
   login holds the new address (any letter case). Otherwise only the patient record
   changes and her login email stays as it was (no error). Her phone login is never
   affected by an email edit.
+
+  **Audit (`?orderId=` optional):** every edit writes one audit row with the
+  changed fields (previous → new). Create Order › Update Order sends the order
+  being edited as `orderId` (max 64 chars): when it is an order OF THIS PATIENT
+  and something changed, the row goes on that order's Audit Trail
+  (`GET /orders/:id/audit-trail`, event `PATIENT_UPDATED`, kept forever).
+  Otherwise (no / foreign `orderId`) it is the ordinary "Updated a patient" row
+  (`resource_id` = patient id). An unknown `orderId` never fails the edit.
 }

@@ -1,3 +1,4 @@
+import { OrderAuditTrailModule } from '../order-audit-trail/order-audit-trail.module';
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { AccessionModule } from '../accession/accession.module';
@@ -26,6 +27,7 @@ import { PhlebotomistCollectionService } from './phlebotomist-collection.service
     AccessionModule,
     PhlebotomistScheduleModule,
     TenantTimeZoneModule,
+    OrderAuditTrailModule,
   ],
   controllers: [PhlebotomistCollectionController],
   providers: [PhlebotomistCollectionService],

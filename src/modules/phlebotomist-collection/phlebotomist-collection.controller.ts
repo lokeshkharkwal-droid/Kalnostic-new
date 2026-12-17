@@ -1,3 +1,5 @@
+import { AuditActorCtx } from '../../common/decorators/request-audit-actor.decorator';
+import type { RequestAuditActor } from '../../common/utils/audit-actor.util';
 import { Body, Controller, Get, Param, Patch, Query } from '@nestjs/common';
 import { AuditAction, AuditModule } from '@prisma/client';
 import { PhlebotomistCollectionService } from './phlebotomist-collection.service';
@@ -91,18 +93,16 @@ export class PhlebotomistCollectionController {
   }
 
   /** Reschedule a collection (re-reserves the phlebotomist slot). */
+  // Audited by the service: an Order Audit Trail row on the collection's order
+  // (Collection Date & Time / Phlebotomist old → new) instead of a generic @Audit row.
   @Patch(':id/reschedule')
-  @Audit({
-    module: AuditModule.PHLEBOTOMIST,
-    action: AuditAction.UPDATE,
-    description: 'Rescheduled a home-visit collection',
-  })
   reschedule(
     @CurrentTenant() tenantId: string,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: RescheduleCollectionDto,
   ) {
-    return this.service.reschedule(id, tenantId, personId, dto);
+    return this.service.reschedule(id, tenantId, personId, dto, auditActor);
   }
 }

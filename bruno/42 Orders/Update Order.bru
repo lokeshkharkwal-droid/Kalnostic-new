@@ -272,4 +272,9 @@ docs {
   not re-priced). `QUOTE` is never emergency-priced. Optional body
   `emergencyPricing` behaves as on create — a mismatch with the server's
   decision is rejected with 409 `EMERGENCY_PRICING_CHANGED`.
+
+  **Order Audit Trail:** this change is recorded on the order's Audit Trail
+  (`GET /orders/:id/audit-trail`) with the user, time and every changed field's
+  previous → new value, in the same transaction as the change (one `audit_logs`
+  row, `resource_id` = order id, `metadata.trail = 'ORDER'`, kept forever).
 }

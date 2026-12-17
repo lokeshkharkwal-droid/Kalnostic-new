@@ -1,0 +1,75 @@
+meta {
+  name: Get Order Audit Trail
+  type: http
+  seq: 49
+}
+
+get {
+  url: {{baseUrl}}/orders/{{orderId}}/audit-trail
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The order's **Audit Trail** (Registration › Billings → Actions → Audit Trail):
+  every recorded change to ONE order, newest first. Read-only — there is no API
+  to edit or delete history. Same access as `GET /orders/:id` (any logged-in
+  user of the tenant; a B2B referral-panel session only for its own panel's
+  orders → 403 `REFERRAL_PANEL_ACCESS_DENIED`). No extra permission.
+
+  Response:
+  ```json
+  {
+    "order": { "id": "…", "orderCode": "ORD-00012", "patientName": "Anita Rao" },
+    "entries": [
+      {
+        "id": "…",                       // audit_logs row id
+        "event": "ORDER_UPDATED",
+        "module": "ORDER",               // ORDER | PAYMENT_DETAILS | PATIENT | PHLEBOTOMIST
+        "action": "UPDATE",
+        "description": "Updated order ORD-00012: Referred By, +1 Lab Test",
+        "createdAt": "2026-12-17T09:39:55.635Z",
+        "actorPersonId": "…",
+        "actorName": "Shivanshu rawat",  // null when the person can't be resolved
+        "actorRoleLabel": "Lab Technician",
+        "changes": [
+          { "section": "Referral Details", "field": "referredBy", "label": "Referred By",
+            "type": "text", "change": "CHANGED", "oldValue": "Dr A", "newValue": "Dr B" },
+          { "section": "Diagnostics", "field": "item:<orderItemId>", "label": "Lab Test",
+            "type": "text", "change": "ADDED", "oldValue": null, "newValue": "Urine (UR) — ₹400.00" }
+        ]
+      }
+    ]
+  }
+  ```
+
+  - `event` — `ORDER_CREATED`, `ORDER_UPDATED` (`PATCH /orders/:id` from any
+    screen: Create Order › Update Order, Appointments, Quotations, Billings),
+    `ORDER_CANCELLED`, `ORDER_REFUNDED`, `NOTE_ADDED`, `PAYMENT_ADDED` /
+    `PAYMENT_EDITED` / `PAYMENT_REVERTED` / `PAYMENT_DELETED` (`/payments`),
+    `COLLECTION_RESCHEDULED` (`PATCH /phlebotomist-collections/:id/reschedule`),
+    `PATIENT_UPDATED` (`PATCH /patients/:id?orderId=` — patient details edited
+    while updating this order).
+  - `changes[]` — one row per changed field. `section`: `Patient Details`,
+    `Referral Details`, `Order Details`, `Diagnostics`, `OPD`, `Radiology`,
+    `Payment`, `Billing`, `Notes`. `change`: `ADDED` (nothing before, e.g. a new
+    lab test / panel), `REMOVED` (nothing after, e.g. a deleted lab test /
+    panel), `CHANGED`. `type` tells the client how to show the value: `text`,
+    `money` (rupees), `date` (`YYYY-MM-DD`), `datetime` (ISO), `boolean`,
+    `list` (comma-separated). Names are frozen when the change is recorded.
+    Order lines are matched by `OrderItem.id`, so a kept line is never shown as
+    removed + re-added; edits of a kept line appear as `<name> › Price` /
+    `› Discount` / `› Outsource Center` / `› Panel Tests`.
+  - Saves that changed nothing tracked are left out.
+  - Storage: the shared `audit_logs` table (`resource_id` = order id,
+    `metadata.trail = 'ORDER'`); these rows are kept forever (the 90-day audit
+    retention purge skips them). They also show on Operations › Audit, with the
+    plain-text `metadata.previousValue` / `metadata.newValue` summaries.
+
+  404 `ORDER_NOT_FOUND` if the order is missing, soft-deleted, or owned by
+  another tenant.
+}

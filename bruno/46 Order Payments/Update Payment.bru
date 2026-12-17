@@ -43,4 +43,9 @@ docs {
   `person_id`; legacy orders with no `createdBy` stay permissive).
 
   `PAYMENT_BLOCKED_ORDER_INVOICED` (409) when the order is on a live invoice.
+
+  **Order Audit Trail:** this payment change is recorded on its order's Audit
+  Trail (`GET /orders/:id/audit-trail`, module `PAYMENT_DETAILS`): payment
+  amount / mode / Txn ref / date previous → new, plus the order's Paid / Due /
+  payment status, written in the same transaction.
 }

@@ -1,3 +1,5 @@
+import { AuditModule } from '../audit/audit.module';
+import { OrderAuditTrailModule } from '../order-audit-trail/order-audit-trail.module';
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { PtCategoryModule } from '../pt-category/pt-category.module';
@@ -36,6 +38,10 @@ import { TenantModule } from '../tenant/tenant.module';
     ConsentFormTemplateModule,
     PdfReportTemplateModule,
     TenantModule,
+    // Patient edits are audited (old → new), on the order's Audit Trail when
+    // saved from Update Order.
+    AuditModule,
+    OrderAuditTrailModule,
   ],
   controllers: [
     PatientController,
