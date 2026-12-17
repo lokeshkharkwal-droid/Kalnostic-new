@@ -22,30 +22,23 @@ body:json {
 }
 
 docs {
-  Release a Provisional Report (CR-04). Needs the permission "Release provisional report"
-  (Laboratory > Reporting) AND the access permission of the status the report is in ("Access to
-  validation pending" from Validation Pending, "Access to result done" from Result Done), because
-  the release also does that step. Without it: 403 `PERMISSION_DENIED`, nothing is written.
+  Release a Provisional Report ("Provisionally Approve", CR-04 v4.0). Needs the permission "Release provisional
+  report" (Laboratory > Reporting) AND "Access to result done", because the report is in Result Done.
+  Without it: 403 `PERMISSION_DENIED`, nothing is written.
   The test's "Allow Provisional Report" switch must be ON in Master Data: it is read from the
   Master Data test itself, so it holds for every price list and branch at once (no Sync needed).
   If the Master Data test cannot be found, the price-list entry's own copy of the switch is used.
 
-  Allowed from VALIDATION_PENDING (the report is validated on the way, so the Validate step is
-  skipped: history shows `validate` then `release_provisional`) and from RESULT_DONE. The status
-  becomes PROVISIONAL.
+  Allowed from RESULT_DONE only (CR-04 v4.0): the report is always Validated first. From VALIDATION_PENDING (or any other
+  status) the call is refused with 409 `INVALID_LAB_REPORT_TRANSITION`. History shows `release_provisional`. The status
+  becomes PROVISIONAL (shown as "Provisionally Approved").
 
   Body: `note` is mandatory (prints on the report), `nextUpdateText` is optional ("Next update
   expected" on the print).
 
-  What the release freezes depends on the status: from VALIDATION_PENDING the report is validated on the way, so its
-  print snapshots and its frozen test name / texts are written now (marked `RELEASE_PROVISIONAL`). From RESULT_DONE
-  the earlier Validate already froze them and they are KEPT unchanged (never replaced by today's Master Data); a report
-  finished before the freeze existed gets only the missing reading snapshots, and no frozen-content copy is created.
-
-  Releasing from VALIDATION_PENDING builds the released copy from today's Master Data before it freezes the report. If the
-  test name or texts, a parameter's name, group, order, code or print decision, or a reference range changed between the two
-  steps, the release is refused with 409 `PROVISIONAL_RELEASE_CONFLICT` and nothing is written (check the report and release
-  again), so the released copy can never disagree with the frozen report.
+  The earlier Validate already froze the print snapshots and the frozen test name / texts, and they are KEPT unchanged
+  (never replaced by today's Master Data); a report finished before the freeze existed gets only the missing reading
+  snapshots, and no frozen-content copy is created.
 
   Each release stores an immutable numbered version (`lab_report_versions`): the resolved header and
   content text, the printed result rows (marks, colours, units, ranges, parameter notes, Overall
@@ -57,7 +50,7 @@ docs {
 
   Staff only: a B2B Referring Panel session is refused with 403 `REFERRAL_PANEL_ACCESS_DENIED`, whatever
   permissions it holds. The permission "Release provisional report" defaults to ON only for roles whose
-  baseline already holds it and both "Access to validation pending" and "Access to result done".
+  baseline already holds it and "Access to result done" (a report is released from Result Done only, so "Access to validation pending" no longer matters).
 
   A provisional paper never carries a signature: signatory columns and approval stamps left from an
   earlier approval are not printed on it.

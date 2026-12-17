@@ -308,8 +308,8 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Update technician notes',
         'Change abnormal style',
         // CR-04 Provisional Report: who may release a test as Provisional. Its DEFAULT is
-        // derived (see DERIVED_DEFAULT_PERMISSIONS): on for holders of both
-        // "Access to validation pending" and "Access to result done".
+        // derived (see DERIVED_DEFAULT_PERMISSIONS): on for holders of
+        // "Access to result done" (a report is released from Result Done only).
         'Release provisional report',
       ],
     },
@@ -1307,15 +1307,14 @@ export const PERMISSION_CATALOG_BY_MODULE: PermissionCatalogModule[] =
  * Permissions whose DEFAULT (when nobody saved an explicit allow/deny for the user or the
  * branch role) is derived from other permissions instead of coming from the module
  * baseline. A new key is otherwise granted to everyone who holds its module; this lets
- * "Release provisional report" start ON only for people who already have BOTH
- * "Access to validation pending" and "Access to result done" (CR-04, decision B7).
+ * "Release provisional report" start ON only for people who already have "Access to result done"
+ * (CR-04 v4.0: a report is released from Result Done only, so Validation Pending access no longer matters).
  * The dependencies must sit in the same module as the key. An explicit override always wins.
  */
 export const DERIVED_DEFAULT_PERMISSIONS: Readonly<
   Record<string, readonly string[]>
 > = {
   [PERMISSION_KEYS.LAB_RELEASE_PROVISIONAL]: [
-    PERMISSION_KEYS.LAB_ACCESS_VALIDATION_PENDING,
     PERMISSION_KEYS.LAB_ACCESS_RESULT_DONE,
   ],
 };

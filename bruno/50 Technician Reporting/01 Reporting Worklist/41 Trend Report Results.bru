@@ -19,7 +19,8 @@ docs {
   errors as `trend-report/template`.
 
   History = every Approved or Published report of the SAME branch copy of the test, for the same patient,
-  at the active branch. Deleted reports, removed order items and cancelled or deleted orders are left out.
+  at the active branch. The OPENED report may also be Result Done or Provisionally Approved (CR-04 v4.0): it is shown as
+  the "This order" column, but it never becomes history for another report. Deleted reports, removed order items and cancelled or deleted orders are left out.
   The opened report is always one column. Version 1 does not mix in other branches or sent cases.
 
   Units: a result's unit is the unit saved with it; a result saved with no unit takes the unit of the range
@@ -27,7 +28,8 @@ docs {
   drawn next to results in a unit (`plotNote` DIFFERENT_UNIT). A saved range that belongs to another parameter,
   or whose lower limit is above its upper limit, is ignored (no flag, no band).
 
-  Returns `{ reportId, columns, parameters }`.
+  Returns `{ reportId, thisOrderStatus, columns, parameters }`. `thisOrderStatus` is the opened report's status
+  (`RESULT_DONE`, `PROVISIONAL`, `APPROVED` or `PUBLISHED`): the screen tags the "This order" column when it is not final.
   - `columns` (newest first): `{ reportId, isThisOrder, date, dateSource, orderCode, approvedAt }`.
     `date` is the earliest sample collection time (`dateSource` COLLECTED), else the order date (ORDER_DATE),
     ISO 8601; show it on the lab's time zone (see the template response).

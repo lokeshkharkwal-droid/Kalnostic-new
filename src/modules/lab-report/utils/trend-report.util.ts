@@ -29,14 +29,36 @@ export const TREND_HISTORY_STATUSES: readonly LabReportStatus[] = [
 ];
 
 /**
- * Whether a report in `status` may take part in the Trend Report (as the opened report or as
- * history): Approved or Published only.
+ * Whether a report in `status` may count as HISTORY in the Trend Report (an earlier result of the
+ * patient): Approved or Published only. A value that can still change never becomes history for
+ * another report.
  *
  * @param status the report's status
  * @returns true for Approved and Published
  */
 export function isTrendHistoryStatus(status: LabReportStatus): boolean {
   return TREND_HISTORY_STATUSES.includes(status);
+}
+
+/**
+ * The statuses a report may have when the user OPENS its Trend Report: the history statuses plus Result
+ * Done and Provisionally Approved (CR-04 v4.0, decision of 2026-12-16). The opened report is always shown
+ * as the "This order" column; its history is still Approved and Published only.
+ */
+export const TREND_OPENABLE_STATUSES: readonly LabReportStatus[] = [
+  LabReportStatus.RESULT_DONE,
+  LabReportStatus.PROVISIONAL,
+  ...TREND_HISTORY_STATUSES,
+];
+
+/**
+ * Whether the Trend Report may be opened from a report in `status`.
+ *
+ * @param status the report's status
+ * @returns true for Result Done, Provisionally Approved, Approved and Published
+ */
+export function isTrendOpenableStatus(status: LabReportStatus): boolean {
+  return TREND_OPENABLE_STATUSES.includes(status);
 }
 
 /**

@@ -80,6 +80,8 @@ function build(upFront: LabReportStatus, underLock: LabReportStatus) {
     requireBranch: (b: string) => b,
     requireReport: jest.fn().mockResolvedValue({ status: upFront }),
     requireAtLeastOneResultValue: jest.fn().mockResolvedValue(undefined),
+    // The stale-group check has its own spec (lab-report.stale-groups.spec.ts); this one is about the status under the lock.
+    assertNoStaleGroupSelection: jest.fn().mockResolvedValue(undefined),
     lockReportForWrite: jest.fn().mockResolvedValue(undefined),
     clearReportFreeze: jest.fn().mockResolvedValue(undefined),
     endLiveVersion: jest.fn().mockResolvedValue(undefined),

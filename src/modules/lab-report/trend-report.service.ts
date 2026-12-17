@@ -34,7 +34,7 @@ import {
   buildTrendBand,
   compareTrendColumns,
   decideTrendPoint,
-  isTrendHistoryStatus,
+  isTrendOpenableStatus,
   pickColumnDate,
   rangeDiffersFromThisOrder,
   toTrendRange,
@@ -96,7 +96,7 @@ export class TrendReportService {
    * @returns the parameter rows in Master Data order
    * @throws ActiveBranchRequiredException when there is no active branch
    * @throws LabReportNotFoundException when the report is not visible here
-   * @throws TrendReportNotAvailableException when the report is not Approved or Published
+   * @throws TrendReportNotAvailableException when the report is not Result Done, Provisionally Approved, Approved or Published
    * @throws TrendReportNoTestException when the report has no catalogue test
    */
   async getTemplate(
@@ -161,7 +161,7 @@ export class TrendReportService {
    * @returns the columns and, per parameter, its band and cells
    * @throws ActiveBranchRequiredException when there is no active branch
    * @throws LabReportNotFoundException when the report is not visible here
-   * @throws TrendReportNotAvailableException when the report is not Approved or Published
+   * @throws TrendReportNotAvailableException when the report is not Result Done, Provisionally Approved, Approved or Published
    * @throws TrendReportNoTestException when the report has no catalogue test
    */
   async getResults(
@@ -319,6 +319,8 @@ export class TrendReportService {
 
     return {
       reportId: opened.id,
+      // So the screen can tag the "This order" column when it is not final (Result Done / Provisionally Approved).
+      thisOrderStatus: opened.status,
       columns: columns.map(toColumn),
       parameters: resultParameters,
     };
@@ -370,7 +372,7 @@ export class TrendReportService {
     if (panelId && report.orderItem.order.referralPanelId !== panelId) {
       throw new LabReportNotFoundException(reportId);
     }
-    if (!isTrendHistoryStatus(report.status)) {
+    if (!isTrendOpenableStatus(report.status)) {
       throw new TrendReportNotAvailableException(report.id, report.status);
     }
     if (!report.labTestId) throw new TrendReportNoTestException(report.id);
