@@ -336,6 +336,10 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
       permissions: ['Import sync all lists'],
     },
     {
+      label: 'Lab Panel List',
+      permissions: ['Import sync all lists'],
+    },
+    {
       label: 'Master Data',
       permissions: [
         'Add test',
@@ -502,6 +506,7 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Clone list',
         'Rename list',
         'Import master data into panel list',
+        'Import sync all lists',
       ],
     },
     {
@@ -1046,6 +1051,8 @@ export const PERMISSION_KEYS = {
   BR_LPL_DELETE: 'branch_admin:lab_panel_list__delete_panel_list',
   BR_LPL_CLONE: 'branch_admin:lab_panel_list__clone_list',
   BR_LPL_RENAME: 'branch_admin:lab_panel_list__rename_list',
+  BR_LPL_IMPORT_SYNC_ALL:
+    'branch_admin:lab_panel_list__import_sync_all_lists',
 
   // Branch Master Data — Tenant→Branch import (the "Import Master Data" sync
   // touches both tests + panels atomically; the route is guarded with assertAny
