@@ -1041,7 +1041,7 @@ export class LabPanelService {
   }
 
   /** The single atomic transaction behind `syncTenantToBranch`. */
-  private runTenantToBranchSync(
+  private async runTenantToBranchSync(
     tenantId: string,
     branchId: string,
     actorId: string | null,
@@ -1050,7 +1050,10 @@ export class LabPanelService {
     options: MasterDataSyncOptions,
     { onProgress, beforeCommit }: MasterDataSyncHooks,
   ): Promise<MasterDataSyncResult> {
-    return this.prisma.withTenant(
+    let listRefreshes: Awaited<
+      ReturnType<LabTestService['syncTestsIntoBranch']>
+    >['listRefreshes'] = [];
+    const result = await this.prisma.withTenant(
       tenantId,
       async (tx) => {
         // Serialise imports per branch (double-click, two admins): a second
@@ -1069,6 +1072,7 @@ export class LabPanelService {
           options,
           onProgress,
         );
+        listRefreshes = t.listRefreshes;
         await onProgress?.({ type: 'phase', phase: 'PANELS' });
         const p = await this.syncPanelsIntoBranch(
           tx,
@@ -1116,6 +1120,13 @@ export class LabPanelService {
       // Note DATABASE_URL's `pool_timeout=20` still caps the connection wait.
       { timeout: MASTER_DATA_SYNC_TX_TIMEOUT_MS, maxWait: 30_000 },
     );
+    // Committed: carry the overwritten tests on into the branch's Lab Test List
+    // copies (name/code/etc.), as the Business Admin edit propagation does.
+    await this.labTestService.refreshBranchListCopies(
+      { tenantId, branchId, branchMasterDataId, actorId },
+      listRefreshes,
+    );
+    return result;
   }
 
   /**
