@@ -3514,7 +3514,11 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <div><span class="m patch">PATCH</span><span class="path">/api/v1/lab-reports/:id/results</span></div>
   <div class="tags"><span class="tag biz">business JWT</span></div>
   <p>Save a report's observed values. Body <code>{ "values": [ { resultParamId, observed1?, observed2?, unit?, methodology?,
-  referenceRangeId?, referenceDisplay?, flagOption?, highlightLogic? } ], "definitionFingerprint"? }</code>.</p>
+  referenceRangeId?, referenceDisplay?, flagOption?, highlightLogic? } ], "definitionFingerprint"?, "unprintedGroups"? }</code>.</p>
+  <p><b>Group tick box</b> (CR-04 v4.0). <code>unprintedGroups</code> (optional list of group names) is the whole choice of the groups the technician <i>unticked</i>: they
+  keep their values but are left off every printed copy, provisional and final; a ticked group with no value prints nothing either; a parameter with no group always prints.
+  <code>untickGroups</code> / <code>tickGroups</code> (optional lists of names, same limits) are the groups this screen unticked / ticked again since it loaded: they are applied to the choice stored at the moment of the save, under the report lock, so a colleague's change is not reverted (the web screen sends only these; <code>unprintedGroups</code> still replaces the whole choice for older clients). An empty list ticks every group again; omitted = unchanged; at most 200 names of at most 255 characters; a value that is not a list is <span class="pill">400</span> and changes nothing. The report returns <code>unprintedGroups</code> and <code>staleUnprintedGroups</code> (the unticked names that match no group of the test any more because the group was renamed or removed in Master Data: they hide nothing, so Submit, Validate and Update Results refuse with <span class="pill">409 LAB_REPORT_STALE_GROUP_SELECTION</span> until they are dropped; Update Results also refuses a reading whose group was renamed since the release: <span class="pill">409 LAB_REPORT_GROUP_RENAMED_SINCE_RELEASE</span>). Save and Submit need a value in a group that prints
+  (a file still counts): <span class="pill">422 LAB_REPORT_NO_VALUE_IN_PRINTED_GROUP</span>. Re-run and return reset the ticks; Edit Report, Reject and Error Reported keep them.</p>
   <p><b>Stale screen guard.</b> <code>definitionFingerprint</code> (optional, max 64) is the value <code>GET /lab-reports/:id</code>
   returned when the screen loaded: a hash of the test's live parameters (id, parameter code, parameter type, result type, formula,
   decimal places). If the definition changed since, the save is <span class="pill">409 LAB_REPORT_DEFINITION_CHANGED</span> and
@@ -3559,10 +3563,9 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   from Provisional, Error Reported, Re-run and a return for repeat clear the copy; the next validate freezes that day's content.
   Each reading's print snapshot (still version 1) now also records <code>src</code> (<code>VALIDATE</code> or
   <code>RELEASE_PROVISIONAL</code>), <code>at</code> (time), and the parameter's <code>code</code> and <code>ptype</code>; older
-  snapshots simply lack them and older application versions ignore them. <b>Provisional release</b>: from Validation Pending it
-  freezes the report now; from Result Done it <b>keeps</b> what the Validate froze (it no longer re-freezes from today's Master Data).
-  A release from Validation Pending builds the released copy from today's Master Data before it freezes: if the test name or texts,
-  a parameter's name, group, order, code or print decision, or a reference range changed in between, the release is refused with
+  snapshots simply lack them and older application versions ignore them. <b>Provisional release</b> (CR-04 v4.0: from Result Done only) <b>keeps</b> what the Validate froze (it never re-freezes from today's Master Data).
+  A report in Validation Pending can no longer be released: it must be Validated first (<span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span>).
+  A report that changed between the moment the released copy was built and the moment it is stored is refused with
   <span class="pill">409 PROVISIONAL_RELEASE_CONFLICT</span> and nothing is written.</p>
   <p><b>Signatories are frozen at Approve.</b> <code>POST /lab-reports/:id/approve</code> copies what the printed signature block and
   the <code>{report_approved_by_*}</code> tags show (name, designation, registration number, qualification, certifications and the
@@ -3616,19 +3619,19 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Release provisional report + the access permission of the report's current status</span></div>
   <p>Release a <b>Provisional Report</b> (CR-04): an early, clearly marked copy of the result while parts of the test are still awaited.
   Body <code>{ "note": string (required, max 2000), "nextUpdateText"?: string (max 200) }</code>. Allowed from
-  <code>VALIDATION_PENDING</code> (the report is validated on the way: history shows <code>validate</code> then
-  <code>release_provisional</code>) and from <code>RESULT_DONE</code>; the status becomes <code>PROVISIONAL</code>.
+  <code>RESULT_DONE</code> only (CR-04 v4.0; the report is always Validated first; from any other status the call is refused with <span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span>);
+  the status becomes <code>PROVISIONAL</code> and the history shows <code>release_provisional</code>.
   The test's <b>Allow Provisional Report</b> switch (<code>allowProvisionalReport</code>, Master Data, default off) must be on; it is read from
   the Master Data test itself (the price-list copy is only a fallback when that test cannot be found), so it holds for every price list and
   branch at once, with no Sync step. A panel report with no member test never qualifies. Releasing also does the step of the status the report is
-  in, so the caller needs the matching access permission as well: "Access to validation pending" from Validation Pending, "Access to result done"
-  from Result Done (<span class="pill">403 PERMISSION_DENIED</span> otherwise, nothing written). A provisional paper never carries a signature.</p>
+  in, so the caller needs the matching access permission as well: "Access to result done"
+  (<span class="pill">403 PERMISSION_DENIED</span> otherwise, nothing written). A provisional paper never carries a signature.</p>
   <p>Each release stores an immutable numbered version (<code>lab_report_versions</code>): the resolved header and content text, the
   printed result rows (marks, colours, units, ranges, parameter notes, Overall Result) with <code>Result awaited</code> for blank or
   missing parameters. A new release replaces the previous copy (marked <code>REPLACED</code>). Returns the report plus
   <code>version: { id, versionNo }</code>. Errors: <span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span>,
   <span class="pill">409 PROVISIONAL_RELEASE_CONFLICT</span> (the report was saved or submitted again while the copy was built),
-  <span class="pill">422 LAB_REPORT_NOTES_REQUIRED</span>, <span class="pill">422 PROVISIONAL_REPORT_NOT_ALLOWED</span>, <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span> (a B2B Referring Panel session is always refused). The release permission defaults to ON only for roles whose baseline already holds it and that hold both "Access to validation pending" and "Access to result done".</p>
+  <span class="pill">422 LAB_REPORT_NOTES_REQUIRED</span>, <span class="pill">422 PROVISIONAL_REPORT_NOT_ALLOWED</span>, <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span> (a B2B Referring Panel session is always refused). The release permission defaults to ON only for roles whose baseline already holds it and that hold "Access to result done" (a report is released from Result Done only, so "Access to validation pending" does not matter).</p>
   <p><b>What happens next.</b> Registration and B2B print only the last released version (marked: red "PROVISIONAL, NOT FINAL" box with
   the status line, "Next update expected", the note; page-wide banner, watermark and disclaimer when the document has no final test), never
   the working copy; patients never see it (the public and patient-portal pages show Provisional as Result Done / not published). Edit Report
@@ -3636,6 +3639,41 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <code>SUPERSEDED_BY_FINAL</code> and the final print says "This final report supersedes provisional report(s) issued on …". Reject
   (Validation Pending or Provisional) marks it <code>REJECTED</code>; Re-Run marks it <code>WITHDRAWN_RERUN</code>. A live released copy
   still blocks order cancel, return to sender and test removal, and counts as done in the order status.</p>
+  <p><b>Print template tags.</b> <code>{report_status}</code> prints the report's raw status key (<code>PENDING</code>, <code>PARTIAL_PENDING</code>, <code>SAVED</code>,
+  <code>VALIDATION_PENDING</code>, <code>RESULT_DONE</code>, <code>PROVISIONAL</code>, <code>APPROVED</code>, <code>PUBLISHED</code>, <code>ERROR_REPORTED</code>, <code>RESULT_REJECTED</code>), so a template can compare it.
+  <code>{report_status_label}</code> prints the same status in the screen's wording (<code>Pending</code>, <code>Partial Pending</code>, <code>Saved</code>, <code>Validation Pending</code>, <code>Result Done</code>,
+  <code>Provisionally Approved</code>, <code>Approved</code>, <code>Published</code>, <code>Error Reported</code>, <code>Result Rejected</code>). <code>{is_provisional}</code> is always present: <code>Yes</code> when the test prints as a provisional copy, empty otherwise
+  (so <code>{{#if is_provisional}}…{{/if}}</code> works and a plain <code>{is_provisional}</code> never prints literally). In a Lab All Reports template use them per test: <code>{report_status}</code>, <code>{report_status_label}</code> and
+  <code>{is_provisional}</code> inside <code>{{#each reports}}</code>, or <code>$report->report_status</code> / <code>$report->report_status_label</code> / <code>$report->is_provisional</code> (Latte); in a single-test Latte template
+  <code>$test->report_status</code> / <code>$test->report_status_label</code> / <code>$test->is_provisional</code> (a real boolean), or the flat tokens.</p>
+</div>
+
+<div class="ep" id="lr-clear-group-results">
+  <div><span class="m post">POST</span><span class="path">/api/v1/lab-reports/:id/clear-group-results</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Enter result</span></div>
+  <p><b>Clear Results</b> (CR-04 v4.0): body <code>{ "groupName" }</code>. Empties every value of one result group (typed, default, analyzer and calculated), only while the report is
+  Pending, Partial Pending or Saved (<span class="pill">409 LAB_REPORT_RESULTS_NOT_EDITABLE</span> otherwise). Each parameter of the group ends with an explicit empty reading, so a default value does not
+  come back; a calculated value is worked out again by the next save while its inputs have values; the group's Notes and Overall Results and its tick are not changed.
+  <b>Audit Trail</b>: action <code>RESULTS_CLEARED</code>, one line per value that held something (old value to empty). Returns the report.
+  <span class="pill">422 LAB_REPORT_GROUP_NOT_FOUND</span> for a name the test does not have.</p>
+</div>
+
+<div class="ep" id="lr-update-results">
+  <div><span class="m post">POST</span><span class="path">/api/v1/lab-reports/:id/update-results</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Release provisional report + Access to provisional</span></div>
+  <p><b>Update Results</b> (CR-04 v4.0): correct a <b>Provisionally Approved</b> report in place. The status and the version number stay, <b>no new version</b> is
+  released, and there is no Submit or Validate step; Registration, B2B and the Order Console print the corrected copy at once. Body: <code>values</code> exactly as
+  <code>PATCH /lab-reports/:id/results</code> (the rows that changed; includes the Default / Highlight / Not Highlight choice; may be empty when a group tick, a note or an Overall Result is sent; a request with nothing at all to change is 422 <code>LAB_REPORT_NOTHING_TO_CHANGE</code>), plus optional
+  <code>parameterNotes: [{ resultParamId, content }]</code> and <code>overallResults: [{ resultParamId, content }]</code> (only the changed ones need to be sent; an
+  Overall Result is ignored when the branch setting makes it read-only). A Highlight style other than the parameter's own needs "Change abnormal style".</p>
+  <p>One transaction under the report's row lock writes the values, the re-derived calculated values, the Notes and Overall Results, the Audit Trail and a new frozen
+  print look <i>only for the readings that changed</i>; the current released copy is then rebuilt from the saved report and replaced in place, and the version records
+  <code>correctedAt</code> / <code>correctedByName</code> (also returned by the version list and detail). <b>Audit Trail</b>: action <code>PROVISIONAL_VERSION_UPDATED</code>,
+  one line per corrected parameter with the old and new value, one per changed Highlight choice, one per changed Note or Overall Result (user and time are the entry's
+  own). These lines are the only record of what the report said before; the earlier paper cannot be reprinted. Returns the report.
+  Errors: <span class="pill">409 LAB_REPORT_UPDATE_RESULTS_NOT_ALLOWED</span> (not Provisionally Approved, nothing written), <span class="pill">409 PROVISIONAL_UPDATE_CONFLICT</span>
+  (changed while the copy was replaced; the values are saved, press Update again), <span class="pill">409 LAB_REPORT_DEFINITION_CHANGED</span>,
+  <span class="pill">409 LAB_REPORT_VALUE_CHANGED</span>, <span class="pill">403 PERMISSION_DENIED</span>, <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>.</p>
 </div>
 
 <div class="ep" id="lr-versions">
@@ -3644,6 +3682,18 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <p>The released Provisional versions of a report, newest first: <code>{ id, versionNo, note, nextUpdateText, releasedById,
   releasedByName, releasedAt, endState, endedAt, endNote, isCurrent }[]</code>. <code>endState</code> is null for the current copy, else
   <code>REPLACED</code>, <code>SUPERSEDED_BY_FINAL</code>, <code>WITHDRAWN_RERUN</code> or <code>REJECTED</code>. Staff only: B2B sessions get <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>.</p>
+</div>
+
+<div class="ep" id="lr-version-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/lab-reports/:id/versions/:versionNo</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span><span class="tag">permission: Access to provisional</span></div>
+  <p>One released version with its frozen data, for the version view on screen: the same fields as a row of <code>GET /lab-reports/:id/versions</code> plus
+  <code>view: { variables, results[] } | null</code>. <code>variables</code> are the header and content values as released (<code>patient_name</code>, <code>patient_age</code>,
+  <code>patient_gender</code>, <code>test_name</code>, <code>order_date_time</code>, <code>useful_for</code>, <code>interpretation</code>, <code>limitations</code>, <code>remarks</code>,
+  <code>references</code>, ...). Each result is <code>{ parameterName, groupName, observed1, observed2, unit, methodology, referenceDisplay, resultNote, overallResult,
+  isObserved1Abnormal, isObserved2Abnormal }</code>; <code>observed1/observed2</code>, <code>resultNote</code> and <code>overallResult</code> are HTML (sanitise before showing). A blank reading is
+  <code>Result awaited</code>. Read from the version's snapshot only, never from the live report. <code>view</code> is null when the stored snapshot cannot be read.
+  Staff only: B2B sessions get <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span>. <span class="pill">404 LAB_REPORT_VERSION_NOT_FOUND</span> for an unknown number (also 0, negative, above 2147483647); 400 for a non-integer.</p>
 </div>
 
 <div class="ep" id="lr-version-print">

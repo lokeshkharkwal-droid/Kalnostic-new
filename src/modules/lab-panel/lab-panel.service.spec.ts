@@ -311,7 +311,10 @@ describe('LabPanelService.syncPanelsIntoBranch', () => {
  */
 describe('LabPanelService.syncTenantToBranch', () => {
   let txMock: { $executeRaw: jest.Mock };
-  let labTestServiceMock: { syncTestsIntoBranch: jest.Mock };
+  let labTestServiceMock: {
+    syncTestsIntoBranch: jest.Mock;
+    refreshBranchListCopies: jest.Mock;
+  };
   let service: LabPanelService;
 
   beforeEach(() => {
@@ -332,7 +335,9 @@ describe('LabPanelService.syncTenantToBranch', () => {
         created: 0,
         updated: 0,
         deleted: 0,
+        listRefreshes: [],
       }),
+      refreshBranchListCopies: jest.fn().mockResolvedValue(0),
     };
     service = new LabPanelService(
       prismaMock as unknown as PrismaService,

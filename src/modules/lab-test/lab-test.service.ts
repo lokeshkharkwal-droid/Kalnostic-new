@@ -387,6 +387,27 @@ export type BranchListRefresher = (params: {
   actorId: string | null;
 }) => Promise<number>;
 
+/**
+ * The new `testDisplayName` for an update that renames a test whose display name
+ * was only a mirror of its name; `undefined` = leave the display name as sent.
+ */
+export function mirroredDisplayName(
+  existing: { testName: string; testDisplayName: string | null },
+  dto: { testName?: string; testDisplayName?: string },
+): string | undefined {
+  const norm = (v: string | null | undefined) => (v ?? '').trim().toLowerCase();
+  if (dto.testName === undefined || norm(dto.testName) === norm(existing.testName)) {
+    return undefined; // not a rename
+  }
+  if (norm(existing.testDisplayName) !== norm(existing.testName)) {
+    return undefined; // customised (or empty → falls back to the name anyway)
+  }
+  if (dto.testDisplayName !== undefined && norm(dto.testDisplayName) !== norm(existing.testDisplayName)) {
+    return undefined; // the editor explicitly changed it
+  }
+  return dto.testName.trim();
+}
+
 @Injectable()
 export class LabTestService {
   private readonly logger = new Logger(LabTestService.name);
@@ -1503,6 +1524,14 @@ export class LabTestService {
     const ageRestriction = resolveAgeRestriction(dto, existing);
 
     const { samples, resultParams, ...scalars } = dto;
+    // A display name that merely mirrored the test name must follow a rename —
+    // otherwise every screen that prefers `testDisplayName` (Lab Test List,
+    // reports) keeps showing the OLD name while Master Data shows the new one.
+    // The editor re-sends the stored display name on every save, so "not
+    // explicitly changed" = absent or equal to the stored value. A customised
+    // display name (differs from the old test name) is never touched.
+    const nextDisplay = mirroredDisplayName(existing, dto);
+    if (nextDisplay !== undefined) scalars.testDisplayName = nextDisplay;
     const now = new Date();
     try {
       await this.prisma.withTenant(tenantId, async (tx) => {
@@ -1749,6 +1778,12 @@ export class LabTestService {
     created: number;
     updated: number;
     deleted: number;
+    /**
+     * Branch Master Data tests overwritten by this sync, with their pre-update
+     * state. The caller MUST pass these to {@link refreshBranchListCopies} AFTER
+     * its transaction commits, so the Lab Test List copies (name, code, …) follow.
+     */
+    listRefreshes: { branchTestId: string; prevCopy: LabTest }[];
   }> {
     const {
       tenantId,
@@ -1879,6 +1914,7 @@ export class LabTestService {
     }[] = [];
     let created = 0;
     let updated = 0;
+    const listRefreshes: { branchTestId: string; prevCopy: LabTest }[] = [];
     const toCreate: LabTest[] = [];
     // Progress is reported per batch of tests processed (updated or cloned);
     // everything stays inside the caller's transaction.
@@ -1933,6 +1969,7 @@ export class LabTestService {
           testIdMap.set(src.id, target.id);
           continue;
         }
+        listRefreshes.push({ branchTestId: target.id, prevCopy: target });
         tatChanges.push({
           branchTestId: target.id,
           prev: pickTat(target),
@@ -2015,7 +2052,40 @@ export class LabTestService {
       await onProgress?.({ type: 'tests-processed', processed });
     }
 
-    return { testIdMap, created, updated, deleted };
+    return { testIdMap, created, updated, deleted, listRefreshes };
+  }
+
+  /**
+   * Carry Branch Master Data tests that a Tenant→Branch "Import Master Data"
+   * sync just overwrote on into the branch's Lab Test List copies (every list),
+   * via the registered refresher — the same step the Business Admin edit
+   * propagation runs. Without it the import only moved TAT, leaving a renamed /
+   * re-coded test stale in the Lab Test List. Call AFTER the sync transaction
+   * commits (the refresher reads and writes in its own transactions). Failures
+   * are isolated per test and logged; they never fail the import.
+   * @returns how many list rows were updated
+   */
+  async refreshBranchListCopies(
+    params: {
+      tenantId: string;
+      branchId: string;
+      branchMasterDataId: string;
+      actorId: string | null;
+    },
+    refreshes: { branchTestId: string; prevCopy: LabTest }[],
+  ): Promise<number> {
+    if (!this.branchListRefresher) return 0;
+    let total = 0;
+    for (const r of refreshes) {
+      try {
+        total += await this.branchListRefresher({ ...params, ...r });
+      } catch (e) {
+        this.logger.error(
+          `Lab Test List refresh failed for branch ${params.branchId}, test ${r.branchTestId}: ${(e as Error).message}`,
+        );
+      }
+    }
+    return total;
   }
 
   /**

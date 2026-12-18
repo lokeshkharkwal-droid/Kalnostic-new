@@ -71,6 +71,8 @@ docs {
   refused 422) and it is not a live parameter. Only parameters of this report's own test with a saved result on this report
   are added.
 
+  `staleUnprintedGroups` (string[]): the part of `unprintedGroups` that matches no group this report prints under (renamed or removed in
+  Master Data after it was unticked); empty when every tick still matches. Submit, Validate and Update Results refuse while it is not empty.
   `definitionFingerprint` (string): a hash of the test's LIVE parameters (id, parameter code, parameter type, result type,
   formula, decimal places; removed parameters are not part of it). Send it back as `definitionFingerprint` on
   `PATCH /lab-reports/:id/results` so a definition change while the screen was open is refused (409

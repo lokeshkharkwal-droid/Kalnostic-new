@@ -259,6 +259,13 @@ export type LabReportDetailApiResponse = LabReportWorklistRow &
     frozenTestName: string | null;
     /** Which Notes sections print, and whether the technician may choose. */
     notesPrint: LabReportNotesPrint;
+    /** CR-04 v4.0 group tick box: the result groups left unticked (kept, but not printed). Empty = every group is ticked. */
+    unprintedGroups: string[];
+    /**
+     * The part of `unprintedGroups` that matches none of the group names this report prints under (a group renamed or removed in
+     * Master Data after it was unticked). Such a tick hides nothing; Submit, Validate and Update Results refuse until it is dropped.
+     */
+    staleUnprintedGroups: string[];
     overallResults: LabReportOverallResult[];
     parameterNotes: LabReportParameterNote[];
     /** Fingerprint of the test's LIVE parameter definition (W8). The screen sends it back on Save. */
@@ -792,10 +799,11 @@ export const LAB_REPORT_ALLOWED_FROM = {
   resubmit: ['RESULT_REJECTED', 'ERROR_REPORTED'],
   // PROVISIONAL included (CR-04, doc section 14): Approve from Provisional makes the FINAL report.
   approve: ['RESULT_DONE', 'PROVISIONAL'],
-  // CR-04 "Provisional Report": release as a numbered provisional version. Only after Submit
-  // (Validation Pending) or from Result Done; never from Saved / Pending / Partial Pending (doc
-  // section 14). A report already Provisional releases a new update via Edit Report, not here.
-  provisional: ['VALIDATION_PENDING', 'RESULT_DONE'],
+  // CR-04 "Provisionally Approved": release as a numbered provisional version. From Result Done ONLY
+  // (v4.0 section 2 and server rules; decision of 2026-12-16 reverses the earlier release from Validation
+  // Pending): the report is always Validated first. Never from Saved / Pending / Partial Pending /
+  // Validation Pending. A report already Provisional releases a new update via Edit Report, not here.
+  provisional: ['RESULT_DONE'],
   publish: ['APPROVED'],
   errorReported: ['APPROVED', 'PUBLISHED'],
   // Re-Run (manager's rule, 2026-11): only once there is a result to redo that is not signed off —
