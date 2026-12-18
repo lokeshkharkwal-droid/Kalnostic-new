@@ -70,4 +70,30 @@ describe('AccessionSettingsController — permissions control access, not the se
     ).resolves.toBe(effective);
     expect(service.getForBranch).toHaveBeenCalledWith('t1', 'b1');
   });
+
+  it('the tenant-wide sample-lists read declares no permission (login-only)', () => {
+    expect(required('getSampleLists')).toBeUndefined();
+    expect(
+      Reflect.getMetadata(
+        BUSINESS_ANY_PERMISSIONS_KEY,
+        handler('getSampleLists'),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('returns the combined sample lists for the JWT tenant only (no branch needed)', async () => {
+    const lists = {
+      MasterData_SampleNames: ['Serum-Gel'],
+      MasterData_SampleTypes: ['Serum'],
+    };
+    const service = {
+      getTenantSampleLists: jest.fn().mockResolvedValue(lists),
+    };
+    const controller = new AccessionSettingsController(
+      service as unknown as AccessionSettingsService,
+    );
+
+    await expect(controller.getSampleLists('t1')).resolves.toBe(lists);
+    expect(service.getTenantSampleLists).toHaveBeenCalledWith('t1');
+  });
 });
