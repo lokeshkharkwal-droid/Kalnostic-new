@@ -100,7 +100,9 @@ docs {
     (parameterName, method, gender, ageFrom, ageFromUnit, ageTo, ageToUnit, displayValue, flag).
   - `NOTES` — usefulFor, interpretationOfResults, limitations, remarks, references.
   - `VERSION_CONTROL` — testName + currentVersion/effectiveFrom/modifiedBy
-    (the open entry, else the highest) + the full `versionHistory`.
+    (the open entry, else the highest) + the full `versionHistory`. `modifiedBy`
+    (and each entry's `modifiedBy`/`approvedBy`) is the person's display name
+    (stored `Person.id` resolved server-side), or null when unknown — never the id.
   - `OVERVIEW` — testName, testCode, departmentName, maxValue (= priceMaximum),
     tatMaxValue/Unit, samplesCount, parametersCount, isActive.
   

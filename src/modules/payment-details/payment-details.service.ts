@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
+  AuditModule,
   OrderStatus,
   PaymentEntryType,
   PaymentMode,
@@ -15,6 +16,10 @@ import { roundToTwoDecimalPlaces } from '../../common/utils';
 import { assertQuoteTakesNoNewMoney } from '../order/utils/quote-payment';
 import { computeEffectivePaid } from '../order/entities/order.entity';
 import { recomputePaymentStatusInTx } from './utils/recompute-payment-status.util';
+import { paymentAuditChanges } from './utils/payment-audit.util';
+import { OrderAuditTrailService } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditActorInput } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditEvent } from '../order-audit-trail/entities/order-audit-trail.entity';
 import { RegistrationSettingsService } from '../registration-settings/registration-settings.service';
 import { PermissionCheckService } from '../permissions/services/permission-check.service';
 import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
@@ -64,7 +69,65 @@ export class PaymentDetailsService {
     private readonly registrationSettingsService: RegistrationSettingsService,
     private readonly permissionCheck: PermissionCheckService,
     private readonly eventEmitter: EventEmitter2,
+    // Order Audit Trail. Optional so positional unit specs need no change (no
+    // trail row is written without it).
+    private readonly orderAuditTrail?: OrderAuditTrailService,
   ) {}
+
+  /**
+   * Lock the payment's order and take its Order Audit Trail snapshot, at the start
+   * of a payment write's transaction (null when the trail is not wired).
+   */
+  private async auditBefore(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+  ) {
+    if (!this.orderAuditTrail) return null;
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${tenantId} FOR UPDATE`;
+    return this.orderAuditTrail.snapshot(tx, tenantId, orderId);
+  }
+
+  /**
+   * Write the Order Audit Trail row of a payment write (payment fields old → new,
+   * plus the order's Paid / Due / status change), inside its transaction.
+   */
+  private async recordPaymentAudit(
+    tx: Prisma.TransactionClient,
+    input: {
+      tenantId: string;
+      orderId: string;
+      actor: OrderAuditActorInput | null | undefined;
+      before: Awaited<ReturnType<PaymentDetailsService['auditBefore']>>;
+      event: OrderAuditEvent;
+      paymentBefore: PaymentDetailsEntity | null;
+      paymentAfter: PaymentDetailsEntity | null;
+      reason?: string | null;
+    },
+  ): Promise<void> {
+    if (!this.orderAuditTrail || !input.before) return;
+    const extra = paymentAuditChanges(input.paymentBefore, input.paymentAfter);
+    if (input.reason?.trim()) {
+      extra.push({
+        section: 'Payment',
+        field: 'payment.revertReason',
+        label: 'Revert Reason',
+        type: 'text',
+        change: 'ADDED',
+        oldValue: null,
+        newValue: input.reason.trim(),
+      });
+    }
+    await this.orderAuditTrail.recordDiffInTx(tx, {
+      tenantId: input.tenantId,
+      actor: input.actor,
+      orderId: input.orderId,
+      before: input.before,
+      event: input.event,
+      module: AuditModule.PAYMENT_DETAILS,
+      extraChanges: extra,
+    });
+  }
 
   /**
    * Enforce the branch's `BillingMenu_AllowCollectionOfAmountByOtherUser` gate:
@@ -134,6 +197,7 @@ export class PaymentDetailsService {
     personId: string | null,
     dto: CreatePaymentDetailsDto,
     actor?: { branchId: string | null; profileKey: string | null },
+    auditActor?: OrderAuditActorInput,
   ): Promise<PaymentDetailsEntity> {
     const order = await this.prisma.order.findFirst({
       where: { id: dto.orderId, tenantId, deletedAt: null },
@@ -171,6 +235,7 @@ export class PaymentDetailsService {
     }
     const { paymentDate, ...rest } = dto;
     const result = await this.prisma.withTenant(tenantId, async (tx) => {
+      const auditBefore = await this.auditBefore(tx, tenantId, dto.orderId);
       const pending = await this.computePendingBalance(
         tx,
         tenantId,
@@ -198,7 +263,17 @@ export class PaymentDetailsService {
         },
       });
       await this.recomputePaymentStatus(tx, tenantId, dto.orderId);
-      return mapPaymentDetails(row);
+      const created = mapPaymentDetails(row);
+      await this.recordPaymentAudit(tx, {
+        tenantId,
+        orderId: dto.orderId,
+        actor: auditActor ?? { personId, branchId: order.branchId },
+        before: auditBefore,
+        event: 'PAYMENT_ADDED',
+        paymentBefore: null,
+        paymentAfter: created,
+      });
+      return created;
     });
     // Fire-and-forget: acknowledge the payment to the patient (email + in-app).
     // Handled by ClinicalEventListener; never blocks payment recording.
@@ -409,6 +484,7 @@ export class PaymentDetailsService {
     tenantId: string,
     personId: string | null,
     dto: UpdatePaymentDetailsDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<PaymentDetailsEntity> {
     const existing = await this.findById(id, tenantId);
     await this.assertOrderNotInvoiced(tenantId, existing.orderId, 'update');
@@ -427,6 +503,11 @@ export class PaymentDetailsService {
     }
     const { paymentDate, ...rest } = dto;
     return this.prisma.withTenant(tenantId, async (tx) => {
+      const auditBefore = await this.auditBefore(
+        tx,
+        tenantId,
+        existing.orderId,
+      );
       const row = await tx.paymentDetails.update({
         where: { id },
         data: {
@@ -435,7 +516,17 @@ export class PaymentDetailsService {
         },
       });
       await this.recomputePaymentStatus(tx, tenantId, existing.orderId);
-      return mapPaymentDetails(row);
+      const updated = mapPaymentDetails(row);
+      await this.recordPaymentAudit(tx, {
+        tenantId,
+        orderId: existing.orderId,
+        actor: auditActor ?? { personId, branchId: existing.branchId },
+        before: auditBefore,
+        event: 'PAYMENT_EDITED',
+        paymentBefore: existing,
+        paymentAfter: updated,
+      });
+      return updated;
     });
   }
 
@@ -450,16 +541,31 @@ export class PaymentDetailsService {
     id: string,
     tenantId: string,
     personId: string | null,
+    auditActor?: OrderAuditActorInput,
   ): Promise<PaymentDetailsEntity> {
     const existing = await this.findById(id, tenantId);
     await this.assertOrderNotInvoiced(tenantId, existing.orderId, 'delete');
     await this.assertCanCollectForOrder(tenantId, existing.orderId, personId);
     return this.prisma.withTenant(tenantId, async (tx) => {
+      const auditBefore = await this.auditBefore(
+        tx,
+        tenantId,
+        existing.orderId,
+      );
       const row = await tx.paymentDetails.update({
         where: { id },
         data: { deletedAt: new Date() },
       });
       await this.recomputePaymentStatus(tx, tenantId, existing.orderId);
+      await this.recordPaymentAudit(tx, {
+        tenantId,
+        orderId: existing.orderId,
+        actor: auditActor ?? { personId, branchId: existing.branchId },
+        before: auditBefore,
+        event: 'PAYMENT_DELETED',
+        paymentBefore: existing,
+        paymentAfter: null,
+      });
       return mapPaymentDetails(row);
     });
   }
@@ -496,6 +602,7 @@ export class PaymentDetailsService {
     tenantId: string,
     personId: string | null,
     reason?: string,
+    auditActor?: OrderAuditActorInput,
   ): Promise<PaymentDetailsEntity> {
     const existing = await this.findById(id, tenantId);
     // Idempotency guard: a reverted row stays active, so findById still returns it.
@@ -516,6 +623,11 @@ export class PaymentDetailsService {
         ? existing.refundAmount
         : existing.paidAmount;
     return this.prisma.withTenant(tenantId, async (tx) => {
+      const auditBefore = await this.auditBefore(
+        tx,
+        tenantId,
+        existing.orderId,
+      );
       const row = await tx.paymentDetails.update({
         where: { id },
         data: {
@@ -535,7 +647,18 @@ export class PaymentDetailsService {
         },
       });
       await this.recomputePaymentStatus(tx, tenantId, existing.orderId);
-      return mapPaymentDetails(row);
+      const reverted = mapPaymentDetails(row);
+      await this.recordPaymentAudit(tx, {
+        tenantId,
+        orderId: existing.orderId,
+        actor: auditActor ?? { personId, branchId: existing.branchId },
+        before: auditBefore,
+        event: 'PAYMENT_REVERTED',
+        paymentBefore: existing,
+        paymentAfter: reverted,
+        reason: reason ?? null,
+      });
+      return reverted;
     });
   }
 

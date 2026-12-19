@@ -35,6 +35,13 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { paymentModeLabel } from '../finance-payments/entities/finance-payment.entity';
 import { ReferralPanelAccessDeniedException } from '../../common/exceptions/referral-panel-access.exception';
 import { getReferralPanelId } from '../../prisma/tenant-context';
+import { OrderAuditTrailService } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditActorInput } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditTrailResponse } from '../order-audit-trail/entities/order-audit-trail.entity';
+import {
+  noteAuditChange,
+  refundAuditChanges,
+} from './utils/order-audit-changes';
 import { PdfReportTemplateService } from '../pdf-report-template/pdf-report-template.service';
 import {
   ShareService,
@@ -582,6 +589,10 @@ export class OrderService {
     // need no change; the real app always injects it (global provider). When
     // absent, inventory consumption is simply skipped.
     private readonly inventoryConsumption?: InventoryConsumptionService,
+    // Order Audit Trail (who changed what, old → new). Optional for the same
+    // reason as above: positional unit specs construct OrderService without it,
+    // and then no trail row is written.
+    private readonly orderAuditTrail?: OrderAuditTrailService,
   ) {}
 
   /**
@@ -649,6 +660,7 @@ export class OrderService {
     branchId: string | null,
     personId: string | null,
     dto: CreateOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     // Duplicate-submission guard: a repeat of a submission that already created
     // an order (same `idempotencyKey`) gets that order back — before any
@@ -1246,6 +1258,14 @@ export class OrderService {
         );
         // Billing Status (list badge + filter) off the final items + ledger.
         await recomputeBillStatusInTx(tx, tenantId, order.id);
+        // Order Audit Trail: the first entry, everything the order starts with.
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId, branchId },
+          orderId: order.id,
+          before: null,
+          event: 'ORDER_CREATED',
+        });
         return order.id;
       });
     } catch (e) {
@@ -2268,6 +2288,58 @@ export class OrderService {
    * @param tenantId tenant scope
    * @throws OrderNotFoundException if missing/soft-deleted/other tenant
    */
+  /**
+   * Lock the order row (`FOR UPDATE`) and return its Order Audit Trail snapshot,
+   * so the diff written at the end of the caller's transaction starts from a
+   * state no concurrent save can change underneath it.
+   */
+  private async lockedAuditSnapshot(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    id: string,
+  ) {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${tenantId} FOR UPDATE`;
+    return (await this.orderAuditTrail?.snapshot(tx, tenantId, id)) ?? null;
+  }
+
+  /**
+   * An order's Audit Trail (every recorded change, newest first). Same access
+   * rule as reading the order: tenant scope + B2B panel isolation.
+   * @throws OrderNotFoundException if the order is missing/soft-deleted/other tenant
+   * @throws ReferralPanelAccessDeniedException for another panel's order
+   */
+  async getAuditTrail(
+    id: string,
+    tenantId: string,
+  ): Promise<OrderAuditTrailResponse> {
+    const order = await this.prisma.order.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: {
+        id: true,
+        orderCode: true,
+        referralPanelId: true,
+        patient: {
+          select: { firstName: true, middleName: true, lastName: true },
+        },
+      },
+    });
+    if (!order) {
+      throw new OrderNotFoundException(id);
+    }
+    assertOrderPanelOwnership(order, getReferralPanelId());
+    const patientName =
+      [
+        order.patient?.firstName,
+        order.patient?.middleName,
+        order.patient?.lastName,
+      ]
+        .filter((p) => p?.trim())
+        .join(' ') || null;
+    const summary = { id: order.id, orderCode: order.orderCode, patientName };
+    if (!this.orderAuditTrail) return { order: summary, entries: [] };
+    return this.orderAuditTrail.list(tenantId, summary);
+  }
+
   async findById(id: string, tenantId: string): Promise<OrderWithRelations> {
     const order = await this.prisma.order.findFirst({
       where: { id, tenantId, deletedAt: null },
@@ -2331,17 +2403,36 @@ export class OrderService {
     branchId: string | null,
     actorId: string,
     dto: CreateOrderNoteDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderNoteView> {
     await this.assertOrderExists(id, tenantId);
-    const note = await this.prisma.orderNote.create({
-      data: {
-        tenantId,
-        branchId,
-        orderId: id,
-        category: dto.category,
-        body: dto.body,
-        createdBy: actorId,
-      },
+    // The note and its Order Audit Trail row are written together.
+    const note = await this.prisma.withTenant(tenantId, async (tx) => {
+      const created = await tx.orderNote.create({
+        data: {
+          tenantId,
+          branchId,
+          orderId: id,
+          category: dto.category,
+          body: dto.body,
+          createdBy: actorId,
+        },
+      });
+      const order = await tx.order.findFirst({
+        where: { id, tenantId },
+        select: { orderCode: true },
+      });
+      if (order) {
+        await this.orderAuditTrail?.recordInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId: actorId, branchId },
+          orderId: id,
+          orderCode: order.orderCode,
+          event: 'NOTE_ADDED',
+          changes: [noteAuditChange(dto.category, dto.body)],
+        });
+      }
+      return created;
     });
     const nameById = await this.resolveActorNames([note.createdBy]);
     return {
@@ -7310,6 +7401,7 @@ export class OrderService {
     tenantId: string,
     personId: string | null,
     dto: UpdateOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     const current = await this.findById(id, tenantId);
     // A cancelled order is terminal — reject any update. Updating one would revive
@@ -7886,6 +7978,12 @@ export class OrderService {
           itemDiff.removeIds,
         );
       }
+      // Order Audit Trail: lock the order row now (the order update below takes the
+      // same lock a moment later anyway), so two saves of one order run one after the
+      // other and each diff starts from what the previous save committed.
+      const auditBefore = this.orderAuditTrail
+        ? await this.lockedAuditSnapshot(tx, tenantId, id)
+        : null;
       // Collects the ids of newly-created order items so the sample reconciler
       // knows which items to add samples for when the order is already accessioned.
       const addedItemIds: string[] = [];
@@ -8490,6 +8588,18 @@ export class OrderService {
           branchId,
         );
       }
+
+      // Order Audit Trail: one row for this save, old → new for every tracked field
+      // and every added / removed / edited line (written with the save, atomically).
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId, branchId },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_UPDATED',
+        });
+      }
     });
 
     // Fire-and-forget: if this order is an appointment and its time actually
@@ -8673,6 +8783,7 @@ export class OrderService {
     tenantId: string,
     actorId: string | null,
     dto: CancelOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     const existing = await this.findById(id, tenantId);
     if (existing.status === OrderStatus.CANCELLED) {
@@ -8765,6 +8876,12 @@ export class OrderService {
       // copy on an order that was cancelled a moment earlier). The lock order is
       // always order row, then its reports, so the two paths cannot deadlock.
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${tenantId} FOR UPDATE`;
+      // Order Audit Trail: the order as it is before the cancellation (row locked above).
+      const auditBefore = await this.orderAuditTrail?.snapshot(
+        tx,
+        tenantId,
+        id,
+      );
       // Lab rule next, with the order's reports locked, so nothing can be
       // validated between this check and the status flip below.
       await this.assertLabAllowsCancel(tx, tenantId, id);
@@ -8912,6 +9029,19 @@ export class OrderService {
           reservation.at,
         );
       }
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? {
+            personId: actorId,
+            branchId: existing.branchId,
+          },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_CANCELLED',
+          extraChanges: refundAuditChanges(dto.refund),
+        });
+      }
     });
     // Fire-and-forget: inform the patient the order was cancelled (mentioning the
     // refund when one was issued). Handled by ClinicalEventListener.
@@ -8978,6 +9108,7 @@ export class OrderService {
     tenantId: string,
     actorId: string | null,
     dto: RefundOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     const existing = await this.findById(id, tenantId);
     // An invoiced order's money is managed by the invoice: no refund until the invoice
@@ -9007,6 +9138,11 @@ export class OrderService {
         : 0
       : (dto.refundCharge ?? 0);
     await this.prisma.withTenant(tenantId, async (tx) => {
+      // Order Audit Trail: lock the order row and take its state before the refund,
+      // so two refunds of one order are recorded one after the other.
+      const auditBefore = this.orderAuditTrail
+        ? await this.lockedAuditSnapshot(tx, tenantId, id)
+        : null;
       const agg = await tx.paymentDetails.aggregate({
         where: { orderId: id, tenantId, deletedAt: null },
         _sum: {
@@ -9108,6 +9244,19 @@ export class OrderService {
         },
       });
       await recomputeBillStatusInTx(tx, tenantId, id);
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? {
+            personId: actorId,
+            branchId: existing.branchId,
+          },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_REFUNDED',
+          extraChanges: refundAuditChanges(dto),
+        });
+      }
     });
     // Fire-and-forget: confirm the refund to the patient. Handled by ClinicalEventListener.
     void this.eventEmitter.emitAsync('order.refunded', {
