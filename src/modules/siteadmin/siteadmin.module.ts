@@ -5,7 +5,10 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { SecurityModule } from '../security/security.module';
 import { AuditModule } from '../audit/audit.module';
+import { ExchangeModule } from '../communication/exchange/exchange.module';
 import { SiteAdminService } from './siteadmin.service';
+import { SiteAdminPasswordResetService } from './services/siteadmin-password-reset.service';
+import { SiteAdminResetMailerService } from './services/siteadmin-reset-mailer.service';
 import { SiteAdminAuthController } from './siteadmin-auth.controller';
 import { SiteAdminUsersController } from './siteadmin-users.controller';
 import { SiteAdminJwtStrategy } from './strategies/siteadmin-jwt.strategy';
@@ -19,6 +22,7 @@ import { SiteAdminJwtStrategy } from './strategies/siteadmin-jwt.strategy';
     PrismaModule,
     SecurityModule,
     AuditModule,
+    ExchangeModule,
     PassportModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
@@ -29,7 +33,12 @@ import { SiteAdminJwtStrategy } from './strategies/siteadmin-jwt.strategy';
     }),
   ],
   controllers: [SiteAdminAuthController, SiteAdminUsersController],
-  providers: [SiteAdminService, SiteAdminJwtStrategy],
+  providers: [
+    SiteAdminService,
+    SiteAdminPasswordResetService,
+    SiteAdminResetMailerService,
+    SiteAdminJwtStrategy,
+  ],
   exports: [SiteAdminService],
 })
 export class SiteAdminModule {}

@@ -1,0 +1,61 @@
+meta {
+  name: Verify OTP
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/siteadmin/auth/verify-otp
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "requestId": "{{siteAdminResetRequestId}}",
+    "otp": "123456"
+  }
+}
+
+vars:pre-request {
+  baseUrl: http://localhost:3000/api/v1
+}
+
+script:post-response {
+  const body = res.getBody();
+  if (body && body.success && body.data && body.data.resetToken) {
+    bru.setVar("siteAdminResetToken", body.data.resetToken);
+  }
+}
+
+docs {
+  # Verify OTP — Step 2 of 3 (@Public)
+
+  Verifies the 6-digit OTP for a reset challenge created by Forgot Password.
+
+  - On success, mints and returns a **single-use reset token** used in step 3.
+  - A wrong OTP decrements a bounded attempt counter and returns
+    `SITEADMIN_RESET_INVALID_OTP` with `attemptsLeft`; once attempts hit
+    `SITEADMIN_OTP_MAX_ATTEMPTS` (5) the challenge is burned
+    (`SITEADMIN_RESET_TOO_MANY_ATTEMPTS`, 429).
+  - An unknown / already-used / already-verified / expired challenge returns the
+    generic `SITEADMIN_RESET_INVALID` (400).
+
+  ## Body
+  | Field | Required | Notes |
+  | ----- | -------- | ----- |
+  | `requestId` | yes | From Forgot Password (`siteAdminResetRequestId`). |
+  | `otp` | yes | Exactly 6 digits; obtained from an approver. |
+
+  ## Response `data`
+  | Field | Notes |
+  | ----- | ----- |
+  | `resetToken` | Single-use token for reset-password. |
+
+  Replace the `otp` with the real code the approver received, then send.
+  Captures `siteAdminResetToken`.
+}

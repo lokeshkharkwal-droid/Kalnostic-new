@@ -126,6 +126,9 @@
   <a href="#user-resetpw">POST /users/:id/reset-password</a>
   <h3>SiteAdmin</h3>
   <a href="#sa-login">POST /siteadmin/auth/login</a>
+  <a href="#sa-forgot">POST /siteadmin/auth/forgot-password</a>
+  <a href="#sa-verify-otp">POST /siteadmin/auth/verify-otp</a>
+  <a href="#sa-reset-pw">POST /siteadmin/auth/reset-password</a>
   <a href="#sa-me">GET /siteadmin/me</a>
   <a href="#sa-create">POST /siteadmin/users</a>
   <a href="#sa-list">GET /siteadmin/users</a>
@@ -512,6 +515,9 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>PUT /users/:id/receptionist-doctors</td><td>Business JWT</td><td>intended <code>staff:manage</code></td></tr>
   <tr><td>POST /users/:id/reset-password</td><td>Business JWT</td><td>intended <code>staff:manage</code></td></tr>
   <tr><td>POST /siteadmin/auth/login</td><td>Public</td><td>—</td></tr>
+  <tr><td>POST /siteadmin/auth/forgot-password</td><td>Public</td><td>—</td></tr>
+  <tr><td>POST /siteadmin/auth/verify-otp</td><td>Public</td><td>—</td></tr>
+  <tr><td>POST /siteadmin/auth/reset-password</td><td>Public</td><td>—</td></tr>
   <tr><td>GET /siteadmin/me</td><td>SiteAdmin JWT</td><td>any role</td></tr>
   <tr><td>POST /siteadmin/users</td><td>SiteAdmin JWT</td><td><b>required</b> <code>siteadmin:manage</code> · SUPER_OWNER</td></tr>
   <tr><td>GET /siteadmin/users</td><td>SiteAdmin JWT</td><td><b>required</b> <code>siteadmin:manage</code> · SUPER_OWNER</td></tr>
@@ -1489,6 +1495,30 @@ dateFrom=ISO&amp;dateTo=ISO  # optional inclusive date-range filter</pre>
   <p>Authenticate a SiteAdmin (email + password). Returns a <code>type:'siteadmin'</code> token (8h).</p>
   <pre>{ "email":"owner@kalnostics.com", "password":"SuperSecret1" }</pre>
   <pre>{ "success": true, "data": { "accessToken":"eyJ…" }, "meta": { "timestamp":"…" } }</pre>
+</div>
+
+<div class="ep" id="sa-forgot">
+  <div><span class="m post">POST</span><span class="path">/api/v1/siteadmin/auth/forgot-password</span></div>
+  <div class="tags"><span class="tag pub">public</span></div>
+  <p>Step 1 of self-service password reset. Generates a 6-digit OTP and emails it (plus a "reset requested" notice) <b>only</b> to the official approver address(es) in <code>SITEADMIN_RESET_NOTIFY_EMAILS</code> — a two-person authorisation gate; never to the requester. The response is deliberately generic (always a <code>requestId</code>) so it cannot enumerate accounts. The approver emails are never stored in the DB and never pass through CommunicationService (so they stay out of <code>communication_logs</code> / the Exchange usage ledger).</p>
+  <pre>{ "email":"owner@kalnostics.com" }</pre>
+  <pre>{ "success": true, "data": { "requestId":"…", "expiresAt":"…" }, "meta": { "timestamp":"…" } }</pre>
+</div>
+
+<div class="ep" id="sa-verify-otp">
+  <div><span class="m post">POST</span><span class="path">/api/v1/siteadmin/auth/verify-otp</span></div>
+  <div class="tags"><span class="tag pub">public</span></div>
+  <p>Step 2. Verifies the 6-digit OTP for a challenge. Returns a single-use reset token on success. A wrong OTP returns <code>SITEADMIN_RESET_INVALID_OTP</code> with <code>attemptsLeft</code>; after <code>SITEADMIN_OTP_MAX_ATTEMPTS</code> (5) the challenge is burned (<code>SITEADMIN_RESET_TOO_MANY_ATTEMPTS</code>, 429). Unknown/used/expired → <code>SITEADMIN_RESET_INVALID</code> (400).</p>
+  <pre>{ "requestId":"…", "otp":"123456" }</pre>
+  <pre>{ "success": true, "data": { "resetToken":"…" }, "meta": { "timestamp":"…" } }</pre>
+</div>
+
+<div class="ep" id="sa-reset-pw">
+  <div><span class="m post">POST</span><span class="path">/api/v1/siteadmin/auth/reset-password</span></div>
+  <div class="tags"><span class="tag pub">public</span></div>
+  <p>Step 3. Sets a new password using the single-use reset token. Enforces the password policy (min 8 / ≥1 uppercase / ≥1 digit), clears any account lockout, burns the challenge, and emails a "reset completed" notice to the approver address(es). Invalid/unverified/used/expired token → <code>SITEADMIN_RESET_INVALID</code> (400).</p>
+  <pre>{ "resetToken":"…", "newPassword":"NewSecret1" }</pre>
+  <pre>{ "success": true, "data": { "message":"Password reset successful" }, "meta": { "timestamp":"…" } }</pre>
 </div>
 
 <div class="ep" id="sa-me">

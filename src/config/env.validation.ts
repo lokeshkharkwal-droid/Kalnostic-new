@@ -77,6 +77,16 @@ export const envValidationSchema = Joi.object({
   // Per-attempt HTTP timeout (ms) for the Exchange relay; a hung gateway fails
   // this attempt fast rather than blocking the queue worker. Default 15s.
   EXCHANGE_TIMEOUT_MS: Joi.number().integer().min(1000).default(15000),
+  // SiteAdmin "Forgot Password" OTP flow. Official recipient(s) of the OTP +
+  // request/completion notices (comma-separated). PRIVATE: never stored in the DB
+  // or attributed in the Exchange usage ledger. Optional — when blank the flow
+  // still works but no notification is sent (logged as a warning).
+  SITEADMIN_RESET_NOTIFY_EMAILS: Joi.string().allow('').default(''),
+  // peer_tenant_id for the tenant-less system send; blank = none.
+  EXCHANGE_SYSTEM_PEER_ID: Joi.string().allow('').default(''),
+  // OTP lifetime (minutes) and max wrong attempts before the challenge is burned.
+  SITEADMIN_OTP_TTL_MINUTES: Joi.number().integer().min(1).default(10),
+  SITEADMIN_OTP_MAX_ATTEMPTS: Joi.number().integer().min(1).default(5),
   // Origin of the business frontend — stamped as peer_server_url and used to
   // build links inside message bodies (and the patient-portal login URL in the
   // auto-generated credentials email).

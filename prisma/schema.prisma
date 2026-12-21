@@ -583,6 +583,26 @@ enum AgeUnit {
   YEARS
 }
 
+/// Dictionary groups for {@link LabMetaCode} — the Master Data editor's dropdown
+/// option lists, ported from the legacy EzHealthTrack `lab_master_codes.type`
+/// values. `METHOD` ← lab_test_method, `RESULT_UNIT` ← lab_test_result_unit,
+/// `SAMPLE_TYPE` ← lab_test_sample (+ lab_test_typical_sample_type),
+/// `RESULT_VALUE` ← lab_test_result_value, and the remaining option lists carry
+/// their legacy meaning. Kept as an enum (not free text) so a new dictionary type
+/// is a deliberate schema change.
+enum LabMetaCodeType {
+  METHOD
+  RESULT_UNIT
+  SAMPLE_TYPE
+  RESULT_VALUE
+  GENDER
+  GENDER_OPTION
+  AGE_RANGE_UNIT
+  AGE_RANGE_OPTION
+  RANGE_OPTION
+  COMPLETION_TIME_UNIT
+}
+
 /// How an out-of-range result is visually flagged on the report. The first five
 /// are the original styles; the last three are faithful "combined" styles added
 /// so every Master Data → Abnormal Flag Logic label (and the matching Technician
@@ -1190,6 +1210,35 @@ model SiteAdminUser {
   deletedAt DateTime? @map("deleted_at")
 
   @@map("siteadmin_users")
+}
+
+/// SiteAdmin password-reset OTP challenges — platform-level (no tenant_id / RLS),
+/// exactly like `siteadmin_users` itself. Stores ONLY the target siteadmin id and
+/// the SHA-256 hashes of the OTP and of the single-use post-verification reset
+/// token. The official notification email addresses are NEVER stored here — they
+/// live only in env (SITEADMIN_RESET_NOTIFY_EMAILS) and are used solely to send
+/// the OTP/notification out-of-band, keeping them out of the DB and the Exchange
+/// usage ledger.
+model SiteAdminPasswordReset {
+  id             String    @id @default(uuid())
+  siteadminId    String    @map("siteadmin_id")
+  /// SHA-256 of the 6-digit OTP (the plaintext is sent only to the official emails).
+  otpHash        String    @map("otp_hash")
+  /// SHA-256 of the single-use reset token minted once the OTP is verified.
+  resetTokenHash String?   @map("reset_token_hash")
+  /// Failed OTP attempts; the challenge is burned once it exceeds the configured max.
+  attempts       Int       @default(0)
+  isUsed         Boolean   @default(false) @map("is_used")
+  verifiedAt     DateTime? @map("verified_at")
+  expiresAt      DateTime  @map("expires_at")
+  requestedIp    String?   @map("requested_ip")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([siteadminId])
+  @@index([expiresAt])
+  @@map("siteadmin_password_resets")
 }
 
 /// Refresh tokens — server-side, single-use rotation, SHA-256 hashed at rest.
@@ -2800,6 +2849,15 @@ model LabTest {
   // (SITE_ADMIN origin) so the two sync layers never collide.
   sourceMasterLabTestId String? @map("source_master_lab_test_id")
 
+  /// Source `lab_test.id` from the legacy EzHealthTrack MySQL database, kept for
+  /// idempotent data migration + traceability (NULL = natively created, not
+  /// migrated). Populated by `scripts/migrate-ezht-lab-meta.ts`; the migration
+  /// looks a test up by (tenantId, masterDataId, legacyLabTestId) before each
+  /// insert so a re-run only fills gaps. Not DB-unique — a per-tenant partial
+  /// unique isn't needed for the one-tenant import (the plain index backs the
+  /// look-up).
+  legacyLabTestId Int? @map("legacy_lab_test_id")
+
   // Identity
   testName        String  @map("test_name")
   testDisplayName String? @map("test_display_name")
@@ -2968,6 +3026,7 @@ model LabTest {
   @@index([source])
   @@index([clonedFromId])
   @@index([sourceMasterLabTestId])
+  @@index([legacyLabTestId])
   @@index([deletedAt])
   @@map("lab_test")
 }
@@ -3185,6 +3244,45 @@ model LabTestReferenceValue {
   @@index([paramId])
   @@index([deletedAt])
   @@map("lab_test_reference_values")
+}
+
+/// Lab-test metadata dictionary — the dropdown option lists for the Master Data
+/// editor (methods, result units, sample types, result values, and the
+/// gender/range/age option lists). Ported from the legacy EzHealthTrack
+/// `lab_master_codes` table.
+///
+/// PLATFORM-LEVEL reference data (CLAUDE.md §4.6 — a deliberate exception to the
+/// tenant-scoped default). These are generic lab-industry standards identical for
+/// every tenant, so they live in ONE global table (no `tenantId`, no RLS policy)
+/// that all tenants read, rather than a per-tenant copy of ~400 identical rows.
+/// A later feature can layer tenant-specific additions on top if needed.
+///
+/// `type` names the dictionary; `code` is the stable key and `label` the display
+/// text; `codeType` is an optional sub-group (e.g. SI vs conventional unit). Rows
+/// are hard reference data: `(type, code)` is globally unique and the seed upserts
+/// on it, so a re-seed is idempotent. Seeded by `scripts/seed-lab-meta-codes.ts`.
+model LabMetaCode {
+  id       String          @id @default(uuid())
+  type     LabMetaCodeType
+  code     String
+  label    String
+  codeType String?         @map("code_type")
+
+  sortOrder Int     @default(0) @map("sort_order")
+  isActive  Boolean @default(true) @map("is_active")
+
+  /// Source `lab_master_codes.id` from the legacy database (NULL = hand-added).
+  legacyId Int? @map("legacy_id")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@unique([type, code])
+  @@index([type])
+  @@index([legacyId])
+  @@index([deletedAt])
+  @@map("lab_meta_codes")
 }
 
 /// A reusable, tenant-wide "Overall Result" content template (Business Admin
