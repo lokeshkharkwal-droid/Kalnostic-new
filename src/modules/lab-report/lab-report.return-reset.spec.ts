@@ -26,7 +26,11 @@ function build() {
       findMany: jest.fn().mockResolvedValue([]),
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
     },
-    labReportResultValue: { updateMany: jest.fn().mockResolvedValue({}) },
+    labReportResultValue: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn().mockResolvedValue({}),
+    },
+    labTestResultParam: { findMany: jest.fn().mockResolvedValue([]) },
     reRunRequest: { updateMany: jest.fn().mockResolvedValue({}) },
     criticalAlert: { updateMany: jest.fn().mockResolvedValue({}) },
     outOfRangeFlag: { updateMany: jest.fn().mockResolvedValue({}) },
@@ -35,6 +39,7 @@ function build() {
     multiStepTestProcess: { updateMany: jest.fn().mockResolvedValue({}) },
     labReportHistory: { create: jest.fn().mockResolvedValue({}) },
     labReportOverallResult: { updateMany: jest.fn().mockResolvedValue({}) },
+    labReportFrozenContent: { updateMany: jest.fn().mockResolvedValue({}) },
     labReportParameterNote: { updateMany: jest.fn().mockResolvedValue({}) },
     labReportNote: {
       updateMany: jest.fn().mockResolvedValue({}),
@@ -90,6 +95,41 @@ describe('LabReportService.canReturnToSender', () => {
 });
 
 describe('LabReportService.resetReportsForReturn', () => {
+  it('W3: a return for repeat clears what the report froze (print snapshots and frozen content) BEFORE soft-deleting the readings', async () => {
+    const { service, tx } = build();
+    tx.labReport.findMany.mockResolvedValue([
+      { id: 'r1', status: LabReportStatus.SAVED },
+      { id: 'r2', status: LabReportStatus.PENDING },
+    ]);
+    const order: string[] = [];
+    tx.labReportFrozenContent.updateMany.mockImplementation(() => {
+      order.push('frozen-content');
+      return Promise.resolve({ count: 1 });
+    });
+    tx.labReportResultValue.updateMany.mockImplementation(
+      (a: { data: Record<string, unknown> }) => {
+        order.push(
+          'printSnapshot' in a.data && 'deletedAt' in a.data
+            ? 'values-soft-deleted'
+            : 'snapshots',
+        );
+        return Promise.resolve({ count: 1 });
+      },
+    );
+    await service.resetReportsForReturn(tx as never, 't1', ['r1', 'r2'], 'u1');
+    expect(tx.labReportFrozenContent.updateMany).toHaveBeenCalledWith({
+      where: {
+        labReportId: { in: ['r1', 'r2'] },
+        tenantId: 't1',
+        deletedAt: null,
+      },
+      data: { deletedAt: expect.any(Date) as Date },
+    });
+    expect(order.indexOf('frozen-content')).toBeLessThan(
+      order.indexOf('values-soft-deleted'),
+    );
+  });
+
   it('clears values and worklist entries, resets the report and removes the lock', async () => {
     const { service, tx } = build();
     tx.labReport.findMany.mockResolvedValue([
@@ -285,6 +325,103 @@ describe('LabReportService.resetReportsForReturn', () => {
       firstArg<{ data: { notes?: string } }>(tx.labReportHistory.create).data
         .notes,
     ).toBe('Notes cleared for the repeat: Remarks');
+  });
+
+  describe('the Audit Trail keeps the values a return / repeat / fresh-sample re-run clears', () => {
+    const reading = (reportId: string, id: string, o1: string | null) => ({
+      labReportId: reportId,
+      resultParamId: id,
+      observed1: o1,
+      observed2: null,
+      unit: 'g/dL',
+      methodology: null,
+      referenceDisplay: null,
+      source: 'MANUAL',
+      printSnapshot: null,
+    });
+    const report = (id: string, extra = {}) => ({
+      id,
+      status: LabReportStatus.SAVED,
+      usefulFor: null,
+      interpretationOfResults: null,
+      limitations: null,
+      remarks: null,
+      references: null,
+      ...extra,
+    });
+    const noteOf = (tx: ReturnType<typeof build>['tx'], reportId: string) =>
+      (
+        tx.labReportHistory.create.mock.calls as Array<
+          [{ data: { labReportId: string; notes?: string } }]
+        >
+      ).find(([a]) => a.data.labReportId === reportId)?.[0].data.notes;
+
+    it('lists each value on the returned_for_repeat line, per report, in one read', async () => {
+      const { service, tx } = build();
+      tx.labReport.findMany.mockResolvedValue([report('r1'), report('r2')]);
+      tx.labReportResultValue.findMany.mockResolvedValue([
+        reading('r1', 'a', '9.5'),
+        reading('r2', 'a', '12'),
+        reading('r2', 'b', '250'),
+        reading('r1', 'c', null),
+      ]);
+      tx.labTestResultParam.findMany.mockResolvedValue([
+        { id: 'a', parameterName: 'Hemoglobin' },
+        { id: 'b', parameterName: 'Platelets' },
+        { id: 'c', parameterName: 'Other' },
+      ]);
+      await service.resetReportsForReturn(
+        tx as never,
+        't1',
+        ['r1', 'r2'],
+        'u1',
+      );
+      expect(tx.labReportResultValue.findMany).toHaveBeenCalledTimes(1);
+      expect(noteOf(tx, 'r1')).toBe(
+        'Results cleared for the repeat — Hemoglobin: 9.5 g/dL',
+      );
+      expect(noteOf(tx, 'r2')).toBe(
+        'Results cleared for the repeat — Hemoglobin: 12 g/dL; Platelets: 250 g/dL',
+      );
+    });
+
+    it('reads the values BEFORE it soft-deletes them', async () => {
+      const { service, tx } = build();
+      tx.labReport.findMany.mockResolvedValue([report('r1')]);
+      await service.resetReportsForReturn(tx as never, 't1', ['r1'], 'u1');
+      const read =
+        tx.labReportResultValue.findMany.mock.invocationCallOrder[0]!;
+      const clear =
+        tx.labReportResultValue.updateMany.mock.invocationCallOrder[0]!;
+      expect(read).toBeLessThan(clear);
+    });
+
+    it('joins the cleared Notes sections and the cleared values in the one line', async () => {
+      const { service, tx } = build();
+      tx.labReport.findMany.mockResolvedValue([
+        report('r1', { usefulFor: '<p>x</p>', remarks: 'y' }),
+      ]);
+      tx.labReportResultValue.findMany.mockResolvedValue([
+        reading('r1', 'a', '9.5'),
+      ]);
+      tx.labTestResultParam.findMany.mockResolvedValue([
+        { id: 'a', parameterName: 'Hemoglobin' },
+      ]);
+      await service.resetReportsForReturn(tx as never, 't1', ['r1'], 'u1');
+      expect(noteOf(tx, 'r1')).toBe(
+        'Notes cleared for the repeat: Useful for, Remarks · Results cleared for the repeat — Hemoglobin: 9.5 g/dL',
+      );
+    });
+
+    it('a report with no value keeps the line it had (no results part)', async () => {
+      const { service, tx } = build();
+      tx.labReport.findMany.mockResolvedValue([report('r1', { remarks: 'y' })]);
+      tx.labReportResultValue.findMany.mockResolvedValue([
+        reading('r1', 'a', null),
+      ]);
+      await service.resetReportsForReturn(tx as never, 't1', ['r1'], 'u1');
+      expect(noteOf(tx, 'r1')).toBe('Notes cleared for the repeat: Remarks');
+    });
   });
 
   it('writes no history note when there was nothing to clear', async () => {

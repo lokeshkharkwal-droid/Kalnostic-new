@@ -76,6 +76,24 @@ export class SaveAccessionSettingsDto {
   @IsString({ each: true })
   MasterData_LogisticsTypes?: string[];
 
+  /**
+   * Sample Names (Lab Master Data → Add/Edit Sample → "Sample Name"). Each
+   * entry is capped at 100 characters, the `sampleName` cap of a lab test
+   * sample, so every listed name can be saved on a test.
+   */
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @MaxLength(100, { each: true })
+  MasterData_SampleNames?: string[];
+
+  /** Sample Types (Lab Master Data → Add/Edit Sample → "Sample Type"); 100-character cap like the names. */
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @MaxLength(100, { each: true })
+  MasterData_SampleTypes?: string[];
+
   // ── Sample Barcode Settings ──
 
   @IsOptional()

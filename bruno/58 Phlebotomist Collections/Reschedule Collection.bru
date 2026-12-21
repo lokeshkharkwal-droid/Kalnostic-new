@@ -56,4 +56,9 @@ docs {
   Errors: `404 COLLECTION_NOT_FOUND`; `409/422` slot errors (`SLOT_FULL`,
   `DAILY_CAP_REACHED`, `SLOT_UNAVAILABLE`, `PHLEBOTOMIST_SCHEDULE_NOT_FOUND`) when
   the new time can't be booked — the whole reschedule rolls back.
+
+  **Order Audit Trail:** the move is recorded on the collection's order
+  (`GET /orders/:id/audit-trail`, event `COLLECTION_RESCHEDULED`): Collection
+  Date & Time, Phlebotomist, Appointment Date & Time previous → new, plus the
+  reason, in the same transaction.
 }

@@ -35,6 +35,13 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { paymentModeLabel } from '../finance-payments/entities/finance-payment.entity';
 import { ReferralPanelAccessDeniedException } from '../../common/exceptions/referral-panel-access.exception';
 import { getReferralPanelId } from '../../prisma/tenant-context';
+import { OrderAuditTrailService } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditActorInput } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditTrailResponse } from '../order-audit-trail/entities/order-audit-trail.entity';
+import {
+  noteAuditChange,
+  refundAuditChanges,
+} from './utils/order-audit-changes';
 import { PdfReportTemplateService } from '../pdf-report-template/pdf-report-template.service';
 import {
   ShareService,
@@ -184,6 +191,28 @@ type BillingReport =
   | 'outstanding'
   | 'refund'
   | 'cancel';
+
+/**
+ * Registration › Reports: narrows a Finance report to the records ONE person is
+ * responsible for — the same actor the report's "… By" column shows (see
+ * `reportActorId`): Billing / Outstanding = the order creator, Collection = the
+ * payment collector (per payment), Refund = the refunder, Cancel = the
+ * canceller. Finance never passes it, so its reports are unchanged.
+ */
+export interface ReportActorScope {
+  /** The caller's `Person.id`, always taken from the JWT. */
+  personId: string;
+}
+
+/** The five physical receipt modes the Collection report counts (WALLET excluded). */
+const COLLECTION_PHYSICAL_MODES: ReadonlySet<PaymentMode> =
+  new Set<PaymentMode>([
+    PaymentMode.CASH,
+    PaymentMode.UPI,
+    PaymentMode.BANK_TRANSFER,
+    PaymentMode.CARD,
+    PaymentMode.CREDIT,
+  ]);
 
 /**
  * Order-level (or line-level) money figures, whole rupees. The payment-mode
@@ -560,6 +589,10 @@ export class OrderService {
     // need no change; the real app always injects it (global provider). When
     // absent, inventory consumption is simply skipped.
     private readonly inventoryConsumption?: InventoryConsumptionService,
+    // Order Audit Trail (who changed what, old → new). Optional for the same
+    // reason as above: positional unit specs construct OrderService without it,
+    // and then no trail row is written.
+    private readonly orderAuditTrail?: OrderAuditTrailService,
   ) {}
 
   /**
@@ -627,6 +660,7 @@ export class OrderService {
     branchId: string | null,
     personId: string | null,
     dto: CreateOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     // Duplicate-submission guard: a repeat of a submission that already created
     // an order (same `idempotencyKey`) gets that order back — before any
@@ -1224,6 +1258,14 @@ export class OrderService {
         );
         // Billing Status (list badge + filter) off the final items + ledger.
         await recomputeBillStatusInTx(tx, tenantId, order.id);
+        // Order Audit Trail: the first entry, everything the order starts with.
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId, branchId },
+          orderId: order.id,
+          before: null,
+          event: 'ORDER_CREATED',
+        });
         return order.id;
       });
     } catch (e) {
@@ -2246,6 +2288,58 @@ export class OrderService {
    * @param tenantId tenant scope
    * @throws OrderNotFoundException if missing/soft-deleted/other tenant
    */
+  /**
+   * Lock the order row (`FOR UPDATE`) and return its Order Audit Trail snapshot,
+   * so the diff written at the end of the caller's transaction starts from a
+   * state no concurrent save can change underneath it.
+   */
+  private async lockedAuditSnapshot(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    id: string,
+  ) {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${tenantId} FOR UPDATE`;
+    return (await this.orderAuditTrail?.snapshot(tx, tenantId, id)) ?? null;
+  }
+
+  /**
+   * An order's Audit Trail (every recorded change, newest first). Same access
+   * rule as reading the order: tenant scope + B2B panel isolation.
+   * @throws OrderNotFoundException if the order is missing/soft-deleted/other tenant
+   * @throws ReferralPanelAccessDeniedException for another panel's order
+   */
+  async getAuditTrail(
+    id: string,
+    tenantId: string,
+  ): Promise<OrderAuditTrailResponse> {
+    const order = await this.prisma.order.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: {
+        id: true,
+        orderCode: true,
+        referralPanelId: true,
+        patient: {
+          select: { firstName: true, middleName: true, lastName: true },
+        },
+      },
+    });
+    if (!order) {
+      throw new OrderNotFoundException(id);
+    }
+    assertOrderPanelOwnership(order, getReferralPanelId());
+    const patientName =
+      [
+        order.patient?.firstName,
+        order.patient?.middleName,
+        order.patient?.lastName,
+      ]
+        .filter((p) => p?.trim())
+        .join(' ') || null;
+    const summary = { id: order.id, orderCode: order.orderCode, patientName };
+    if (!this.orderAuditTrail) return { order: summary, entries: [] };
+    return this.orderAuditTrail.list(tenantId, summary);
+  }
+
   async findById(id: string, tenantId: string): Promise<OrderWithRelations> {
     const order = await this.prisma.order.findFirst({
       where: { id, tenantId, deletedAt: null },
@@ -2309,17 +2403,36 @@ export class OrderService {
     branchId: string | null,
     actorId: string,
     dto: CreateOrderNoteDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderNoteView> {
     await this.assertOrderExists(id, tenantId);
-    const note = await this.prisma.orderNote.create({
-      data: {
-        tenantId,
-        branchId,
-        orderId: id,
-        category: dto.category,
-        body: dto.body,
-        createdBy: actorId,
-      },
+    // The note and its Order Audit Trail row are written together.
+    const note = await this.prisma.withTenant(tenantId, async (tx) => {
+      const created = await tx.orderNote.create({
+        data: {
+          tenantId,
+          branchId,
+          orderId: id,
+          category: dto.category,
+          body: dto.body,
+          createdBy: actorId,
+        },
+      });
+      const order = await tx.order.findFirst({
+        where: { id, tenantId },
+        select: { orderCode: true },
+      });
+      if (order) {
+        await this.orderAuditTrail?.recordInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId: actorId, branchId },
+          orderId: id,
+          orderCode: order.orderCode,
+          event: 'NOTE_ADDED',
+          changes: [noteAuditChange(dto.category, dto.body)],
+        });
+      }
+      return created;
     });
     const nameById = await this.resolveActorNames([note.createdBy]);
     return {
@@ -5209,11 +5322,16 @@ export class OrderService {
     let creditCard = 0;
     let wallet = 0;
     let refundAmount = 0;
+    // TDS part of the shares the system wrote from invoice receipts: it settles the
+    // order but is not cash received, so it stays out of the payment-mode buckets.
+    let invoiceTdsShare = 0;
     for (const p of order.payments) {
       tds += toNum(p.tdsDeduction);
       // REFUND rows carry `refundAmount` (0 on PAYMENT rows) — Σ = total refunded.
       refundAmount += toNum(p.refundAmount);
-      const a = toNum(p.paidAmount);
+      const rowTdsShare = p.invoicePaymentId ? toNum(p.tdsDeduction) : 0;
+      invoiceTdsShare += rowTdsShare;
+      const a = toNum(p.paidAmount) - rowTdsShare;
       switch (p.paymentMode) {
         case PaymentMode.CASH:
           cash += a;
@@ -5236,13 +5354,20 @@ export class OrderService {
       }
     }
     const receipts = cash + upi + bankTransfer + debitCard + creditCard;
-    const paid = report === 'collection' ? receipts : receipts + wallet;
+    // Outstanding counts the invoice TDS share as paid (it settles the order);
+    // Collection counts only money actually received, but must not show that share as
+    // still due.
+    const paid =
+      report === 'collection' ? receipts : receipts + wallet + invoiceTdsShare;
+    const settledWithoutCash = report === 'collection' ? invoiceTdsShare : 0;
     return {
       gross: totals.gross,
       discount: totals.discount,
       net: totals.net,
       paid: roundToTwoDecimalPlaces(paid),
-      due: roundToTwoDecimalPlaces(Math.max(0, totals.net - paid)),
+      due: roundToTwoDecimalPlaces(
+        Math.max(0, totals.net - paid - settledWithoutCash),
+      ),
       tds: roundToTwoDecimalPlaces(tds),
       cash: roundToTwoDecimalPlaces(cash),
       upi: roundToTwoDecimalPlaces(upi),
@@ -5422,6 +5547,8 @@ export class OrderService {
         orderId: true,
         paymentDate: true,
         createdAt: true,
+        invoicePaymentId: true,
+        tdsDeduction: true,
       },
     });
     const orderIds = [...new Set(payments.map((p) => p.orderId))];
@@ -5441,7 +5568,10 @@ export class OrderService {
       const { fig, order: o } = entry;
       // Prorate the order-level figures to this payment's share of the order's
       // total collected, so per-payment snapshots reconcile to order totals.
-      const paidAmount = toNum(p.paidAmount);
+      // A share written from an invoice receipt carries its TDS part in the same row:
+      // only the cash part was collected, matching the Collection report's `paid`.
+      const paidAmount =
+        toNum(p.paidAmount) - (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
       const factor = fig.paid > 0 ? paidAmount / fig.paid : 0;
       result.set(p.id, {
         paid: paidAmount,
@@ -5985,12 +6115,190 @@ export class OrderService {
   }
 
   /**
+   * The person a Finance report holds responsible for a record — the actor its
+   * "… By" column shows and its Userwise PDF groups by:
+   * - Billing / Outstanding → the order creator.
+   * - Collection → the payment's collector (`paymentCollectedById`, set on
+   *   per-payment rows), else the order creator (receipts recorded before the
+   *   collector was captured).
+   * - Refund → the collector of the LATEST refund entry that captured one, else
+   *   the order's last editor (the refund was applied via update / cancel).
+   * - Cancel → the order's last editor (who cancelled it).
+   * One rule for the column ({@link enrichReportRows}) and the Registration
+   * filter ({@link loadBillingOrders}), so the two can never disagree.
+   * @param report the active report
+   * @param row an order (or a per-payment Collection record row)
+   * @returns the responsible `Person.id`, or null when none was recorded
+   */
+  private reportActorId(
+    report: BillingReport,
+    row: Pick<BillingOrder, 'createdBy' | 'updatedBy' | 'payments'> & {
+      paymentCollectedById?: string | null;
+    },
+  ): string | null {
+    switch (report) {
+      case 'collection':
+        return row.paymentCollectedById ?? row.createdBy ?? null;
+      case 'refund':
+        return this.latestRefunderId(row.payments) ?? row.updatedBy ?? null;
+      case 'cancel':
+        return row.updatedBy ?? null;
+      default:
+        return row.createdBy ?? null; // billing, outstanding
+    }
+  }
+
+  /**
+   * The collector of the latest REFUND ledger entry that recorded one. Ranked by
+   * `createdAt` (the billing include has no `orderBy`); on a tie, or when a row
+   * carries no timestamp, the later array entry wins — the previous
+   * "last in array order" rule.
+   */
+  private latestRefunderId(
+    payments: Pick<
+      BillingOrder['payments'][number],
+      'entryType' | 'collectedBy' | 'createdAt'
+    >[],
+  ): string | null {
+    let latest: { by: string; at: number } | null = null;
+    for (const p of payments) {
+      if (p.entryType !== PaymentEntryType.REFUND || !p.collectedBy) continue;
+      const at = p.createdAt ? new Date(p.createdAt).getTime() : -Infinity;
+      if (!latest || at >= latest.at) latest = { by: p.collectedBy, at };
+    }
+    return latest?.by ?? null;
+  }
+
+  /**
+   * DB pre-filter for {@link ReportActorScope}. Exact for the creator (Billing /
+   * Outstanding) and the canceller (Cancel). For Refund and Collection it admits
+   * every order the person COULD be responsible for; `loadBillingOrders` then
+   * keeps only the exact matches (latest refunder / own receipts).
+   * @param report the active report
+   * @param personId the caller (from the JWT)
+   */
+  private reportActorWhere(
+    report: BillingReport,
+    personId: string,
+  ): Prisma.OrderWhereInput {
+    switch (report) {
+      case 'cancel':
+        return { updatedBy: personId };
+      case 'refund':
+        return {
+          OR: [
+            {
+              payments: {
+                some: {
+                  deletedAt: null,
+                  entryType: PaymentEntryType.REFUND,
+                  collectedBy: personId,
+                },
+              },
+            },
+            { updatedBy: personId },
+          ],
+        };
+      case 'collection': {
+        const receipt = {
+          deletedAt: null,
+          entryType: PaymentEntryType.PAYMENT,
+          paidAmount: { gt: 0 },
+        };
+        return {
+          OR: [
+            { payments: { some: { ...receipt, collectedBy: personId } } },
+            // A receipt with no recorded collector counts for the order creator.
+            {
+              createdBy: personId,
+              payments: { some: { ...receipt, collectedBy: null } },
+            },
+          ],
+        };
+      }
+      default:
+        return { createdBy: personId }; // billing, outstanding
+    }
+  }
+
+  /**
+   * An order's counted Collection receipts — PAYMENT entries in one of the five
+   * physical modes with a positive amount (WALLET / REFUND excluded, matching the
+   * Collection `paid`) — optionally only those `collectorId` collected (a
+   * receipt with no recorded collector belongs to the order creator).
+   * @param order the billing order
+   * @param collectorId keep only this person's receipts (omit for all)
+   */
+  private collectionPayments(
+    order: BillingOrder,
+    collectorId?: string,
+  ): BillingOrder['payments'] {
+    return order.payments.filter(
+      (p) =>
+        p.entryType === PaymentEntryType.PAYMENT &&
+        COLLECTION_PHYSICAL_MODES.has(p.paymentMode) &&
+        toNum(p.paidAmount) > 0 &&
+        (collectorId === undefined ||
+          (p.collectedBy ?? order.createdBy) === collectorId),
+    );
+  }
+
+  /**
+   * The Collection figures of the part of an order one person collected: `paid`
+   * and the mode buckets are that person's receipts; gross / discount / net /
+   * TDS / due (and refund / cancel amounts) are the order's figures prorated by
+   * their share of the order's collected amount — the same proration as the
+   * per-payment records. When every counted receipt is theirs the order's own
+   * figures are returned unchanged, so their totals equal Finance's.
+   * @param order the billing order
+   * @param collectorId the collector (from the JWT)
+   */
+  private collectionShareFigures(
+    order: BillingOrder,
+    collectorId: string,
+  ): BillingFigures {
+    const fig = this.orderLevelFigures(order, 'collection');
+    const mine = this.collectionPayments(order, collectorId);
+    // The cash of a receipt: the TDS part of a share the system wrote from an invoice receipt settles the order but was
+    // never received, so (like `orderLevelFigures`) it is not counted as paid or in a payment-mode bucket.
+    const cashOf = (p: BillingOrder['payments'][number]) =>
+      toNum(p.paidAmount) - (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
+    const myPaid = mine.reduce((s, p) => s + cashOf(p), 0);
+    if (myPaid >= fig.paid) return fig;
+    const factor = fig.paid > 0 ? myPaid / fig.paid : 0;
+    const share = (n: number) => roundToTwoDecimalPlaces(n * factor);
+    const mode = (m: PaymentMode) =>
+      roundToTwoDecimalPlaces(
+        mine
+          .filter((p) => p.paymentMode === m)
+          .reduce((s, p) => s + cashOf(p), 0),
+      );
+    return {
+      gross: share(fig.gross),
+      discount: share(fig.discount),
+      net: share(fig.net),
+      paid: roundToTwoDecimalPlaces(myPaid),
+      due: share(fig.due),
+      tds: share(fig.tds),
+      cash: mode(PaymentMode.CASH),
+      upi: mode(PaymentMode.UPI),
+      bankTransfer: mode(PaymentMode.BANK_TRANSFER),
+      debitCard: mode(PaymentMode.CARD),
+      creditCard: mode(PaymentMode.CREDIT),
+      refundAmount: share(fig.refundAmount),
+      cancelAmount: share(fig.cancelAmount),
+    };
+  }
+
+  /**
    * The single scoped dataset for a report + dimension + filters — the source
    * both the summary/cards and the detailed records consume (newest-first). A
    * `collection` report additionally scopes to orders with a collected payment;
    * an `outstanding` report keeps only orders whose due balance is > 0; a
    * `refund` report keeps only orders with a REFUND ledger entry; a `cancel`
-   * report keeps only CANCELLED orders.
+   * report keeps only CANCELLED orders. With an `actor` (Registration ›
+   * Reports) it further keeps only the orders that person is responsible for —
+   * see {@link ReportActorScope}.
    */
   private async loadBillingOrders(
     tenantId: string,
@@ -5998,6 +6306,7 @@ export class OrderService {
     dimension: BillingDimension,
     query: ListOrdersDto,
     report: BillingReport,
+    actor?: ReportActorScope,
   ): Promise<BillingOrder[]> {
     const { where } = await this.buildOrderWhere(
       query,
@@ -6047,6 +6356,14 @@ export class OrderService {
       // Cancel view: only cancelled orders (enforced regardless of `statuses`).
       scoped = { AND: [scoped, { status: OrderStatus.CANCELLED }] };
     }
+    if (actor) {
+      // Registration › Reports: only the caller's own records. Exact for
+      // creator / canceller; a pre-filter for refunder / collector, finished
+      // in-app below (both depend on the ledger, which a `where` can't rank).
+      scoped = {
+        AND: [scoped, this.reportActorWhere(report, actor.personId)],
+      };
+    }
     // `id` breaks `createdAt` ties: every records page re-runs this query and
     // slices it in memory, so the order must be identical across requests or a
     // page boundary could repeat one row and skip another.
@@ -6086,6 +6403,20 @@ export class OrderService {
       orders = orders.filter(
         (o) => this.orderLevelFigures(o, 'collection').paid > 0,
       );
+    }
+    if (actor) {
+      // Exact actor match for the ledger-derived actors: the refunder the Refund
+      // report shows, and — for Collection — at least one counted receipt that
+      // this person collected (its other receipts are dropped per row / share).
+      if (report === 'refund') {
+        orders = orders.filter(
+          (o) => this.reportActorId('refund', o) === actor.personId,
+        );
+      } else if (report === 'collection') {
+        orders = orders.filter(
+          (o) => this.collectionPayments(o, actor.personId).length > 0,
+        );
+      }
     }
     // A master-classification fallback is needed when the active dimension is a
     // classification dimension OR when a classification FILTER (dept/cat/subcat)
@@ -6325,7 +6656,7 @@ export class OrderService {
   private async assertNotInvoiced(
     tenantId: string,
     orderId: string,
-    action: 'update' | 'cancel',
+    action: 'update' | 'cancel' | 'refund',
   ): Promise<void> {
     const invoiced = await this.prisma.invoiceSourceOrder.findFirst({
       where: {
@@ -6359,6 +6690,8 @@ export class OrderService {
    * @param activeBranchId active branch (from the JWT profile)
    * @param dimension the active Billing tab
    * @param query filters + pagination
+   * @param actor Registration › Reports only: keep just this person's records
+   *   (on Collection, just the receipts they collected) — see {@link ReportActorScope}
    */
   async billingRecords(
     tenantId: string,
@@ -6366,6 +6699,7 @@ export class OrderService {
     report: BillingReport,
     dimension: BillingDimension,
     query: ListOrdersDto,
+    actor?: ReportActorScope,
   ): Promise<PaginatedResult<BillingRecordRow>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
@@ -6378,6 +6712,7 @@ export class OrderService {
       dimension,
       query,
       report,
+      actor,
     );
 
     if (this.isItemDimension(dimension)) {
@@ -6424,16 +6759,10 @@ export class OrderService {
     // COLLECTED PAYMENT: each physical receipt is an independently selectable /
     // settleable record. Every other report stays one row per order.
     if (report === 'collection') {
-      const physicalModes = new Set<PaymentMode>([
-        PaymentMode.CASH,
-        PaymentMode.UPI,
-        PaymentMode.BANK_TRANSFER,
-        PaymentMode.CARD,
-        PaymentMode.CREDIT,
-      ]);
       // Flatten matched orders → their qualifying payment rows (PAYMENT entry,
       // physical mode, positive amount — WALLET/REFUND excluded, matching the
-      // Collection `paid` definition).
+      // Collection `paid` definition). With an actor, only the receipts that
+      // person collected.
       const payRows: {
         order: BillingOrder;
         payment: BillingOrder['payments'][number];
@@ -6442,10 +6771,13 @@ export class OrderService {
       }[] = [];
       for (const o of orders) {
         const fig = this.orderLevelFigures(o, 'collection');
-        for (const p of o.payments) {
-          if (p.entryType !== PaymentEntryType.PAYMENT) continue;
-          if (!physicalModes.has(p.paymentMode)) continue;
-          if (toNum(p.paidAmount) <= 0) continue;
+        for (const p of this.collectionPayments(o, actor?.personId)) {
+          // The TDS part of a share written from an invoice receipt is not cash: a share that is only TDS is not a
+          // collected receipt, so it is not listed.
+          const cash =
+            toNum(p.paidAmount) -
+            (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
+          if (cash <= 0) continue;
           payRows.push({ order: o, payment: p, orderPaid: fig.paid, fig });
         }
       }
@@ -6457,8 +6789,11 @@ export class OrderService {
         pageRows.map((r) => r.payment.id),
       );
       const data = pageRows.map(({ order: o, payment: p, orderPaid, fig }) => {
-        // Prorate order figures by this payment's share of the order's collected.
-        const paidAmount = toNum(p.paidAmount);
+        // Prorate order figures by this payment's share of the order's collected
+        // (cash only: the TDS part of an invoice-written share was not received).
+        const paidAmount =
+          toNum(p.paidAmount) -
+          (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
         const factor = orderPaid > 0 ? paidAmount / orderPaid : 0;
         const settlementSettled = reserved.get(p.id) ?? 0;
         const modeAmt = (m: PaymentMode) =>
@@ -6554,23 +6889,9 @@ export class OrderService {
     rows: BillingRecordRow[],
     timezone: string | null,
   ): Promise<void> {
-    const actorIdOf = (r: BillingRecordRow): string | null => {
-      if (report === 'collection') {
-        return r.paymentCollectedById ?? r.createdBy ?? null;
-      }
-      if (report === 'refund') {
-        // The actor of the latest refund ledger entry that captured one, else
-        // the order's last editor (the refund was applied via update/cancel).
-        const refunder = [...r.payments]
-          .reverse()
-          .find(
-            (p) => p.entryType === PaymentEntryType.REFUND && p.collectedBy,
-          );
-        return refunder?.collectedBy ?? r.updatedBy ?? null;
-      }
-      if (report === 'cancel') return r.updatedBy ?? null;
-      return r.createdBy ?? null; // billing, outstanding
-    };
+    // The same rule the Registration › Reports actor filter uses.
+    const actorIdOf = (r: BillingRecordRow): string | null =>
+      this.reportActorId(report, r);
 
     // One batched lookup covers BOTH the report's responsible actor AND every
     // row's order creator (`createdBy`), so "Order Created By" is resolved for
@@ -6636,6 +6957,8 @@ export class OrderService {
    * @param activeBranchId active branch (from the JWT profile)
    * @param dimension the active Billing tab (defaults to `all`)
    * @param query the Billing filter set (same DTO as the list)
+   * @param actor Registration › Reports only: total just this person's records
+   *   (on Collection, just their share of each order) — see {@link ReportActorScope}
    * @returns gross/discount/net/paid/due/tds totals (minor units)
    */
   async billingSummary(
@@ -6644,6 +6967,7 @@ export class OrderService {
     report: BillingReport,
     dimension: BillingDimension,
     query: ListOrdersDto,
+    actor?: ReportActorScope,
   ): Promise<BillingSummary> {
     const orders = await this.loadBillingOrders(
       tenantId,
@@ -6651,6 +6975,7 @@ export class OrderService {
       dimension,
       query,
       report,
+      actor,
     );
     const classMap = this.needsClassificationFallback(dimension)
       ? await this.buildClassificationFallback(orders)
@@ -6659,7 +6984,9 @@ export class OrderService {
     for (const o of orders) {
       this.addFigures(
         summary,
-        this.dimensionFiguresForOrder(o, dimension, report, classMap),
+        actor && report === 'collection' && !this.isItemDimension(dimension)
+          ? this.collectionShareFigures(o, actor.personId)
+          : this.dimensionFiguresForOrder(o, dimension, report, classMap),
       );
     }
     return summary;
@@ -6674,6 +7001,9 @@ export class OrderService {
    * @param tenantId tenant scope (from JWT)
    * @param activeBranchId active branch (from the JWT profile)
    * @param query the Billing filter set (same DTO as the list)
+   * @param actor Registration › Reports only: a single row for this person,
+   *   totalled exactly like {@link billingSummary} with the same actor (so the
+   *   row equals the cards), or none when they have no records
    * @returns one aggregate row per creating user
    */
   async billingSummaryByUser(
@@ -6681,6 +7011,7 @@ export class OrderService {
     activeBranchId: string | null,
     report: BillingReport,
     query: ListOrdersDto,
+    actor?: ReportActorScope,
   ): Promise<BillingSummaryByUserRow[]> {
     // User-wise = the whole scoped dataset (no dimension scope) grouped by creator.
     const orders = await this.loadBillingOrders(
@@ -6689,7 +7020,32 @@ export class OrderService {
       'userwise',
       query,
       report,
+      actor,
     );
+
+    if (actor) {
+      // Every order here is the caller's (by the report's own actor rule), so
+      // the panel is one row: the caller, with the same totals as the cards.
+      if (orders.length === 0) return [];
+      const totals = this.zeroFigures();
+      for (const o of orders) {
+        this.addFigures(
+          totals,
+          report === 'collection'
+            ? this.collectionShareFigures(o, actor.personId)
+            : this.orderLevelFigures(o, report),
+        );
+      }
+      const names = await this.resolveActorNames([actor.personId]);
+      return [
+        {
+          userId: actor.personId,
+          userName: names.get(actor.personId) ?? 'Unknown',
+          orderCount: orders.length,
+          ...totals,
+        },
+      ];
+    }
 
     type Acc = Omit<BillingSummaryByUserRow, 'userId' | 'userName'>;
     const byUser = new Map<string, Acc>();
@@ -6714,6 +7070,39 @@ export class OrderService {
       userName: userId ? (names.get(userId) ?? userId) : 'Unknown',
       ...acc,
     }));
+  }
+
+  /**
+   * The scope every Registration › Reports route enforces for the caller: their
+   * own records (by person) at their active branch. Shown read-only in the
+   * page's User and Branch fields.
+   * @param tenantId tenant scope (from JWT)
+   * @param personId the caller (from JWT)
+   * @param branchId the caller's active branch (from the JWT profile)
+   */
+  async registrationReportScope(
+    tenantId: string,
+    personId: string,
+    branchId: string,
+  ): Promise<{
+    userId: string;
+    userName: string | null;
+    branchId: string;
+    branchName: string | null;
+  }> {
+    const [names, branch] = await Promise.all([
+      this.resolveActorNames([personId]),
+      this.prisma.branch.findFirst({
+        where: { id: branchId, tenantId, deletedAt: null },
+        select: { name: true },
+      }),
+    ]);
+    return {
+      userId: personId,
+      userName: names.get(personId) ?? null,
+      branchId,
+      branchName: branch?.name ?? null,
+    };
   }
 
   /**
@@ -7012,6 +7401,7 @@ export class OrderService {
     tenantId: string,
     personId: string | null,
     dto: UpdateOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     const current = await this.findById(id, tenantId);
     // A cancelled order is terminal — reject any update. Updating one would revive
@@ -7588,6 +7978,12 @@ export class OrderService {
           itemDiff.removeIds,
         );
       }
+      // Order Audit Trail: lock the order row now (the order update below takes the
+      // same lock a moment later anyway), so two saves of one order run one after the
+      // other and each diff starts from what the previous save committed.
+      const auditBefore = this.orderAuditTrail
+        ? await this.lockedAuditSnapshot(tx, tenantId, id)
+        : null;
       // Collects the ids of newly-created order items so the sample reconciler
       // knows which items to add samples for when the order is already accessioned.
       const addedItemIds: string[] = [];
@@ -8192,6 +8588,18 @@ export class OrderService {
           branchId,
         );
       }
+
+      // Order Audit Trail: one row for this save, old → new for every tracked field
+      // and every added / removed / edited line (written with the save, atomically).
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId, branchId },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_UPDATED',
+        });
+      }
     });
 
     // Fire-and-forget: if this order is an appointment and its time actually
@@ -8375,6 +8783,7 @@ export class OrderService {
     tenantId: string,
     actorId: string | null,
     dto: CancelOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     const existing = await this.findById(id, tenantId);
     if (existing.status === OrderStatus.CANCELLED) {
@@ -8467,6 +8876,12 @@ export class OrderService {
       // copy on an order that was cancelled a moment earlier). The lock order is
       // always order row, then its reports, so the two paths cannot deadlock.
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${tenantId} FOR UPDATE`;
+      // Order Audit Trail: the order as it is before the cancellation (row locked above).
+      const auditBefore = await this.orderAuditTrail?.snapshot(
+        tx,
+        tenantId,
+        id,
+      );
       // Lab rule next, with the order's reports locked, so nothing can be
       // validated between this check and the status flip below.
       await this.assertLabAllowsCancel(tx, tenantId, id);
@@ -8614,6 +9029,19 @@ export class OrderService {
           reservation.at,
         );
       }
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? {
+            personId: actorId,
+            branchId: existing.branchId,
+          },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_CANCELLED',
+          extraChanges: refundAuditChanges(dto.refund),
+        });
+      }
     });
     // Fire-and-forget: inform the patient the order was cancelled (mentioning the
     // refund when one was issued). Handled by ClinicalEventListener.
@@ -8680,8 +9108,12 @@ export class OrderService {
     tenantId: string,
     actorId: string | null,
     dto: RefundOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     const existing = await this.findById(id, tenantId);
+    // An invoiced order's money is managed by the invoice: no refund until the invoice
+    // is cancelled.
+    await this.assertNotInvoiced(tenantId, id, 'refund');
     // Branch settings gate the flow. Null when the order has no branch → permissive.
     const settings = existing.branchId
       ? await this.registrationSettingsService.getForBranch(
@@ -8706,6 +9138,11 @@ export class OrderService {
         : 0
       : (dto.refundCharge ?? 0);
     await this.prisma.withTenant(tenantId, async (tx) => {
+      // Order Audit Trail: lock the order row and take its state before the refund,
+      // so two refunds of one order are recorded one after the other.
+      const auditBefore = this.orderAuditTrail
+        ? await this.lockedAuditSnapshot(tx, tenantId, id)
+        : null;
       const agg = await tx.paymentDetails.aggregate({
         where: { orderId: id, tenantId, deletedAt: null },
         _sum: {
@@ -8807,6 +9244,19 @@ export class OrderService {
         },
       });
       await recomputeBillStatusInTx(tx, tenantId, id);
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? {
+            personId: actorId,
+            branchId: existing.branchId,
+          },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_REFUNDED',
+          extraChanges: refundAuditChanges(dto),
+        });
+      }
     });
     // Fire-and-forget: confirm the refund to the patient. Handled by ClinicalEventListener.
     void this.eventEmitter.emitAsync('order.refunded', {

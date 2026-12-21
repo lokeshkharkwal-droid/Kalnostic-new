@@ -34,6 +34,32 @@ interface BarcodeCounters {
   sample: number;
 }
 
+/**
+ * The Sample Names / Sample Types lists offered by Business Admin's Tenant
+ * Master Data → Add/Edit Sample: every branch's lists combined.
+ */
+export type TenantSampleLists = Pick<
+  AccessionSettingsMap,
+  'MasterData_SampleNames' | 'MasterData_SampleTypes'
+>;
+
+/**
+ * Every value of `lists`, each once (exact spelling), in the order first seen.
+ * "Serum" and "serum" stay two entries: a lab test stores the exact string.
+ */
+function unionOf(lists: readonly (readonly string[])[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of lists) {
+    for (const value of list) {
+      if (seen.has(value)) continue;
+      seen.add(value);
+      out.push(value);
+    }
+  }
+  return out;
+}
+
 /** Full Accession Module Settings response: master-data lists + typed columns + computed barcode previews. */
 export type AccessionSettingsResponse = AccessionSettingsMap &
   AccessionTypedSettings & {
@@ -123,6 +149,42 @@ export class AccessionSettingsService {
   }
 
   /**
+   * The Sample Names and Sample Types of **all** the tenant's branches
+   * combined, for Business Admin's Tenant Master Data (tenant-wide, no active
+   * branch). Each live branch contributes its effective lists: what it saved,
+   * else the module defaults. So a value is offered while at least one branch
+   * has it, and drops out once every branch has removed it. A tenant with no
+   * branch yet gets the defaults. Rows of deleted branches are ignored.
+   * @param tenantId tenant scope
+   */
+  async getTenantSampleLists(tenantId: string): Promise<TenantSampleLists> {
+    const [branches, rows] = await Promise.all([
+      this.prisma.branch.findMany({
+        where: { tenantId, deletedAt: null },
+        select: { id: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+      this.prisma.accessionSetting.findMany({
+        where: { tenantId, deletedAt: null },
+        select: { branchId: true, config: true },
+      }),
+    ]);
+    const configByBranch = new Map(rows.map((r) => [r.branchId, r.config]));
+    const perBranch =
+      branches.length > 0
+        ? branches.map((b) => this.mergeConfig(configByBranch.get(b.id)))
+        : [DEFAULT_ACCESSION_SETTINGS];
+    return {
+      MasterData_SampleNames: unionOf(
+        perBranch.map((l) => l.MasterData_SampleNames),
+      ),
+      MasterData_SampleTypes: unionOf(
+        perBranch.map((l) => l.MasterData_SampleTypes),
+      ),
+    };
+  }
+
+  /**
    * Save (partial patch) the branch's settings, then return the effective
    * settings. Master-data lists are merged with the previously-stored config
    * (an omitted list keeps its last-saved value, it does not revert to the
@@ -175,6 +237,8 @@ export class AccessionSettingsService {
       MasterData_DiscardMethods,
       MasterData_RejectionReasons,
       MasterData_LogisticsTypes,
+      MasterData_SampleNames,
+      MasterData_SampleTypes,
       // Barcode reset cycles are retired: numbers come from the tenant-wide
       // counter, which never resets (it would re-issue printed numbers). Still
       // accepted from older clients, but never stored.
@@ -201,6 +265,8 @@ export class AccessionSettingsService {
       ...(MasterData_LogisticsTypes !== undefined && {
         MasterData_LogisticsTypes,
       }),
+      ...(MasterData_SampleNames !== undefined && { MasterData_SampleNames }),
+      ...(MasterData_SampleTypes !== undefined && { MasterData_SampleTypes }),
     };
     return { masterDataPatch, columnsPatch };
   }
@@ -276,6 +342,12 @@ export class AccessionSettingsService {
       MasterData_LogisticsTypes:
         partial.MasterData_LogisticsTypes ??
         DEFAULT_ACCESSION_SETTINGS.MasterData_LogisticsTypes,
+      MasterData_SampleNames:
+        partial.MasterData_SampleNames ??
+        DEFAULT_ACCESSION_SETTINGS.MasterData_SampleNames,
+      MasterData_SampleTypes:
+        partial.MasterData_SampleTypes ??
+        DEFAULT_ACCESSION_SETTINGS.MasterData_SampleTypes,
     };
   }
 

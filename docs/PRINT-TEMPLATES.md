@@ -23,6 +23,7 @@
    - [Lab reports](#52-lab-reports) — `lab_report`, `lab_panel`, `lab_all_report`
    - [Accession barcode labels](#53-accession-barcode-labels) — `order_label_print`, `multiple_order_label_print`
    - [Inventory documents](#54-inventory-documents) — `inventory_invoice`, `inventory_delivery`, `inventory_transfer`, `inventory_requisition`
+   - [Patient consent form](#55-patient-consent-form) — `consent_form`
 6. [Full supported type list](#6-full-supported-type-list)
 
 ---
@@ -916,6 +917,45 @@ resolve inside their loop.
 
 ---
 
+### 5.5 Patient consent form
+
+#### `consent_form` — "Patient Consent Form"
+
+**Where:** Registration › Patients › a patient › **Consent** tab › **Add Form**
+(a consent form written in the app from a Business Admin › Templates › Consent
+Forms template), then Print / Save & Print on that row. Uploaded signed copies
+("Upload Form") are not printed through a template.
+**Endpoint:** `POST /patients/:patientId/documents/:id/print {templateId?}` —
+omit `templateId` for the Configuration default of the "Patient Consent Form"
+slot. **Context builder:** `src/modules/patient/utils/consent-form.util.ts`
+`buildConsentPrintVariables`. Legacy: ezHealthTrack
+`ConsentFormController::actionGenerateConsentForm`.
+
+The same flat map is passed to both engines: `{tag}` in a flat template,
+`{$tag}` in a Latte one (use `{$certificate_data|noescape}` there).
+
+| Tag | Value |
+| --- | --- |
+| `{certificate_data}` | The consent form body as saved (rich text — printed as HTML, not escaped; it is sanitized when saved). Legacy tag name. |
+| `{document_name}` | The form's Document Name. |
+| `{valid_upto}` | Its Valid Upto date (tenant date format); blank when none. |
+| `{consent_date}` | The date the form was added (tenant date format). |
+| `{branch_name}` | The patient's registration branch. |
+| `{patient_name}` | First + middle + last name. |
+| `{patient_salutation}` / `{client_salutation}` | `Mr.` / `Mrs.` / `Ms.` / `Dr.` / `Prof.`, blank when unset. |
+| `{patient_age}` | Same rule as every other print (`36 Years`, `6 Months`, `10 Days`). |
+| `{patient_gender}` / `{patient_um_id}` / `{patient_mobile}` / `{patient_email}` / `{patient_blood_group}` / `{patient_address1}` | As on the order documents. |
+| `{patient_dob}` | Date of birth (tenant date format); blank when unknown. |
+
+**Consent form TEXT templates** (Business Admin › Templates › Consent Forms,
+`/consent-form-templates`) are not print templates: they hold the body only,
+with the legacy placeholders `{display_name}`, `{age}`, `{gender}`, `{date}`
+(today), filled in by `GET /patients/:patientId/documents/consent-templates/:templateId/prefill`
+when staff start a patient's form. The print layout (header, logo, signature
+lines) belongs in the `consent_form` print template around `{certificate_data}`.
+
+---
+
 ## 6. Full supported type list
 
 The `type` string must be one of `PDF_REPORT_TEMPLATE_TYPES`
@@ -923,9 +963,10 @@ The `type` string must be one of `PDF_REPORT_TEMPLATE_TYPES`
 record-bound Print buttons currently use only the subset documented above:
 `order_print`, `bill_print`, `accounts_biling`, `trf_print`,
 `lab_quotation_print`, `order_barcode_print`, `lab_report`, `lab_panel`,
-`lab_all_report`, `order_label_print`, `multiple_order_label_print`.
+`lab_all_report`, `order_label_print`, `multiple_order_label_print`,
+`consent_form`.
 
-Many other types exist in the catalogue (patient cards, consent forms, OPD
+Many other types exist in the catalogue (patient cards, OPD
 visit-note prints, radiology reports, blood-bank labels, pharmacy invoices, etc.)
 but their context builders are not yet wired to a print endpoint. When one is
 added, document its tags here in the same format: **endpoint → working example →
@@ -941,5 +982,6 @@ flat tags → section tags → rules**.
 | `lab_report`, `lab_panel` | `src/modules/lab-report/lab-report.service.ts` `buildPrintContext` (L2441) |
 | `lab_all_report` | `src/modules/lab-report/lab-report.service.ts` `buildAllReportsContext` (L2762) |
 | `order_label_print`, `multiple_order_label_print` | `src/modules/accession/accession-sample.service.ts` `buildLabelVariables` (L1311) |
+| `consent_form` | `src/modules/patient/utils/consent-form.util.ts` `buildConsentPrintVariables` (via `PatientConsentFormService.print`) |
 | `inventory_invoice`, `inventory_delivery`, `inventory_transfer`, `inventory_requisition` | inventory-mono-repo `SaleService.renderInvoicePdf`, `DeliveryService.renderDeliveryPdf`, `TransferService`/`RequisitionService` render methods (legacy tags: `apps/backend/src/common/utils/legacy-doc-tags.util.ts`); `{shop_logo}` from `PdfReportTemplateService.withTenantBranding` |
 | Rendering engine & `meta` | `src/modules/pdf-report-template/` (`template-render.service.ts`, `pdf-document.util.ts`, `constants/pdf-template-meta.constant.ts`) |

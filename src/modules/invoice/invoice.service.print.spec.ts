@@ -108,6 +108,7 @@ function build() {
     pdfReportTemplateService as never,
     pdfTemplateConfigService as never,
     tenantService as never,
+    { reallocate: jest.fn() } as never,
   );
   return {
     service,

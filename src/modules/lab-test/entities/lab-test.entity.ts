@@ -80,6 +80,9 @@ export interface LabTestDefaultRow {
   id: string;
   testName: string;
   testCode: string;
+  /** AKA ("also known as") exactly as stored — one free-text field, which may
+   * hold several names (e.g. "CBC, Haemogram"); null when unset. */
+  aka: string | null;
   departmentName: string | null;
   priceMsrp: number;
   tatMaxValue: number | null;
@@ -269,12 +272,18 @@ export interface LabTestNotesRow {
   references: string | null;
 }
 
-/** VERSION_CONTROL view: current version summary + full history. */
+/**
+ * VERSION_CONTROL view: current version summary + full history. Unlike the
+ * stored `versionHistory` (which holds `Person.id`s), `modifiedBy` here and in
+ * every `versionHistory[]` entry (`modifiedBy`/`approvedBy`) is the person's
+ * display name, or null when there is no id or no person with that id.
+ */
 export interface LabTestVersionControlRow {
   id: string;
   testName: string;
   currentVersion: number | null;
   effectiveFrom: string | null;
+  /** Name of whoever made the current version (null if unknown). */
   modifiedBy: string | null;
   versionHistory: LabTestVersionEntry[];
 }

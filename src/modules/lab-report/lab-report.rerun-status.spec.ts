@@ -41,9 +41,14 @@ function makeService(
   opts: { freshStatus?: LabReportStatus; locked?: boolean } = {},
 ) {
   const tx = {
-    labReportResultValue: { updateMany: jest.fn().mockResolvedValue({}) },
+    labReportResultValue: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn().mockResolvedValue({}),
+    },
+    labTestResultParam: { findMany: jest.fn().mockResolvedValue([]) },
     labReportParameterNote: { updateMany: jest.fn().mockResolvedValue({}) },
     labReportOverallResult: { updateMany: jest.fn().mockResolvedValue({}) },
+    labReportFrozenContent: { updateMany: jest.fn().mockResolvedValue({}) },
     labReport: {
       findFirst: jest
         .fn()
@@ -101,7 +106,132 @@ describe('LabReportService.resetForRerun — status rule', () => {
       LabReportStatus.PENDING,
       're_run',
       'p1',
+      undefined, // no note: this report had no value to keep
     );
+  });
+
+  it.each(ALLOWED)(
+    'W3: %s: a Re-run clears the frozen content and the print snapshots of the report',
+    async (status) => {
+      const { svc, tx } = makeService(status);
+      await svc.resetForRerun('r1', 't1', 'b1', 'p1');
+      expect(tx.labReportFrozenContent.updateMany).toHaveBeenCalledWith({
+        where: { labReportId: { in: ['r1'] }, tenantId: 't1', deletedAt: null },
+        data: { deletedAt: expect.any(Date) as Date },
+      });
+      expect(tx.labReportResultValue.updateMany).toHaveBeenCalledWith({
+        where: {
+          labReportId: { in: ['r1'] },
+          tenantId: 't1',
+          printSnapshot: { not: Prisma.DbNull },
+        },
+        data: { printSnapshot: Prisma.DbNull },
+      });
+    },
+  );
+
+  describe('the Audit Trail keeps the values a Re-run clears', () => {
+    const reading = (id: string, o1: string | null, extra = {}) => ({
+      labReportId: 'r1',
+      resultParamId: id,
+      observed1: o1,
+      observed2: null,
+      unit: 'g/dL',
+      methodology: null,
+      referenceDisplay: null,
+      source: 'MANUAL',
+      printSnapshot: null,
+      ...extra,
+    });
+    const noteOf = (recordHistory: jest.Mock) =>
+      (recordHistory.mock.calls[0] as unknown[])[7];
+
+    it('lists each value that had one, with its name and unit, in the re_run line', async () => {
+      const { svc, tx, recordHistory } = makeService(
+        LabReportStatus.RESULT_DONE,
+      );
+      tx.labReportResultValue.findMany.mockResolvedValue([
+        reading('a', '9.5'),
+        reading('b', '250', { unit: '10^3/uL' }),
+        reading('c', null), // an empty row: nothing to keep
+      ]);
+      tx.labTestResultParam.findMany.mockResolvedValue([
+        { id: 'a', parameterName: 'Hemoglobin' },
+        { id: 'b', parameterName: 'Platelets' },
+        { id: 'c', parameterName: 'Other' },
+      ]);
+      await svc.resetForRerun('r1', 't1', 'b1', 'p1');
+      expect(noteOf(recordHistory)).toBe(
+        'Results cleared by Re-run — Hemoglobin: 9.5 g/dL; Platelets: 250 10^3/uL',
+      );
+    });
+
+    it('reads the values BEFORE it clears them, under the row lock', async () => {
+      const { svc, tx } = makeService(LabReportStatus.RESULT_DONE);
+      await svc.resetForRerun('r1', 't1', 'b1', 'p1');
+      const read =
+        tx.labReportResultValue.findMany.mock.invocationCallOrder[0]!;
+      const clear =
+        tx.labReportResultValue.updateMany.mock.invocationCallOrder[0]!;
+      expect(read).toBeLessThan(clear);
+      expect(
+        (
+          tx.labReportResultValue.findMany.mock.calls[0] as [{ where: object }]
+        )[0].where,
+      ).toEqual({
+        labReportId: { in: ['r1'] },
+        tenantId: 't1',
+        deletedAt: null,
+      });
+    });
+
+    it('prefers the name frozen with the reading (what the report showed) over the live one', async () => {
+      const { svc, tx, recordHistory } = makeService(
+        LabReportStatus.RESULT_DONE,
+      );
+      const snapshot = {
+        v: 1,
+        o1: { style: null, label: null, abnormal: false },
+        o2: { style: null, label: null, abnormal: false },
+        name: 'Hemoglobin',
+        group: '',
+        order: 1,
+        type: 'QUANTITATIVE',
+        note: null,
+      };
+      tx.labReportResultValue.findMany.mockResolvedValue([
+        reading('a', '9.5', { printSnapshot: snapshot }),
+      ]);
+      tx.labTestResultParam.findMany.mockResolvedValue([
+        { id: 'a', parameterName: 'Hemoglobin RENAMED' },
+      ]);
+      await svc.resetForRerun('r1', 't1', 'b1', 'p1');
+      expect(noteOf(recordHistory)).toBe(
+        'Results cleared by Re-run — Hemoglobin: 9.5 g/dL',
+      );
+    });
+
+    it('writes no note when no reading had a value (the line stays as it was)', async () => {
+      const { svc, tx, recordHistory } = makeService(
+        LabReportStatus.RESULT_REJECTED,
+      );
+      tx.labReportResultValue.findMany.mockResolvedValue([reading('a', null)]);
+      await svc.resetForRerun('r1', 't1', 'b1', 'p1');
+      expect(noteOf(recordHistory)).toBeUndefined();
+    });
+
+    it('still lists the value of a parameter that no longer exists (by its id)', async () => {
+      const { svc, tx, recordHistory } = makeService(
+        LabReportStatus.ERROR_REPORTED,
+      );
+      tx.labReportResultValue.findMany.mockResolvedValue([
+        reading('gone', '7'),
+      ]);
+      await svc.resetForRerun('r1', 't1', 'b1', 'p1');
+      expect(noteOf(recordHistory)).toBe(
+        'Results cleared by Re-run — gone: 7 g/dL',
+      );
+    });
   });
 
   it('a Re-run starts the Default / Highlight / Not Highlight choice over, so an old Not Highlight cannot hide the next abnormal value', async () => {

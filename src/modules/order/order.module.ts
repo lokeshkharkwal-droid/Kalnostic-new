@@ -12,7 +12,9 @@ import { PermissionsModule } from '../permissions/permissions.module';
 import { TenantModule } from '../tenant/tenant.module';
 import { PatientModule } from '../patient/patient.module';
 import { UserDepartmentScopeModule } from '../department/user-department-scope.module';
+import { OrderAuditTrailModule } from '../order-audit-trail/order-audit-trail.module';
 import { OrderController } from './order.controller';
+import { RegistrationReportController } from './registration-report.controller';
 import { OrderService } from './order.service';
 
 /**
@@ -43,8 +45,9 @@ import { OrderService } from './order.service';
     TenantModule,
     PatientModule,
     UserDepartmentScopeModule,
+    OrderAuditTrailModule,
   ],
-  controllers: [OrderController],
+  controllers: [OrderController, RegistrationReportController],
   providers: [OrderService],
   exports: [OrderService],
 })

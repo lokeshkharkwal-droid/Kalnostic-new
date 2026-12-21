@@ -1,0 +1,64 @@
+meta {
+  name: Add Patient Consent Form (Created)
+  type: http
+  seq: 47
+}
+
+post {
+  url: {{baseUrl}}/patients/{{patientId}}/documents
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "category": "CONSENT",
+    "name": "General Lab Consent",
+    "type": "General Lab Consent",
+    "documentDate": "2026-12-16",
+    "contentHtml": "<p>I, <strong>Asha Verma</strong> (36 Years, Female), consent to sample collection on 16/12/2026.</p>",
+    "validUpto": "2027-01-31",
+    "consentFormTemplateId": "{{consentFormTemplateId}}"
+  }
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().data;
+  if (data && data.id) bru.setEnvVar("patientConsentFormId", data.id);
+}
+
+tests {
+  test("201 Created", function () {
+    expect(res.getStatus()).to.equal(201);
+  });
+  test("is a created form (content, no URL)", function () {
+    expect(res.getBody().data.documentUrl).to.equal(null);
+    expect(res.getBody().data.contentHtml).to.contain("Asha Verma");
+  });
+}
+
+docs {
+  Save a consent form CREATED in the app (patient Consent tab › "Add Form") —
+  usually the text from "Prefill Consent Form", as edited by staff. Same
+  endpoint as an upload; the row carries `contentHtml` instead of
+  `documentUrl`. Captures `patientConsentFormId`.
+
+  ## Rules
+  - Exactly one of `documentUrl` (upload) / `contentHtml` (created) — 400
+    `PATIENT_DOCUMENT_SOURCE_INVALID` for neither or both.
+  - `contentHtml`, `validUpto`, `consentFormTemplateId` only with
+    `category: CONSENT` (400 `PATIENT_DOCUMENT_CONSENT_FIELDS_NOT_ALLOWED`).
+  - `contentHtml` is sanitized (scripts, handlers, `javascript:` dropped) and
+    must show text (400 `PATIENT_CONSENT_CONTENT_EMPTY`).
+  - `consentFormTemplateId` (optional) must be a template of the tenant (404).
+  - On PATCH a row keeps its kind (400 `PATIENT_DOCUMENT_KIND_CHANGE`);
+    `validUpto` / `consentFormTemplateId` accept `null` to clear.
+}

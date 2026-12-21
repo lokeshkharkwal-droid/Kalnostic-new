@@ -366,15 +366,17 @@ export class OrderHomeVisitSlotRequiredException extends KaltrosException {
  * point at which the order becomes immutable for update/cancel — independent of
  * the invoice's payment status. Cancelling the invoice soft-deletes its source
  * link, which unlocks the order again. `action` records which operation was
- * blocked ('update' | 'cancel').
+ * blocked ('update' | 'cancel' | 'refund').
  */
 export class OrderAlreadyInvoicedException extends KaltrosException {
-  constructor(id: string, action: 'update' | 'cancel') {
+  constructor(id: string, action: 'update' | 'cancel' | 'refund') {
     super(
       'ORDER_ALREADY_INVOICED',
       action === 'cancel'
         ? 'This order cannot be cancelled because an invoice has already been generated for this order'
-        : 'This order cannot be updated because an invoice has already been generated for this order',
+        : action === 'refund'
+          ? 'This order cannot be refunded because an invoice has already been generated for this order'
+          : 'This order cannot be updated because an invoice has already been generated for this order',
       { id, action },
       HttpStatus.CONFLICT,
     );

@@ -4,10 +4,10 @@ import {
 } from '../../lab-test/utils/sample-name.util';
 
 /**
- * Standard sample types. Mirrors the frontend's `SAMPLE_TYPE_OPTIONS` (Master Data → Add/Edit
- * Sample → "Sample Type" dropdown); keep the two in step. Like the names it is NOT enforced -
- * `sample_type` is free text - it only decides which filter options are "standard" and which are
- * tagged "Other".
+ * Standard sample types: the default Accession Settings → Master Data → "Sample Types" list
+ * (`DEFAULT_ACCESSION_SETTINGS.MasterData_SampleTypes`), which feeds the Master Data → Add/Edit
+ * Sample → "Sample Type" dropdown. Like the names it is NOT enforced - `sample_type` is free text.
+ * Here it also decides which filter options are "standard" and which are tagged "Other".
  */
 export const STANDARD_SAMPLE_TYPES: readonly string[] = [
   'Whole Blood',

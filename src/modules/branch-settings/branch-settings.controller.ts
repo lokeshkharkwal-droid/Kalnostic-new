@@ -11,6 +11,7 @@ import { BranchSettingsService } from './branch-settings.service';
 import { QrCodeScanSettingsService } from './qr-code-scan-settings.service';
 import { SaveReportPrintingSettingsDto } from './dto/save-report-printing-settings.dto';
 import { SaveQrCodeScanSettingsDto } from './dto/save-qr-code-scan-settings.dto';
+import { SaveRegistrationBranchSettingsDto } from './dto/save-registration-branch-settings.dto';
 
 /**
  * Branch Admin › Branch Settings. Business-authenticated; tenant from the JWT, the
@@ -85,6 +86,39 @@ export class BranchSettingsController {
     @Body() dto: SaveQrCodeScanSettingsDto,
   ) {
     return this.qrCodeScanSettings.saveForBranch(
+      tenantId,
+      profile.branchId ?? '',
+      dto,
+    );
+  }
+
+  /** The active branch's Registration settings ("Use Branch Address for Patient"). */
+  @Get('registration')
+  @RequirePermission(PERMISSION_KEYS.BR_SETTINGS_VIEW)
+  getRegistration(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+  ) {
+    return this.branchSettings.getRegistration(
+      tenantId,
+      profile.branchId ?? '',
+    );
+  }
+
+  /** Save the active branch's Registration settings. */
+  @Put('registration')
+  @RequirePermission(PERMISSION_KEYS.BR_SETTINGS_UPDATE)
+  @Audit({
+    module: AuditModule.REGISTRATION_SETTINGS,
+    action: AuditAction.UPDATE,
+    description: 'Updated branch registration settings',
+  })
+  saveRegistration(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Body() dto: SaveRegistrationBranchSettingsDto,
+  ) {
+    return this.branchSettings.saveRegistration(
       tenantId,
       profile.branchId ?? '',
       dto,

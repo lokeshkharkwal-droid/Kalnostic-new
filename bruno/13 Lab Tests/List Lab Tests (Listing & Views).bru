@@ -76,8 +76,10 @@ docs {
   
   Each value projects a different row shape:
   
-  - `DEFAULT` (default) — testName, testCode, departmentName, priceMsrp,
-    tatMaxValue/Unit, **defaultSample** (the `isDefault` sample), **parametersCount**, isActive.
+  - `DEFAULT` (default) — testName, testCode, **aka** (stored AKA text as-is —
+    one free-text field that may hold several names, e.g. `CBC, Haemogram`;
+    `null` when unset), departmentName, priceMsrp, tatMaxValue/Unit,
+    **defaultSample** (the `isDefault` sample), **parametersCount**, isActive.
   - `BASIC_DETAILS` — testName, testCode, aka, departmentName, categoryName,
     subCategoryName, processMethod, approvalWorkflowId, isMandatoryTest,
     samplePriorityType, icdCode, loincCode.
@@ -98,7 +100,9 @@ docs {
     (parameterName, method, gender, ageFrom, ageFromUnit, ageTo, ageToUnit, displayValue, flag).
   - `NOTES` — usefulFor, interpretationOfResults, limitations, remarks, references.
   - `VERSION_CONTROL` — testName + currentVersion/effectiveFrom/modifiedBy
-    (the open entry, else the highest) + the full `versionHistory`.
+    (the open entry, else the highest) + the full `versionHistory`. `modifiedBy`
+    (and each entry's `modifiedBy`/`approvedBy`) is the person's display name
+    (stored `Person.id` resolved server-side), or null when unknown — never the id.
   - `OVERVIEW` — testName, testCode, departmentName, maxValue (= priceMaximum),
     tatMaxValue/Unit, samplesCount, parametersCount, isActive.
   

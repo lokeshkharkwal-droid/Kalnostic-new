@@ -1,0 +1,41 @@
+meta {
+  name: List Consent Form Templates
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/consent-form-templates?page=1&limit=20&isActive=true&search=consent
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 20
+  isActive: true
+  search: consent
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+tests {
+  test("200 OK with meta", function () {
+    expect(res.getStatus()).to.equal(200);
+    expect(res.getBody().meta).to.have.property("total");
+  });
+}
+
+docs {
+  List the tenant's consent form templates, alphabetical by name,
+  offset-paginated (`meta.total/page/limit/totalPages`). Open to any
+  authenticated business user — the patient Consent tab's "Add Form" picker
+  calls it with `isActive=true`.
+
+  ## Query
+  - `page`, `limit` (max 100) — pagination.
+  - `search` — case-insensitive match on the name.
+  - `isActive` — `true` (picker) / `false`; omit for both.
+}

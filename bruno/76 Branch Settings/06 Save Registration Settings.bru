@@ -1,0 +1,53 @@
+meta {
+  name: 06 Save Registration Settings
+  type: http
+  seq: 6
+}
+
+put {
+  url: {{baseUrl}}/branch-settings/registration
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "useBranchAddressForPatient": true
+  }
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("echoes back the saved switch", function () {
+    const d = res.getBody().data;
+    expect(d.useBranchAddressForPatient).to.equal(true);
+  });
+}
+
+docs {
+  Save the active branch's Registration settings. The field is optional: left out,
+  it keeps its current value. The response is the resulting object.
+
+  - `useBranchAddressForPatient` (boolean) - new patients of this branch start with
+    the branch's address filled in. It is only a form default: no patient row is
+    read or changed, and existing patients keep their saved address.
+
+  Takes effect on the next new-patient form opened on the branch. Needs
+  `branch_admin:branch_settings__update_branch_settings` (403 without it). Unknown
+  fields, including `branchId`, are rejected with 400: the branch is always the
+  caller's active branch from the JWT. Audited under
+  `AuditModule.REGISTRATION_SETTINGS`.
+
+  This switch is NOT part of `PUT /registration-settings` (sending
+  `Patients_UseBranchAddressForPatient` there is rejected with 400).
+}

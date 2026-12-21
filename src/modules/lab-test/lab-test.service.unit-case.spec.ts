@@ -13,6 +13,9 @@ describe('LabTestService — a unit differing only in letter case or spaces is t
   const service = new LabTestService(
     {} as unknown as PrismaService,
     {} as unknown as MasterDataService,
+    {} as never,
+    {} as never,
+    {} as never,
   );
   const priv = service as unknown as {
     assertParam: (p: unknown) => void;

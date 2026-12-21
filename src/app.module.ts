@@ -41,6 +41,7 @@ import { AttachmentsModule } from './modules/attachments/attachments.module';
 import { ReferralPanelModule } from './modules/referral-panel/referral-panel.module';
 import { ReferralPanelSettingsModule } from './modules/referral-panel-settings/referral-panel-settings.module';
 import { OverallResultTemplateModule } from './modules/overall-result-template/overall-result-template.module';
+import { ConsentFormTemplateModule } from './modules/consent-form-template/consent-form-template.module';
 import { DoctorsModule } from './modules/doctors/doctors.module';
 import { ReferralDoctorModule } from './modules/referral-doctor/referral-doctor.module';
 import { ExternalReferralModule } from './modules/external-referral/external-referral.module';
@@ -97,6 +98,7 @@ import { PermissionsModule } from './modules/permissions/permissions.module';
 import { InvoiceModule } from './modules/invoice/invoice.module';
 import { SettlementModule } from './modules/settlement/settlement.module';
 import { FinancePaymentsModule } from './modules/finance-payments/finance-payments.module';
+import { B2bLabListModule } from './modules/b2b-lab-list/b2b-lab-list.module';
 import { CommunicationModule } from './modules/communication/communication.module';
 import { MessagingReportModule } from './modules/messaging-report/messaging-report.module';
 import { EmiModule } from './modules/emi/emi.module';
@@ -173,6 +175,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     ReferralPanelModule,
     ReferralPanelSettingsModule,
     OverallResultTemplateModule,
+    ConsentFormTemplateModule,
     DoctorsModule,
     ReferralDoctorModule,
     ExternalReferralModule,
@@ -207,6 +210,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     UserPreferenceModule,
     PaymentDetailsModule,
     FinancePaymentsModule,
+    B2bLabListModule,
     CommunicationModule,
     MessagingReportModule,
     BillingSettingsModule,

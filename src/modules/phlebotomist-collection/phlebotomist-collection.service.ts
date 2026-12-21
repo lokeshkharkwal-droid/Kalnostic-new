@@ -1,7 +1,11 @@
+import { OrderAuditTrailService } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditActorInput } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditSnapshot } from '../order-audit-trail/utils/order-audit-diff';
 import { Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   AppointmentStatus,
+  AuditModule,
   CollectionPriority,
   CollectionStatus,
   OrderStatus,
@@ -59,6 +63,9 @@ export class PhlebotomistCollectionService {
     private readonly orderSamples: OrderSampleService,
     private readonly eventEmitter: EventEmitter2,
     private readonly tenantTz: TenantTimeZoneService,
+    // Order Audit Trail (a reschedule changes the order's collection time and
+    // phlebotomist). Optional so positional unit specs need no change.
+    private readonly orderAuditTrail?: OrderAuditTrailService,
   ) {}
 
   // ── Creation hook (order → collection) ─────────────────────────────────────
@@ -500,6 +507,7 @@ export class PhlebotomistCollectionService {
     tenantId: string,
     personId: string | null,
     dto: RescheduleCollectionDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<CollectionDetail> {
     // Reschedule is unrestricted (allowed from any status, incl. CANCELLED).
     const collection = await this.loadForTransition(id, tenantId);
@@ -517,6 +525,17 @@ export class PhlebotomistCollectionService {
     const order = collection.order;
 
     await this.prisma.withTenant(tenantId, async (tx) => {
+      // Order Audit Trail: lock the order row (order first, then slots — the same
+      // order an order update takes them in) and take its state before the move.
+      let auditBefore: OrderAuditSnapshot | null = null;
+      if (order && this.orderAuditTrail) {
+        await tx.$queryRaw`SELECT id FROM orders WHERE id = ${order.id} AND tenant_id = ${tenantId} FOR UPDATE`;
+        auditBefore = await this.orderAuditTrail.snapshot(
+          tx,
+          tenantId,
+          order.id,
+        );
+      }
       // Release the slot held by the current booking, then reserve the new one
       // (throws + rolls back if the new time can't be booked).
       if (oldReservation) {
@@ -592,6 +611,30 @@ export class PhlebotomistCollectionService {
           changedBy: personId,
         },
       });
+      if (order && auditBefore) {
+        const reason = dto.reason?.trim();
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId, branchId },
+          orderId: order.id,
+          before: auditBefore,
+          event: 'COLLECTION_RESCHEDULED',
+          module: AuditModule.PHLEBOTOMIST,
+          extraChanges: reason
+            ? [
+                {
+                  section: 'Diagnostics',
+                  field: 'collection.rescheduleReason',
+                  label: 'Reschedule Reason',
+                  type: 'text',
+                  change: 'ADDED',
+                  oldValue: null,
+                  newValue: reason,
+                },
+              ]
+            : [],
+        });
+      }
     });
 
     // Fire-and-forget: inform the patient of the new appointment time. Handled

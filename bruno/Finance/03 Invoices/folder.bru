@@ -24,9 +24,18 @@ docs {
   - `GET /invoices/summary` — the seven summary-card totals
   - `GET /invoices/:id` — one invoice + source orders + payments
   - `GET /invoices/:id/payments` — payment history
-  - `POST /invoices/:id/receive-payment` — record an INVOICE or TDS receipt
+  - `POST /invoices/:id/receive-payment` — record an INVOICE or TDS receipt (the money is
+    shared out to the invoice's orders, oldest first, so their payment status follows)
   - `POST /invoices/:id/cancel` — cancel with a reason (blocked once paid)
   - `POST /invoices/:id/print` — B2B Referral Invoice PDF (template picker; blocked for cancelled / non-B2B)
+
+  **An invoiced order is locked.** While an order is on a live invoice, every direct
+  money action on it is refused: create / edit / delete / revert payment
+  (`PAYMENT_BLOCKED_ORDER_INVOICED` / `PAYMENT_REVERT_BLOCKED_ORDER_INVOICED`, 409),
+  refund and cancel and edit (`ORDER_ALREADY_INVOICED`, 409), and starting an online
+  payment. Cancel the invoice first (allowed only while no live receipt exists —
+  revert receipts first) to free the order. A cancelled order cannot be invoiced
+  (`INVOICE_ORDER_CANCELLED`, 422).
 
   Run **Business Auth → Login** first so `businessAccessToken` is populated, and set
   `invoiceId` (from a create response) + `orderId` (an outstanding order of one

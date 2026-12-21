@@ -1,3 +1,5 @@
+import { AuditActorCtx } from '../../common/decorators/request-audit-actor.decorator';
+import type { RequestAuditActor } from '../../common/utils/audit-actor.util';
 import {
   Body,
   Controller,
@@ -59,16 +61,14 @@ export class OrderController {
    * order (`dto.sourceQuotationId` on a non-QUOTE save). A single route guard
    * can't tell these apart, so the required permission is resolved per-request.
    */
+  // Audited by the service (Order Audit Trail row "Created order …", linked to the
+  // order with its starting values), not by a generic @Audit row.
   @Post()
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.CREATE,
-    description: 'Created an order',
-  })
   async create(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Body() dto: CreateOrderDto,
   ) {
     const ctx = {
@@ -108,7 +108,13 @@ export class OrderController {
         await this.permissionCheck.assert(ctx, PERMISSION_KEYS.REG_ALLOW_TDS);
       }
     }
-    return this.orderService.create(tenantId, profile.branchId, personId, dto);
+    return this.orderService.create(
+      tenantId,
+      profile.branchId,
+      personId,
+      dto,
+      auditActor,
+    );
   }
 
   /**
@@ -650,16 +656,14 @@ export class OrderController {
   }
 
   /** Add a note to an order (append-only — never overwrites existing notes). */
+  // Audited by the service: an Order Audit Trail row (linked to the order, old → new)
+  // written with the change, instead of a generic @Audit row.
   @Post(':id/notes')
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.CREATE,
-    description: 'Added an order/sample/tech note',
-  })
   createNote(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: CreateOrderNoteDto,
   ) {
@@ -669,7 +673,20 @@ export class OrderController {
       profile.branchId,
       personId,
       dto,
+      auditActor,
     );
+  }
+
+  /**
+   * The order's Audit Trail: every recorded change (referral, order details,
+   * tests / panels added or removed, diagnostics, billing, payments, notes,
+   * patient details edited from this order), newest first, each with the user,
+   * the time and the previous → new values. Read-only — the history cannot be
+   * edited or deleted. Same access as reading the order.
+   */
+  @Get(':id/audit-trail')
+  getAuditTrail(@CurrentTenant() tenantId: string, @Param('id') id: string) {
+    return this.orderService.getAuditTrail(id, tenantId);
   }
 
   /**
@@ -958,16 +975,14 @@ export class OrderController {
   }
 
   /** Update an order (scalars, items replacement, section upserts). */
+  // Audited by the service: an Order Audit Trail row (linked to the order, old → new)
+  // written with the change, instead of a generic @Audit row.
   @Patch(':id')
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.UPDATE,
-    description: 'Updated an order',
-  })
   async update(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: UpdateOrderDto,
   ) {
@@ -1014,7 +1029,7 @@ export class OrderController {
         );
       }
     }
-    return this.orderService.update(id, tenantId, personId, dto);
+    return this.orderService.update(id, tenantId, personId, dto, auditActor);
   }
 
   /**
@@ -1078,16 +1093,14 @@ export class OrderController {
    * charge and refunds part of the paid amount (cancel-with-refund). Body is
    * optional — an empty body cancels with a 0 charge and no refund.
    */
+  // Audited by the service: an Order Audit Trail row (linked to the order, old → new)
+  // written with the change, instead of a generic @Audit row.
   @Patch(':id/cancel')
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.UPDATE,
-    description: 'Cancelled an order',
-  })
   async cancel(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: CancelOrderDto,
   ) {
@@ -1104,7 +1117,7 @@ export class OrderController {
         ? PERMISSION_KEYS.REG_CANCEL_ORDER_WITH_REFUND
         : PERMISSION_KEYS.REG_CANCEL_ORDER_WITHOUT_REFUND,
     );
-    return this.orderService.cancel(id, tenantId, personId, dto);
+    return this.orderService.cancel(id, tenantId, personId, dto, auditActor);
   }
 
   /**
@@ -1115,18 +1128,15 @@ export class OrderController {
   @Post(':id/refund')
   @UseGuards(PermissionGuard)
   @RequirePermission(PERMISSION_KEYS.REG_UPDATE_REFUND_AMOUNT)
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.UPDATE,
-    description: 'Refunded an order',
-  })
+  // Audited by the service (Order Audit Trail row, old → new), not by @Audit.
   refund(
     @CurrentTenant() tenantId: string,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: RefundOrderDto,
   ) {
-    return this.orderService.refund(id, tenantId, personId, dto);
+    return this.orderService.refund(id, tenantId, personId, dto, auditActor);
   }
 
   /** Soft-delete an order (cascade soft-deletes items, sections, payments). */

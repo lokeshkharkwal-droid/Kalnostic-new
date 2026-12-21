@@ -142,6 +142,8 @@ function ctxFor(
           },
         ]),
       },
+      // Approve freezes the signatories into the report's frozen-content row; print reads it back (none = live).
+      labReportFrozenContent: { findFirst: jest.fn().mockResolvedValue(null) },
       labReportOverallResult: { findMany: jest.fn().mockResolvedValue([]) },
     },
   });
@@ -182,9 +184,22 @@ describe('printing: unfinished results print as "Result pending"', () => {
       ]) {
         expect(ctx.variables[k]).toBe('');
       }
+      // the raw status key (`{report_status}`), its readable label (`{report_status_label}`), and the
+      // always-present, empty provisional tag
       expect(ctx.variables.report_status).toBe('PENDING');
+      expect(ctx.variables.report_status_label).toBe('Pending');
+      expect(ctx.variables.is_provisional).toBe('');
     },
   );
+
+  it('a finished report prints its raw status key and its screen wording and is not provisional', async () => {
+    const ctx = await ctxFor(reportIn(LabReportStatus.RESULT_DONE), {
+      maskUnfinished: true,
+    });
+    expect(ctx.variables.report_status).toBe('RESULT_DONE');
+    expect(ctx.variables.report_status_label).toBe('Result Done');
+    expect(ctx.variables.is_provisional).toBe('');
+  });
 
   it('a finished report still gets its File+ uploads, inline and as appended pages', async () => {
     const ctx = await ctxFor(reportIn(LabReportStatus.RESULT_DONE), {

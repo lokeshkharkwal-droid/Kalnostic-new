@@ -14,6 +14,7 @@ describe('RegistrationSettingsService', () => {
     registrationSetting: {
       upsert: jest.fn(),
       findUnique: jest.fn(),
+      findFirst: jest.fn(),
     },
   };
   const branchServiceMock = {
@@ -174,6 +175,163 @@ describe('RegistrationSettingsService', () => {
 
       expect(enums).toHaveProperty('defaultPaymentModes');
       expect(enums).toHaveProperty('quotationValidityUnits');
+    });
+  });
+  /* Branch Settings › Registration Settings: "Use Branch Address for Patient".
+     Owned by the Branch Admin; it only decides what a NEW patient form starts
+     with, so these paths never read or write a patient. */
+  describe('Use Branch Address for Patient', () => {
+    const branchWithAddress = {
+      id: 'b1',
+      tenantId: 't1',
+      addressLine: '  12 MG Road ',
+      country: 'India',
+      state: 'Karnataka',
+      city: 'Bengaluru',
+      pincode: '560001',
+    };
+
+    it('reads the switch of the branch it is given; a branch with no row is OFF', async () => {
+      prismaMock.registrationSetting.findFirst.mockResolvedValue(null);
+      await expect(
+        service.getUseBranchAddressForPatient('t1', 'b1'),
+      ).resolves.toBe(false);
+      expect(branchServiceMock.findById).toHaveBeenCalledWith('b1', 't1');
+      expect(prismaMock.registrationSetting.findFirst).toHaveBeenCalledWith({
+        where: { tenantId: 't1', branchId: 'b1', deletedAt: null },
+        select: { Patients_UseBranchAddressForPatient: true },
+      });
+
+      prismaMock.registrationSetting.findFirst.mockResolvedValue({
+        Patients_UseBranchAddressForPatient: true,
+      });
+      await expect(
+        service.getUseBranchAddressForPatient('t1', 'b1'),
+      ).resolves.toBe(true);
+    });
+
+    it('saves only this switch for the branch (no other setting is re-validated)', async () => {
+      prismaMock.registrationSetting.upsert.mockResolvedValue({
+        Patients_UseBranchAddressForPatient: true,
+      });
+      await expect(
+        service.saveUseBranchAddressForPatient('t1', 'b1', true),
+      ).resolves.toBe(true);
+      expect(prismaMock.registrationSetting.findUnique).not.toHaveBeenCalled();
+      expect(prismaMock.registrationSetting.upsert).toHaveBeenCalledWith({
+        where: { tenantId_branchId: { tenantId: 't1', branchId: 'b1' } },
+        create: {
+          tenantId: 't1',
+          branchId: 'b1',
+          Patients_UseBranchAddressForPatient: true,
+        },
+        update: { Patients_UseBranchAddressForPatient: true },
+        select: { Patients_UseBranchAddressForPatient: true },
+      });
+    });
+
+    it('a switch left out keeps its value (empty patch)', async () => {
+      prismaMock.registrationSetting.upsert.mockResolvedValue({
+        Patients_UseBranchAddressForPatient: false,
+      });
+      await service.saveUseBranchAddressForPatient('t1', 'b1', undefined);
+      expect(prismaMock.registrationSetting.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: { tenantId: 't1', branchId: 'b1' },
+          update: {},
+        }),
+      );
+    });
+
+    it('a missing/other-tenant branch is rejected before anything is saved', async () => {
+      branchServiceMock.findById.mockRejectedValue(new Error('no branch'));
+      await expect(
+        service.saveUseBranchAddressForPatient('t1', 'bX', true),
+      ).rejects.toThrow('no branch');
+      expect(prismaMock.registrationSetting.upsert).not.toHaveBeenCalled();
+    });
+
+    describe('getPatientAddressDefault', () => {
+      it('switch ON: the branch address in patient field names, trimmed', async () => {
+        branchServiceMock.findById.mockResolvedValue(branchWithAddress);
+        prismaMock.registrationSetting.findFirst.mockResolvedValue({
+          Patients_UseBranchAddressForPatient: true,
+        });
+        await expect(
+          service.getPatientAddressDefault('t1', 'b1'),
+        ).resolves.toEqual({
+          enabled: true,
+          address: {
+            addressLine1: '12 MG Road',
+            country: 'India',
+            state: 'Karnataka',
+            city: 'Bengaluru',
+            pincode: '560001',
+          },
+        });
+        expect(branchServiceMock.findById).toHaveBeenCalledWith('b1', 't1');
+        // Read-only: no settings row is created by this read.
+        expect(prismaMock.registrationSetting.upsert).not.toHaveBeenCalled();
+      });
+
+      it('switch OFF (or no row yet): disabled and no address', async () => {
+        branchServiceMock.findById.mockResolvedValue(branchWithAddress);
+        prismaMock.registrationSetting.findFirst.mockResolvedValue(null);
+        await expect(
+          service.getPatientAddressDefault('t1', 'b1'),
+        ).resolves.toEqual({ enabled: false, address: null });
+      });
+
+      it('switch ON but the branch has no address: enabled with a null address', async () => {
+        branchServiceMock.findById.mockResolvedValue({
+          id: 'b1',
+          addressLine: '   ',
+          country: null,
+          state: '',
+          city: null,
+          pincode: null,
+        });
+        prismaMock.registrationSetting.findFirst.mockResolvedValue({
+          Patients_UseBranchAddressForPatient: true,
+        });
+        await expect(
+          service.getPatientAddressDefault('t1', 'b1'),
+        ).resolves.toEqual({ enabled: true, address: null });
+      });
+
+      it('a blank address part comes back as null; the others are kept', async () => {
+        branchServiceMock.findById.mockResolvedValue({
+          ...branchWithAddress,
+          addressLine: null,
+          pincode: ' ',
+        });
+        prismaMock.registrationSetting.findFirst.mockResolvedValue({
+          Patients_UseBranchAddressForPatient: true,
+        });
+        const res = await service.getPatientAddressDefault('t1', 'b1');
+        expect(res.address).toEqual({
+          addressLine1: null,
+          country: 'India',
+          state: 'Karnataka',
+          city: 'Bengaluru',
+          pincode: null,
+        });
+      });
+
+      it('no active branch (business tier): disabled, nothing is looked up', async () => {
+        await expect(
+          service.getPatientAddressDefault('t1', null),
+        ).resolves.toEqual({ enabled: false, address: null });
+        expect(branchServiceMock.findById).not.toHaveBeenCalled();
+        expect(prismaMock.registrationSetting.findFirst).not.toHaveBeenCalled();
+      });
+
+      it('a missing/other-tenant branch is not swallowed', async () => {
+        branchServiceMock.findById.mockRejectedValue(new Error('no branch'));
+        await expect(
+          service.getPatientAddressDefault('t1', 'bX'),
+        ).rejects.toThrow('no branch');
+      });
     });
   });
 });

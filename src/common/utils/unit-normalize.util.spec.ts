@@ -20,6 +20,7 @@ const SAME: Array<[string | null | undefined, string | null | undefined]> = [
   ['\n\t', undefined],
   ['IU / mL', 'iu  /  ML'], // repeated spaces collapse to one
   ['mg / dL', 'mg / dl'], // non-breaking spaces count as spaces
+  ['\u00b5g/dL', '\u03bcg/dL'], // micro sign and Greek mu are one spelling
 ];
 
 const DIFFERENT: Array<[string, string]> = [

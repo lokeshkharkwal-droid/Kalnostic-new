@@ -58,4 +58,11 @@ docs {
   (`NONE | PARTIALLY_REFUNDED | FULLY_REFUNDED`) is also updated, so the billing /
   refund lists fold the refund state into the Status label ("Refunded" /
   "Partially Refunded") instead of showing "Not Paid".
+
+  `ORDER_ALREADY_INVOICED` (409) when the order is on a live invoice (cancel the invoice first).
+
+  **Order Audit Trail:** this change is recorded on the order's Audit Trail
+  (`GET /orders/:id/audit-trail`) with the user, time and every changed field's
+  previous → new value, in the same transaction as the change (one `audit_logs`
+  row, `resource_id` = order id, `metadata.trail = 'ORDER'`, kept forever).
 }

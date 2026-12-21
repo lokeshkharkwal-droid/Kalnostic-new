@@ -3,11 +3,13 @@ import { EmiService } from './emi.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UploadsService } from '../uploads/uploads.service';
 import { AdapterLogsService } from '../adapter-logs/adapter-logs.service';
+import { TenantTimeZoneService } from '../tenant/tenant-timezone.service';
 import { SubmitResultBody } from './dto/submit-result.dto';
 import {
   BRANCH_NOT_LINKED_MESSAGE,
   TEST_NOT_LINKED_MESSAGE,
 } from './entities/emi-response.entity';
+import { withReportLockFakes } from './report-lock.spec-support';
 
 /**
  * Validation gates for the LIS (EMI) endpoints: before `GET /emi/orders` exposes
@@ -164,19 +166,22 @@ describe('EmiService — branch + lab-test mapping gates', () => {
     orderSampleTest: { findFirst: jest.fn().mockResolvedValue(null) },
     adapterResult: { create: jest.fn().mockResolvedValue({}) },
     labReportResultValue: { upsert: jest.fn().mockResolvedValue({}) },
-    labReport: { update: jest.fn().mockResolvedValue({}) },
+    labReport: { updateMany: jest.fn().mockResolvedValue({}) },
   });
 
   const makeService = (tx: ReturnType<typeof buildTx>) => {
     const prisma = {
       withTenant: jest.fn((_tid: string, cb: (t: unknown) => unknown) =>
-        cb(tx),
+        cb(withReportLockFakes(tx)),
       ),
     } as unknown as PrismaService;
     return new EmiService(
       prisma,
       {} as unknown as UploadsService,
       { record: jest.fn() } as unknown as AdapterLogsService,
+      {
+        getTimeZone: jest.fn().mockResolvedValue('Asia/Kolkata'),
+      } as unknown as TenantTimeZoneService,
     );
   };
 
@@ -213,7 +218,7 @@ describe('EmiService — branch + lab-test mapping gates', () => {
       expect(res.s).toBe('200');
       expect(res.test_status).toBe('1 test updated');
       expect(tx.labReportResultValue.upsert).toHaveBeenCalledTimes(1);
-      expect(tx.labReport.update).toHaveBeenCalledTimes(1);
+      expect(tx.labReport.updateMany).toHaveBeenCalledTimes(1);
       expect(tx.adapterResult.create).toHaveBeenCalledTimes(1);
     });
   });
@@ -249,7 +254,7 @@ describe('EmiService — branch + lab-test mapping gates', () => {
       expect(res.m).toBe(TEST_NOT_LINKED_MESSAGE);
       expect(tx.adapterResult.create).not.toHaveBeenCalled();
       expect(tx.labReportResultValue.upsert).not.toHaveBeenCalled();
-      expect(tx.labReport.update).not.toHaveBeenCalled();
+      expect(tx.labReport.updateMany).not.toHaveBeenCalled();
     });
   });
 
@@ -285,7 +290,7 @@ describe('EmiService — branch + lab-test mapping gates', () => {
       expect(res.m).toBe(BRANCH_NOT_LINKED_MESSAGE);
       expect(tx.adapterResult.create).not.toHaveBeenCalled();
       expect(tx.labReportResultValue.upsert).not.toHaveBeenCalled();
-      expect(tx.labReport.update).not.toHaveBeenCalled();
+      expect(tx.labReport.updateMany).not.toHaveBeenCalled();
     });
   });
 
@@ -319,7 +324,7 @@ describe('EmiService — branch + lab-test mapping gates', () => {
       expect(res.s).toBe('200');
       expect(res.test_status).toBe('1 test updated');
       expect(tx.labReportResultValue.upsert).toHaveBeenCalledTimes(1);
-      expect(tx.labReport.update).toHaveBeenCalledTimes(1);
+      expect(tx.labReport.updateMany).toHaveBeenCalledTimes(1);
     });
   });
 });

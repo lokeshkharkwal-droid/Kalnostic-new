@@ -19,5 +19,20 @@ docs {
   report, newest first: `{ fromStatus, toStatus, action, notes, actorId,
   createdAt }[]`.
 
+  `action` `RESULT_EDITED_AFTER_VALIDATION` (new): a value, unit, reference text or method was changed
+  on a report that had been validated before; `notes` carries the old and the new value
+  ("Result edited after validation — Hemoglobin: 9.0 g/dL → 12.0 g/dL"). `fromStatus` equals `toStatus`.
+  The screen shows `notes` as the headline for actions it has no label for, so no client change is needed.
+
+  `action` `re_run`: the report was reset to Pending for a re-test. `notes` now lists the values it cleared ("Results cleared by
+  Re-run — Hemoglobin: 9.5 g/dL; ..."); no note when no reading had a value. `action` `returned_for_repeat` (Repeat, sample returned to
+  its origin branch, Re-run with a fresh sample) carries the same list: "Notes cleared for the repeat: Remarks · Results cleared for the repeat —
+  Hemoglobin: 9.5 g/dL" (each part only when there was something to clear). The screen shows the note as the detail under "Re-run: <from> → Pending".
+
+  `action` `ANALYZER_RESULT_CHANGED_AFTER_VALIDATION` (new): the same, but the change was made by an ANALYZER on a reopened report
+  (`actorId` is the analyzer, `notes` names it and the time it sent the value): "Result changed by analyzer after validation —
+  Hemoglobin: 50 g/dL → 60 g/dL (analyzer: <name>, sent <time> in the lab's time zone)", or "Calculated result changed after validation — ... (recalculated
+  after analyzer input: ...)" for a calculated value that moved with it. Nothing is written for an unchanged value.
+
   404 `LAB_REPORT_NOT_FOUND` if missing/other-tenant/other-branch.
 }

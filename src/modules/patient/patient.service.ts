@@ -1,7 +1,14 @@
+import { AuditService } from '../audit/audit.service';
+import { OrderAuditTrailService } from '../order-audit-trail/order-audit-trail.service';
+import { summarizeChanges } from '../order-audit-trail/utils/order-audit-diff';
+import type { RequestAuditActor } from '../../common/utils/audit-actor.util';
+import { patientAuditChanges } from './utils/patient-audit.util';
 import { Injectable, Logger } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
+  AuditAction,
+  AuditModule,
   AccountKind,
   AgeType,
   ExternalIdFormat,
@@ -52,6 +59,10 @@ import {
   FamilyLinkNotFoundException,
   MedicalHistoryNotFoundException,
   PatientDocumentNotFoundException,
+  PatientDocumentSourceException,
+  PatientDocumentKindChangeException,
+  PatientDocumentConsentFieldsException,
+  PatientConsentContentEmptyException,
   PatientCannotBecomeDraftException,
   PatientEmailConflictException,
   PatientMobileConflictException,
@@ -67,6 +78,8 @@ import {
 import { isValidPhone, normalizePhone } from '../../common/utils/phone.util';
 import { patientSidePersons } from '../../common/utils/account-kind.util';
 import { calendarDayIn, dobFromAge } from '../../common/utils/age-dob.util';
+import { hasVisibleRichText } from '../../common/utils/sanitize-rich-text.util';
+import { ConsentFormTemplateNotFoundException } from '../consent-form-template/exceptions/consent-form-template.exceptions';
 
 /**
  * How the created `Patient` should connect to the shared platform `Person`:
@@ -270,6 +283,13 @@ function summarizeFamilyPerson(
 }
 
 /** Context set from the JWT for a write: registration branch + acting person. */
+/** Who edited a patient, and from which order (for the audit log / order Audit Trail). */
+export interface PatientEditAudit {
+  actor: RequestAuditActor;
+  /** The order being updated when the edit was saved from Update Order. */
+  orderId?: string | null;
+}
+
 export interface PatientWriteContext {
   branchId: string | null;
   actorId?: string;
@@ -330,6 +350,11 @@ export class PatientService {
     private readonly externalIdService: ExternalIdService,
     private readonly eventEmitter: EventEmitter2,
     private readonly patientCredentialService: PatientCredentialService,
+    // Audit of patient edits (the PATCH /patients/:id row, old → new) and, for an
+    // edit saved from an order's Update Order, that order's Audit Trail. Optional so
+    // positional unit specs need no change (then nothing is recorded).
+    private readonly auditService?: AuditService,
+    private readonly orderAuditTrail?: OrderAuditTrailService,
   ) {}
 
   /**
@@ -1523,6 +1548,7 @@ export class PatientService {
     tenantId: string,
     dto: UpdatePatientDto,
     ctx: PatientWriteContext = { branchId: null },
+    audit?: PatientEditAudit,
   ): Promise<PatientUpdateResult> {
     const existing = await this.ensurePatient(id, tenantId);
     // A registered patient never goes back to a draft (a draft is hidden in the portal, so she would
@@ -1604,6 +1630,11 @@ export class PatientService {
         if (staffNotice) {
           loginResult = staffNotice;
         }
+      }
+      // Audit row of this edit (old → new); on the order's Audit Trail when it was
+      // saved from that order. Fire-and-forget: never fails the edit.
+      if (audit) {
+        void this.recordEditAudit(tenantId, existing, updated, audit);
       }
       // Fire-and-forget: confirm the profile change to the patient. Handled by
       // ClinicalEventListener (patient_profile_update).
@@ -2418,15 +2449,24 @@ export class PatientService {
   // ── Documents & consent ───────────────────────────────────────────────────────
 
   /**
-   * Add a document / consent record to a patient. Only the `documentUrl` (e.g.
-   * an AWS S3 link) is stored — never the file bytes. The record inherits the
-   * patient's registration branch; tenant/patient come from the request context.
+   * Add a document / consent record to a patient. An UPLOADED row stores only
+   * the `documentUrl` (e.g. an AWS S3 link) — never the file bytes; a consent
+   * form CREATED in the app (Consent tab › "Add Form") stores its sanitized
+   * `contentHtml` instead (+ optional `validUpto` / source template). The record
+   * inherits the patient's registration branch; tenant/patient come from the
+   * request context.
    * @param tenantId tenant scope (from the JWT)
    * @param patientId owning patient
    * @param dto validated payload
    * @param actorId acting person id (from the JWT)
    * @returns the created PatientDocument record
    * @throws PatientNotFoundException if the patient doesn't belong to the tenant
+   * @throws PatientDocumentSourceException unless exactly one of
+   *   `documentUrl` / `contentHtml` is sent
+   * @throws PatientDocumentConsentFieldsException for consent-only fields on a
+   *   non-CONSENT row
+   * @throws PatientConsentContentEmptyException if `contentHtml` shows no text
+   * @throws ConsentFormTemplateNotFoundException for an unknown template id
    */
   async addPatientDocument(
     tenantId: string,
@@ -2435,13 +2475,20 @@ export class PatientService {
     actorId?: string,
   ): Promise<PatientDocumentWithPatientName> {
     const patient = await this.ensurePatient(patientId, tenantId);
+    this.assertNewDocumentSource(dto);
+    if (dto.consentFormTemplateId) {
+      await this.assertConsentFormTemplate(tenantId, dto.consentFormTemplateId);
+    }
     const created = await this.prisma.patientDocument.create({
       data: {
         category: dto.category,
         name: dto.name,
         type: dto.type,
         documentDate: new Date(dto.documentDate),
-        documentUrl: dto.documentUrl,
+        documentUrl: dto.documentUrl ?? null,
+        contentHtml: dto.contentHtml ?? null,
+        validUpto: dto.validUpto ? new Date(dto.validUpto) : null,
+        consentFormTemplateId: dto.consentFormTemplateId ?? null,
         tenantId,
         branchId: patient.branchId,
         patientId,
@@ -2504,6 +2551,9 @@ export class PatientService {
    * @param dto validated partial payload
    * @param actorId acting person id (from the JWT)
    * @throws PatientDocumentNotFoundException if missing
+   * @throws PatientDocumentKindChangeException if the update would switch the
+   *   row between an uploaded file and a created consent form
+   * @throws PatientDocumentConsentFieldsException / PatientConsentContentEmptyException
    */
   async updatePatientDocument(
     id: string,
@@ -2517,6 +2567,10 @@ export class PatientService {
       tenantId,
       patientId,
     );
+    this.assertDocumentUpdateKeepsKind(existing, dto);
+    if (dto.consentFormTemplateId) {
+      await this.assertConsentFormTemplate(tenantId, dto.consentFormTemplateId);
+    }
     const updated = await this.prisma.patientDocument.update({
       where: { id },
       data: {
@@ -2525,10 +2579,86 @@ export class PatientService {
         type: dto.type,
         documentDate: dto.documentDate ? new Date(dto.documentDate) : undefined,
         documentUrl: dto.documentUrl,
+        contentHtml: dto.contentHtml,
+        // undefined = leave as is; null = clear.
+        validUpto:
+          dto.validUpto === undefined
+            ? undefined
+            : dto.validUpto
+              ? new Date(dto.validUpto)
+              : null,
+        consentFormTemplateId: dto.consentFormTemplateId,
         updatedBy: actorId ?? null,
       },
     });
     return { ...updated, patientName: existing.patientName };
+  }
+
+  /**
+   * A new document row carries exactly one source — an uploaded file URL or
+   * consent content written in the app — and the consent-only fields only on a
+   * CONSENT row. Created content must show some text.
+   */
+  private assertNewDocumentSource(dto: CreatePatientDocumentDto): void {
+    const hasUrl = dto.documentUrl != null;
+    const hasContent = dto.contentHtml != null;
+    if (hasUrl && hasContent) throw new PatientDocumentSourceException('both');
+    if (!hasUrl && !hasContent) {
+      throw new PatientDocumentSourceException('missing');
+    }
+    if (
+      dto.category !== PatientDocumentCategory.CONSENT &&
+      (hasContent || dto.validUpto || dto.consentFormTemplateId)
+    ) {
+      throw new PatientDocumentConsentFieldsException();
+    }
+    if (hasContent && !hasVisibleRichText(dto.contentHtml)) {
+      throw new PatientConsentContentEmptyException();
+    }
+  }
+
+  /**
+   * An update keeps the row's kind: a created consent form (it has
+   * `contentHtml`) stays a CONSENT row and takes no file URL; an uploaded row
+   * takes no content. Consent-only fields need the (resulting) CONSENT category.
+   */
+  private assertDocumentUpdateKeepsKind(
+    existing: PatientDocument,
+    dto: UpdatePatientDocumentDto,
+  ): void {
+    const isCreated = existing.contentHtml !== null;
+    if (isCreated && dto.documentUrl !== undefined) {
+      throw new PatientDocumentKindChangeException(existing.id, 'CREATED');
+    }
+    if (!isCreated && dto.contentHtml !== undefined) {
+      throw new PatientDocumentKindChangeException(existing.id, 'UPLOADED');
+    }
+    const category = dto.category ?? existing.category;
+    if (
+      category !== PatientDocumentCategory.CONSENT &&
+      (isCreated || dto.validUpto || dto.consentFormTemplateId)
+    ) {
+      throw new PatientDocumentConsentFieldsException();
+    }
+    if (dto.contentHtml !== undefined && !hasVisibleRichText(dto.contentHtml)) {
+      throw new PatientConsentContentEmptyException();
+    }
+  }
+
+  /**
+   * Assert a consent form template exists (not deleted) in the tenant — the
+   * optional "started from" link on a created consent form.
+   * @throws ConsentFormTemplateNotFoundException
+   */
+  private async assertConsentFormTemplate(
+    tenantId: string,
+    templateId: string,
+  ): Promise<void> {
+    const template = await this.prisma.consentFormTemplate.findFirst({
+      where: { id: templateId, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!template) throw new ConsentFormTemplateNotFoundException(templateId);
   }
 
   /**
@@ -3057,6 +3187,79 @@ export class PatientService {
       // Keep the platform default: the time zone only decides which calendar day "today" is.
     }
     return dobFromAge(age, ageType, calendarDayIn(new Date(), timeZone));
+  }
+
+  /**
+   * Record one patient edit in the audit log, with the changed fields (old → new).
+   * When `audit.orderId` names an order OF THIS PATIENT (the edit was saved from
+   * that order's Update Order) and something changed, the row goes on that order's
+   * Audit Trail (`resource_id` = order id, kept forever). Otherwise it is the
+   * ordinary "Updated a patient" row (`resource_id` = patient id). Never throws.
+   */
+  private async recordEditAudit(
+    tenantId: string,
+    before: Patient,
+    after: Patient,
+    audit: PatientEditAudit,
+  ): Promise<void> {
+    try {
+      const ptIds = [before.ptCategoryId, after.ptCategoryId].filter(
+        (v): v is string => !!v && before.ptCategoryId !== after.ptCategoryId,
+      );
+      const ptRows = ptIds.length
+        ? await this.prisma.ptCategory.findMany({
+            where: { id: { in: ptIds }, tenantId },
+            select: { id: true, categoryName: true },
+          })
+        : [];
+      const changes = patientAuditChanges(
+        before,
+        after,
+        new Map(ptRows.map((r) => [r.id, r.categoryName])),
+      );
+      const order = audit.orderId
+        ? await this.prisma.order.findFirst({
+            where: {
+              id: audit.orderId,
+              tenantId,
+              patientId: before.id,
+              deletedAt: null,
+            },
+            select: { id: true, orderCode: true },
+          })
+        : null;
+      if (order && changes.length > 0 && this.orderAuditTrail) {
+        this.orderAuditTrail.record({
+          tenantId,
+          actor: audit.actor,
+          orderId: order.id,
+          orderCode: order.orderCode,
+          event: 'PATIENT_UPDATED',
+          module: AuditModule.PATIENT,
+          action: AuditAction.UPDATE,
+          changes,
+        });
+        return;
+      }
+      const summary = summarizeChanges(changes);
+      this.auditService?.record({
+        tenantId,
+        branchId: audit.actor.branchId,
+        module: AuditModule.PATIENT,
+        action: AuditAction.UPDATE,
+        description: 'Updated a patient',
+        actorPersonId: audit.actor.personId,
+        actorRoleKey: audit.actor.roleKey,
+        actorRoleLabel: audit.actor.roleLabel,
+        ipAddress: audit.actor.ipAddress,
+        resourceId: before.id,
+        metadata: { changes, ...summary } as unknown as Prisma.InputJsonValue,
+      });
+    } catch (err) {
+      this.logger.error(
+        `Patient edit audit failed for ${before.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private async ensurePatient(id: string, tenantId: string): Promise<Patient> {

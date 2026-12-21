@@ -76,4 +76,12 @@ docs {
 
   Wallet/Points/Previous-Dues fields (`deductFromWallet`, `deductFromPoints`,
   `hasClearedPreviousDues`) are accepted but NOT computed this phase (deferred).
+
+  `PAYMENT_BLOCKED_ORDER_INVOICED` (409) when the order is on a live invoice: money for it
+  is recorded on the invoice (its receipts are shared out to the orders). Cancel the invoice first.
+
+  **Order Audit Trail:** this payment change is recorded on its order's Audit
+  Trail (`GET /orders/:id/audit-trail`, module `PAYMENT_DETAILS`): payment
+  amount / mode / Txn ref / date previous → new, plus the order's Paid / Due /
+  payment status, written in the same transaction.
 }

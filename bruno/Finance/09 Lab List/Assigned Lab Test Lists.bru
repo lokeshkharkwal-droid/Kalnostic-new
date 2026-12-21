@@ -1,0 +1,51 @@
+meta {
+  name: Assigned Lab Test Lists
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/b2b-lab-lists/test-lists
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().data;
+  if (Array.isArray(data) && data[0] && data[0].id) bru.setEnvVar("b2bLabTestListId", data[0].id);
+}
+
+docs {
+  # Assigned Lab Test Lists — GET /b2b-lab-lists/test-lists
+
+  The Lab Test List assigned to the caller's referral panel for the caller's
+  branch. Today a panel holds at most ONE test list, so `data` has 0 or 1
+  entries (an array keeps the contract stable).
+
+  ```json
+  {
+    "success": true,
+    "data": [
+      {
+        "id": "<branch_lab_test_lists uuid>",
+        "name": "Corporate",
+        "isDefault": false,          // true = the branch's Walk-in list
+        "priceType": "CUSTOMIZED",   // CUSTOMIZED | PERCENTAGE
+        "copyPriceFrom": null,       // MSRP | MAXIMUM | MINIMUM | ORIGINAL | FRANCHISE | null
+        "copyPercentage": null,
+        "itemCount": 12              // active, default (orderable) tests in the list
+      }
+    ]
+  }
+  ```
+
+  `[]` when the panel has no Lab Test List assigned, the list was deleted, or
+  the panel itself was deleted. No Walk-in fallback is shown here.
+
+  **Errors:** 403 `B2B_LAB_LIST_ACCESS_DENIED` (not a B2B session),
+  403 `FORBIDDEN` (permission `finance:panel_navigation__view_lab_list` revoked).
+}
