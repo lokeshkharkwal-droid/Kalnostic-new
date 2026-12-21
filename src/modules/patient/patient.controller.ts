@@ -1,3 +1,5 @@
+import { AuditActorCtx } from '../../common/decorators/request-audit-actor.decorator';
+import type { RequestAuditActor } from '../../common/utils/audit-actor.util';
 import {
   Body,
   Controller,
@@ -17,6 +19,7 @@ import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.con
 import { PatientService } from './patient.service';
 import { CreatePatientDto } from './dto/create-patient.dto';
 import { UpdatePatientDto } from './dto/update-patient.dto';
+import { UpdatePatientQueryDto } from './dto/update-patient-query.dto';
 import { UpdatePatientNotificationPreferencesDto } from './dto/update-patient-notification-preferences.dto';
 import { ListPatientQueryDto } from './dto/list-patient-query.dto';
 import { CrossTenantLookupQueryDto } from './dto/cross-tenant-lookup-query.dto';
@@ -192,22 +195,25 @@ export class PatientController {
    */
   @Patch(':id')
   @RequirePermission(PERMISSION_KEYS.REG_UPDATE_PATIENT_DETAILS)
-  @Audit({
-    module: AuditModule.PATIENT,
-    action: AuditAction.UPDATE,
-    description: 'Updated a patient',
-  })
+  // Audited by the service: "Updated a patient" with the changed fields (old → new),
+  // or — when saved from an order's Update Order (`?orderId=`) — a row on that
+  // order's Audit Trail. Replaces the generic @Audit row.
   update(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
+    @Query() query: UpdatePatientQueryDto,
     @Body() dto: UpdatePatientDto,
   ) {
-    return this.patientService.update(id, tenantId, dto, {
-      branchId: profile.branchId,
-      actorId: personId,
-    });
+    return this.patientService.update(
+      id,
+      tenantId,
+      dto,
+      { branchId: profile.branchId, actorId: personId },
+      { actor: auditActor, orderId: query.orderId ?? null },
+    );
   }
 
   /**

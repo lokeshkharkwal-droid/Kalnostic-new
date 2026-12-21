@@ -34,6 +34,18 @@ export const configuration = () => ({
     // Per-attempt HTTP timeout (ms) so a hung relay can't block the worker.
     timeoutMs: parseInt(process.env.EXCHANGE_TIMEOUT_MS ?? '15000', 10),
   },
+  siteadminReset: {
+    // Official recipient(s) of the SiteAdmin password-reset OTP + request/completion
+    // notices (comma-separated). PRIVATE: read only here, never stored in the DB,
+    // never returned by any API, never routed through CommunicationService.
+    notifyEmails: process.env.SITEADMIN_RESET_NOTIFY_EMAILS ?? '',
+    // peer_tenant_id stamped on the tenant-less system Exchange send (blank = none).
+    exchangeSystemPeerId: process.env.EXCHANGE_SYSTEM_PEER_ID ?? '',
+    // OTP lifetime (minutes) before it expires.
+    otpTtlMinutes: parseInt(process.env.SITEADMIN_OTP_TTL_MINUTES ?? '10', 10),
+    // Max wrong OTP attempts before the challenge is burned.
+    otpMaxAttempts: parseInt(process.env.SITEADMIN_OTP_MAX_ATTEMPTS ?? '5', 10),
+  },
   subscription: {
     // External subscription microservice powering the business-admin Subscription
     // Plan screen (register / plans / change-plan / bills). When any of

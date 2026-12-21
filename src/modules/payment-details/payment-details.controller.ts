@@ -1,3 +1,5 @@
+import { AuditActorCtx } from '../../common/decorators/request-audit-actor.decorator';
+import type { RequestAuditActor } from '../../common/utils/audit-actor.util';
 import {
   UseGuards,
   Body,
@@ -12,7 +14,6 @@ import {
 import { PermissionGuard } from '../permissions/guards/permission.guard';
 import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
 import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
-import { AuditAction, AuditModule } from '@prisma/client';
 import { PaymentDetailsService } from './payment-details.service';
 import { CreatePaymentDetailsDto } from './dto/create-payment-details.dto';
 import { UpdatePaymentDetailsDto } from './dto/update-payment-details.dto';
@@ -22,7 +23,6 @@ import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
-import { Audit } from '../../common/decorators/audit.decorator';
 
 /**
  * Payment ledger endpoints (`/payments`). Business-authenticated; tenant from the
@@ -35,22 +35,23 @@ export class PaymentDetailsController {
   constructor(private readonly paymentDetailsService: PaymentDetailsService) {}
 
   /** Create a payment against an order. */
+  // Audited by the service: an Order Audit Trail row on the payment's order (old → new),
+  // written with the change, instead of a generic @Audit row.
   @Post()
-  @Audit({
-    module: AuditModule.PAYMENT_DETAILS,
-    action: AuditAction.CREATE,
-    description: 'Created a payment',
-  })
   create(
     @CurrentTenant() tenantId: string,
     @CurrentUser('person_id') personId: string,
     @CurrentProfile() profile: ActiveProfile,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Body() dto: CreatePaymentDetailsDto,
   ) {
-    return this.paymentDetailsService.create(tenantId, personId, dto, {
-      branchId: profile.branchId,
-      profileKey: profile.profileKey,
-    });
+    return this.paymentDetailsService.create(
+      tenantId,
+      personId,
+      dto,
+      { branchId: profile.branchId, profileKey: profile.profileKey },
+      auditActor,
+    );
   }
 
   /** List payments (paginated, optionally filtered by `orderId`). */
@@ -71,18 +72,22 @@ export class PaymentDetailsController {
   /** Update a payment record. */
   @Patch(':id')
   @RequirePermission(PERMISSION_KEYS.FIN_PAYMENTS_EDIT_DIRECT)
-  @Audit({
-    module: AuditModule.PAYMENT_DETAILS,
-    action: AuditAction.UPDATE,
-    description: 'Updated a payment',
-  })
+  // Audited by the service: an Order Audit Trail row on the payment's order (old → new),
+  // written with the change, instead of a generic @Audit row.
   update(
     @CurrentTenant() tenantId: string,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: UpdatePaymentDetailsDto,
   ) {
-    return this.paymentDetailsService.update(id, tenantId, personId, dto);
+    return this.paymentDetailsService.update(
+      id,
+      tenantId,
+      personId,
+      dto,
+      auditActor,
+    );
   }
 
   /**
@@ -93,14 +98,12 @@ export class PaymentDetailsController {
    */
   @Post(':id/revert')
   @RequirePermission(PERMISSION_KEYS.FIN_PAYMENTS_CANCEL_DIRECT)
-  @Audit({
-    module: AuditModule.PAYMENT_DETAILS,
-    action: AuditAction.DELETE,
-    description: 'Reverted a payment',
-  })
+  // Audited by the service: an Order Audit Trail row on the payment's order (old → new),
+  // written with the change, instead of a generic @Audit row.
   revert(
     @CurrentTenant() tenantId: string,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: RevertPaymentDetailsDto,
   ) {
@@ -109,22 +112,26 @@ export class PaymentDetailsController {
       tenantId,
       personId,
       dto.reason,
+      auditActor,
     );
   }
 
   /** Soft-delete a payment record. */
   @Delete(':id')
   @RequirePermission(PERMISSION_KEYS.FIN_PAYMENTS_CANCEL_DIRECT)
-  @Audit({
-    module: AuditModule.PAYMENT_DETAILS,
-    action: AuditAction.DELETE,
-    description: 'Deleted a payment',
-  })
+  // Audited by the service: an Order Audit Trail row on the payment's order (old → new),
+  // written with the change, instead of a generic @Audit row.
   remove(
     @CurrentTenant() tenantId: string,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
   ) {
-    return this.paymentDetailsService.remove(id, tenantId, personId);
+    return this.paymentDetailsService.remove(
+      id,
+      tenantId,
+      personId,
+      auditActor,
+    );
   }
 }

@@ -60,3 +60,43 @@ export class SiteAdminCannotModifySuperOwnerException extends KaltrosException {
     );
   }
 }
+
+/**
+ * 400 — the password-reset challenge is unknown, already used, unverified, or
+ * expired. Deliberately generic (no distinction between the cases) so it cannot
+ * be used to probe which request ids / tokens exist.
+ */
+export class SiteAdminResetInvalidException extends KaltrosException {
+  constructor() {
+    super(
+      'SITEADMIN_RESET_INVALID',
+      'This password reset request is invalid or has expired. Please start again.',
+      {},
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/** 400 — the submitted OTP is incorrect; `attemptsLeft` tells the client how many tries remain. */
+export class SiteAdminResetInvalidOtpException extends KaltrosException {
+  constructor(attemptsLeft: number) {
+    super(
+      'SITEADMIN_RESET_INVALID_OTP',
+      `The OTP is incorrect. ${attemptsLeft} attempt(s) remaining.`,
+      { attemptsLeft },
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/** 429 — too many incorrect OTP attempts; the challenge is burned and a new request is required. */
+export class SiteAdminResetTooManyAttemptsException extends KaltrosException {
+  constructor() {
+    super(
+      'SITEADMIN_RESET_TOO_MANY_ATTEMPTS',
+      'Too many incorrect attempts. Please request a new OTP.',
+      {},
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+}

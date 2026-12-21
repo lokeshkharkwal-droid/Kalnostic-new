@@ -1,0 +1,168 @@
+{
+  "dryRun": false,
+  "legacyTenantId": 999999,
+  "targetTenantId": "571f58dd-d924-415c-b0ff-e7c035e9c1d5",
+  "masterDataId": "0d58824b-93fa-4bc0-91ef-5c089611137b",
+  "totals": {
+    "legacyRows": 1,
+    "created": 1,
+    "skippedExisting": 0,
+    "skippedRadiology": 0,
+    "skippedPanel": 0,
+    "errors": 0
+  },
+  "noteTotals": {
+    "generated": 6,
+    "inferred": 7,
+    "approximated": 9,
+    "dropped": 4
+  },
+  "tests": [
+    {
+      "legacyId": 247330,
+      "testName": "EZHT Migration Test - Fasting Glucose Panel",
+      "testCode": "EZHTMIG-001",
+      "itemType": "diagnostic",
+      "status": "created",
+      "noteCounts": {
+        "generated": 6,
+        "inferred": 7,
+        "approximated": 9,
+        "dropped": 4
+      },
+      "notes": [
+        {
+          "level": "approximated",
+          "path": "completion_time_max_type",
+          "detail": "TAT unit \"Weeks\" converted to Days"
+        },
+        {
+          "level": "approximated",
+          "path": "price",
+          "detail": "prices scaled ×100 and normalized to satisfy min ≤ max ≤ MSRP (legacy ordering differs)"
+        },
+        {
+          "level": "dropped",
+          "path": "primary_category",
+          "detail": "classification \"Biochemistry\" not migrated (§4/§5: left empty, department pending)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[0].resultType",
+          "detail": "result type inferred as QUANTITATIVE (numeric / no options)"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[0].parameterCode",
+          "detail": "parameter code \"GLUCOSE_FASTING\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[0].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[0].notes",
+          "detail": "HTML notes flattened to plain text"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[0].referenceRanges",
+          "detail": "basic range built from result lower/upper limit; stratified ranges left Pending (§2)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[1].resultType",
+          "detail": "result type inferred as QUANTITATIVE (numeric / no options)"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[1].parameterCode",
+          "detail": "parameter code \"HBA1C\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[1].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "dropped",
+          "path": "sample[0].results[1].references",
+          "detail": "1 stratified reference range(s) left Pending — separate migration (§2)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[2].resultType",
+          "detail": "result type inferred as QUANTITATIVE (numeric / no options)"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[2].parameterCode",
+          "detail": "parameter code \"ESTIMATED_MEAN_BLOOD_GLUCOSE\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[2].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "dropped",
+          "path": "sample[0].results[2].formula",
+          "detail": "formula \"28.7 * HbA1c - 46.7\" not migrated (§4: left empty; parameter kept MEASURED)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[3].resultType",
+          "detail": "result type inferred as QUALITATIVE (has result options)"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[3].parameterCode",
+          "detail": "parameter code \"DENGUE_NS1_ANTIGEN\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[3].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[4].resultType",
+          "detail": "result type inferred as QUANTITATIVE (numeric / no options)"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[4].parameterCode",
+          "detail": "parameter code \"CORTISOL_AM_PM_RATIO\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[4].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "dropped",
+          "path": "sample[0].results[4].references",
+          "detail": "1 stratified reference range(s) left Pending — separate migration (§2)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[1].results[0].resultType",
+          "detail": "result type inferred as QUALITATIVE (has result options)"
+        },
+        {
+          "level": "generated",
+          "path": "sample[1].results[0].parameterCode",
+          "detail": "parameter code \"URINE_PROTEIN\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[1].results[0].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        }
+      ],
+      "newId": "0d961ec0-7797-46d6-b4ec-5b277df3becb"
+    }
+  ]
+}

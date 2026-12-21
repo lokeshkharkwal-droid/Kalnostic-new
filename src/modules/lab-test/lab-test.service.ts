@@ -1201,9 +1201,26 @@ export class LabTestService {
           references: t.references,
         }));
 
-      case LabTestListView.VERSION_CONTROL:
-        return tests.map((t) => {
-          const history = this.readVersionHistory(t.versionHistory);
+      case LabTestListView.VERSION_CONTROL: {
+        // `modifiedBy`/`approvedBy` are stored as `Person.id`s; the listing shows
+        // names. One batched lookup for the whole page. An id with no person (or
+        // a blank name) becomes null, which the grid shows as "—".
+        const stored = tests.map((t) => ({
+          t,
+          history: this.readVersionHistory(t.versionHistory),
+        }));
+        const personIds = new Set<string>();
+        for (const v of stored.flatMap((s) => s.history)) {
+          if (v.modifiedBy) personIds.add(v.modifiedBy);
+          if (v.approvedBy) personIds.add(v.approvedBy);
+        }
+        const personNames = await this.personNamesById([...personIds]);
+        return stored.map(({ t, history: raw }) => {
+          const history = raw.map((v) => ({
+            ...v,
+            modifiedBy: this.nameOf(personNames, v.modifiedBy),
+            approvedBy: this.nameOf(personNames, v.approvedBy),
+          }));
           const current = this.currentVersion(history);
           return {
             id: t.id,
@@ -1214,6 +1231,7 @@ export class LabTestService {
             versionHistory: history,
           };
         });
+      }
 
       case LabTestListView.OVERVIEW: {
         const [deptNames, sampleCounts, paramCounts] = await Promise.all([

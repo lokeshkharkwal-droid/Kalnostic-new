@@ -1,7 +1,14 @@
+import { AuditService } from '../audit/audit.service';
+import { OrderAuditTrailService } from '../order-audit-trail/order-audit-trail.service';
+import { summarizeChanges } from '../order-audit-trail/utils/order-audit-diff';
+import type { RequestAuditActor } from '../../common/utils/audit-actor.util';
+import { patientAuditChanges } from './utils/patient-audit.util';
 import { Injectable, Logger } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
+  AuditAction,
+  AuditModule,
   AccountKind,
   AgeType,
   ExternalIdFormat,
@@ -276,6 +283,13 @@ function summarizeFamilyPerson(
 }
 
 /** Context set from the JWT for a write: registration branch + acting person. */
+/** Who edited a patient, and from which order (for the audit log / order Audit Trail). */
+export interface PatientEditAudit {
+  actor: RequestAuditActor;
+  /** The order being updated when the edit was saved from Update Order. */
+  orderId?: string | null;
+}
+
 export interface PatientWriteContext {
   branchId: string | null;
   actorId?: string;
@@ -336,6 +350,11 @@ export class PatientService {
     private readonly externalIdService: ExternalIdService,
     private readonly eventEmitter: EventEmitter2,
     private readonly patientCredentialService: PatientCredentialService,
+    // Audit of patient edits (the PATCH /patients/:id row, old → new) and, for an
+    // edit saved from an order's Update Order, that order's Audit Trail. Optional so
+    // positional unit specs need no change (then nothing is recorded).
+    private readonly auditService?: AuditService,
+    private readonly orderAuditTrail?: OrderAuditTrailService,
   ) {}
 
   /**
@@ -1529,6 +1548,7 @@ export class PatientService {
     tenantId: string,
     dto: UpdatePatientDto,
     ctx: PatientWriteContext = { branchId: null },
+    audit?: PatientEditAudit,
   ): Promise<PatientUpdateResult> {
     const existing = await this.ensurePatient(id, tenantId);
     // A registered patient never goes back to a draft (a draft is hidden in the portal, so she would
@@ -1610,6 +1630,11 @@ export class PatientService {
         if (staffNotice) {
           loginResult = staffNotice;
         }
+      }
+      // Audit row of this edit (old → new); on the order's Audit Trail when it was
+      // saved from that order. Fire-and-forget: never fails the edit.
+      if (audit) {
+        void this.recordEditAudit(tenantId, existing, updated, audit);
       }
       // Fire-and-forget: confirm the profile change to the patient. Handled by
       // ClinicalEventListener (patient_profile_update).
@@ -3162,6 +3187,79 @@ export class PatientService {
       // Keep the platform default: the time zone only decides which calendar day "today" is.
     }
     return dobFromAge(age, ageType, calendarDayIn(new Date(), timeZone));
+  }
+
+  /**
+   * Record one patient edit in the audit log, with the changed fields (old → new).
+   * When `audit.orderId` names an order OF THIS PATIENT (the edit was saved from
+   * that order's Update Order) and something changed, the row goes on that order's
+   * Audit Trail (`resource_id` = order id, kept forever). Otherwise it is the
+   * ordinary "Updated a patient" row (`resource_id` = patient id). Never throws.
+   */
+  private async recordEditAudit(
+    tenantId: string,
+    before: Patient,
+    after: Patient,
+    audit: PatientEditAudit,
+  ): Promise<void> {
+    try {
+      const ptIds = [before.ptCategoryId, after.ptCategoryId].filter(
+        (v): v is string => !!v && before.ptCategoryId !== after.ptCategoryId,
+      );
+      const ptRows = ptIds.length
+        ? await this.prisma.ptCategory.findMany({
+            where: { id: { in: ptIds }, tenantId },
+            select: { id: true, categoryName: true },
+          })
+        : [];
+      const changes = patientAuditChanges(
+        before,
+        after,
+        new Map(ptRows.map((r) => [r.id, r.categoryName])),
+      );
+      const order = audit.orderId
+        ? await this.prisma.order.findFirst({
+            where: {
+              id: audit.orderId,
+              tenantId,
+              patientId: before.id,
+              deletedAt: null,
+            },
+            select: { id: true, orderCode: true },
+          })
+        : null;
+      if (order && changes.length > 0 && this.orderAuditTrail) {
+        this.orderAuditTrail.record({
+          tenantId,
+          actor: audit.actor,
+          orderId: order.id,
+          orderCode: order.orderCode,
+          event: 'PATIENT_UPDATED',
+          module: AuditModule.PATIENT,
+          action: AuditAction.UPDATE,
+          changes,
+        });
+        return;
+      }
+      const summary = summarizeChanges(changes);
+      this.auditService?.record({
+        tenantId,
+        branchId: audit.actor.branchId,
+        module: AuditModule.PATIENT,
+        action: AuditAction.UPDATE,
+        description: 'Updated a patient',
+        actorPersonId: audit.actor.personId,
+        actorRoleKey: audit.actor.roleKey,
+        actorRoleLabel: audit.actor.roleLabel,
+        ipAddress: audit.actor.ipAddress,
+        resourceId: before.id,
+        metadata: { changes, ...summary } as unknown as Prisma.InputJsonValue,
+      });
+    } catch (err) {
+      this.logger.error(
+        `Patient edit audit failed for ${before.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private async ensurePatient(id: string, tenantId: string): Promise<Patient> {

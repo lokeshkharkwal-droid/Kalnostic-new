@@ -38,6 +38,15 @@ export class QueryAuditDto extends PaginationQueryDto {
   @IsString()
   actorPersonId?: string;
 
+  /**
+   * Restrict to events about one resource (`resourceId`), e.g. every Audit Trail
+   * row of one order (the order's id).
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  resourceId?: string;
+
   /** Restrict to events at a specific branch. */
   @IsOptional()
   @IsString()

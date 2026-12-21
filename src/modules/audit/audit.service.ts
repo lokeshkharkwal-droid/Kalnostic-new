@@ -14,6 +14,10 @@ import { PaginatedResult } from '../../common/dto/response.dto';
 import { QueryAuditDto } from './dto/query-audit.dto';
 import { SiteAdminQueryAuditDto } from './dto/siteadmin-query-audit.dto';
 import { AuditNotFoundException } from './exceptions/audit.exceptions';
+import { ORDER_AUDIT_TRAIL } from './entities/audit.entity';
+
+/** Most rows {@link AuditService.findForResource} returns for one resource. */
+const RESOURCE_HISTORY_LIMIT = 500;
 
 /**
  * A unified audit-log row for the SiteAdmin cross-tenant view. Merges two
@@ -213,6 +217,7 @@ export class AuditService {
       where.actorPersonId = query.actorPersonId;
     }
     if (query.branchId !== undefined) where.branchId = query.branchId;
+    if (query.resourceId !== undefined) where.resourceId = query.resourceId;
     const search = query.search?.trim();
     if (search) {
       // "User and description" search: match the actor (person id / role label)
@@ -239,6 +244,25 @@ export class AuditService {
     const total = await this.prisma.auditLog.count({ where });
     const data = await this.enrichActorNames(rows);
     return { data, total, page, limit };
+  }
+
+  /**
+   * Every audit row about one resource (e.g. an order's Audit Trail, where
+   * `resourceId` = the order id), newest first, with actor names resolved.
+   * Capped at {@link RESOURCE_HISTORY_LIMIT} rows: one record's history is small.
+   * @param tenantId tenant scope
+   * @param resourceId the affected resource's id
+   */
+  async findForResource(
+    tenantId: string,
+    resourceId: string,
+  ): Promise<TenantAuditLog[]> {
+    const rows = await this.prisma.auditLog.findMany({
+      where: { tenantId, resourceId, deletedAt: null },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: RESOURCE_HISTORY_LIMIT,
+    });
+    return this.enrichActorNames(rows);
   }
 
   /**
@@ -563,10 +587,13 @@ export class AuditService {
 
     let purged = 0;
     for (const { id: tenantId } of tenants) {
-      const { count } = await this.prisma.withTenant(tenantId, (tx) =>
-        tx.auditLog.deleteMany({
-          where: { tenantId, createdAt: { lt: cutoff } },
-        }),
+      // Order Audit Trail rows (`metadata.trail = 'ORDER'`) are kept forever. Raw SQL on
+      // purpose: a Prisma JSON `NOT { path, equals }` filter is NULL (not true) for rows
+      // without a `trail` key, so it would silently keep every ordinary row as well.
+      const count = await this.prisma.withTenant(
+        tenantId,
+        (tx) =>
+          tx.$executeRaw`DELETE FROM audit_logs WHERE tenant_id = ${tenantId} AND created_at < ${cutoff} AND COALESCE(metadata->>'trail', '') <> ${ORDER_AUDIT_TRAIL}`,
       );
       purged += count;
     }

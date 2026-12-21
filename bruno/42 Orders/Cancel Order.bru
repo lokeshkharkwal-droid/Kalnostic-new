@@ -92,4 +92,9 @@ docs {
   is cancelled too and the phlebotomist slot it held is **released** (the persisted
   reservation counters are decremented in the same transaction), freeing the
   opening for other bookings. Releasing is best-effort and never fails the cancel.
+
+  **Order Audit Trail:** this change is recorded on the order's Audit Trail
+  (`GET /orders/:id/audit-trail`) with the user, time and every changed field's
+  previous → new value, in the same transaction as the change (one `audit_logs`
+  row, `resource_id` = order id, `metadata.trail = 'ORDER'`, kept forever).
 }
