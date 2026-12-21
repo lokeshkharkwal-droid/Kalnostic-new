@@ -79,6 +79,7 @@ import { isValidPhone, normalizePhone } from '../../common/utils/phone.util';
 import { patientSidePersons } from '../../common/utils/account-kind.util';
 import { calendarDayIn, dobFromAge } from '../../common/utils/age-dob.util';
 import { hasVisibleRichText } from '../../common/utils/sanitize-rich-text.util';
+import { fromBranchLocalInstant } from '../../common/utils/tat-working-time.util';
 import { ConsentFormTemplateNotFoundException } from '../consent-form-template/exceptions/consent-form-template.exceptions';
 
 /**
@@ -1148,9 +1149,19 @@ export class PatientService {
       where.branchId = filters.branchId;
     }
     if (filters.dateFrom || filters.dateTo) {
+      // `createdAt` is a UTC instant but the Reg. Date Range filter sends
+      // business-local calendar days (`yyyy-MM-dd`). Turn each day into its
+      // local 00:00 … 23:59:59.999 bound in the tenant zone; a bare
+      // `new Date("2026-12-20")` is UTC midnight at the START of the day, which
+      // made `dateTo` exclude everything registered on that day.
+      const timeZone = await this.tenantTimeZone(tenantId);
       where.createdAt = {};
-      if (filters.dateFrom) where.createdAt.gte = new Date(filters.dateFrom);
-      if (filters.dateTo) where.createdAt.lte = new Date(filters.dateTo);
+      if (filters.dateFrom) {
+        where.createdAt.gte = localDayBound(filters.dateFrom, 'start', timeZone);
+      }
+      if (filters.dateTo) {
+        where.createdAt.lte = localDayBound(filters.dateTo, 'end', timeZone);
+      }
     }
     const search = filters.search?.trim();
     if (search) {
@@ -3174,6 +3185,16 @@ export class PatientService {
     ageType: AgeType | null | undefined,
   ): Promise<Date | null> {
     if (age === null || age === undefined) return null;
+    const timeZone = await this.tenantTimeZone(tenantId);
+    return dobFromAge(age, ageType, calendarDayIn(new Date(), timeZone));
+  }
+
+  /**
+   * The tenant's IANA time zone (its locale setting), falling back to the
+   * platform default `Asia/Kolkata`. Only decides which calendar day an instant
+   * belongs to, so a lookup failure safely keeps the default.
+   */
+  private async tenantTimeZone(tenantId: string): Promise<string> {
     let timeZone = 'Asia/Kolkata'; // platform default (same fallback as the tenant locale)
     try {
       const tenant = await this.prisma.tenant.findUnique({
@@ -3186,7 +3207,7 @@ export class PatientService {
     } catch {
       // Keep the platform default: the time zone only decides which calendar day "today" is.
     }
-    return dobFromAge(age, ageType, calendarDayIn(new Date(), timeZone));
+    return timeZone;
   }
 
   /**
@@ -3341,4 +3362,20 @@ export class PatientService {
     }
     throw e;
   }
+}
+
+/**
+ * A list-filter date bound as a UTC instant. A bare calendar day (`yyyy-MM-dd`)
+ * is read as a business-local day in `timeZone`: `start` → local 00:00:00.000,
+ * `end` → local 23:59:59.999 (inclusive). Any value carrying a time is an exact
+ * instant and passes through unchanged.
+ */
+export function localDayBound(
+  value: string,
+  edge: 'start' | 'end',
+  timeZone: string,
+): Date {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return new Date(value);
+  const clock = edge === 'start' ? 'T00:00:00.000Z' : 'T23:59:59.999Z';
+  return fromBranchLocalInstant(new Date(`${value}${clock}`), timeZone);
 }

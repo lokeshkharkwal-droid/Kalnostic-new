@@ -4440,7 +4440,16 @@ export class OrderService {
     const quoteId = query.quoteId?.trim();
     const search = query.search?.trim();
     if (quoteId) {
-      where.orderCode = { contains: quoteId, mode: 'insensitive' };
+      // The Quotations "Quote ID" box matches the internal order code AND the
+      // user-facing Quote ID (`externalOrderId`, the create form's "Quote ID",
+      // shown under the code in the list) — matching the code alone meant the ID
+      // the user typed on the quote could never be found.
+      and.push({
+        OR: [
+          { orderCode: { contains: quoteId, mode: 'insensitive' } },
+          { externalOrderId: { contains: quoteId, mode: 'insensitive' } },
+        ],
+      });
     } else if (search) {
       where.OR = [
         { orderCode: { contains: search, mode: 'insensitive' } },
@@ -4823,11 +4832,17 @@ export class OrderService {
     if (patientName || patientMobile) {
       const patientWhere: Prisma.PatientWhereInput = {};
       if (patientName) {
-        patientWhere.OR = [
-          { firstName: { contains: patientName, mode: 'insensitive' } },
-          { middleName: { contains: patientName, mode: 'insensitive' } },
-          { lastName: { contains: patientName, mode: 'insensitive' } },
-        ];
+        // Every whitespace-separated word must match one of the name parts, so a
+        // full name ("Asha Sharma") finds the patient whose first + last name it
+        // spans. A single word behaves exactly as before.
+        const nameWords = patientName.split(/\s+/).filter(Boolean);
+        patientWhere.AND = nameWords.map((word) => ({
+          OR: [
+            { firstName: { contains: word, mode: 'insensitive' } },
+            { middleName: { contains: word, mode: 'insensitive' } },
+            { lastName: { contains: word, mode: 'insensitive' } },
+          ],
+        }));
       }
       if (patientMobile) {
         patientWhere.mobile = { contains: patientMobile, mode: 'insensitive' };
