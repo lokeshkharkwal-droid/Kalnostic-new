@@ -290,12 +290,12 @@ export class ListOrdersDto extends PaginationQueryDto {
   @IsEnum(OrderDateType)
   orderDateType?: OrderDateType;
 
-  /** Inclusive lower bound on `orderDate` (ISO-8601 date). */
+  /** Inclusive lower bound on `orderDate` (ISO-8601 date); on a Collection report, on the payment date. */
   @IsOptional()
   @IsDateString()
   dateFrom?: string;
 
-  /** Inclusive upper bound on `orderDate` (ISO-8601 date). */
+  /** Inclusive upper bound on `orderDate` (ISO-8601 date); on a Collection report, on the payment date. */
   @IsOptional()
   @IsDateString()
   dateTo?: string;

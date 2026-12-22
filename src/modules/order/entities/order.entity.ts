@@ -774,6 +774,8 @@ export type BillingRecordRow = BillingOrder & {
   paymentMode?: string;
   paymentReference?: string | null;
   paymentDate?: Date | null;
+  /** When this payment was recorded (Collection report only) — its true time of day. */
+  paymentRecordedAt?: Date;
   /**
    * The `Person.id` who recorded this collected payment (Collection report only —
    * from the source `PaymentDetails.collectedBy`). Resolved to a name in
