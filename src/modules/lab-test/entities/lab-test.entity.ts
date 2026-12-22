@@ -219,11 +219,12 @@ export interface LabTestRefRangeRow {
   parameterName: string;
   method: string | null;
   gender: ReferenceGender;
-  ageFrom: number;
+  // Nullable = "no age restriction" (all ages).
+  ageFrom: number | null;
   /** Unit of `ageFrom` (DAYS | MONTHS | YEARS) — the number alone is meaningless without it. */
-  ageFromUnit: AgeUnit;
-  ageTo: number;
-  ageToUnit: AgeUnit;
+  ageFromUnit: AgeUnit | null;
+  ageTo: number | null;
+  ageToUnit: AgeUnit | null;
   lowerLimit: Prisma.Decimal | null;
   upperLimit: Prisma.Decimal | null;
   displayOfReferenceRange: string | null;
@@ -245,11 +246,12 @@ export interface LabTestRefValueRow {
   parameterName: string;
   method: string | null;
   gender: ReferenceGender;
-  ageFrom: number;
+  // Nullable = "no age restriction" (all ages).
+  ageFrom: number | null;
   /** Unit of `ageFrom` (DAYS | MONTHS | YEARS) — the number alone is meaningless without it. */
-  ageFromUnit: AgeUnit;
-  ageTo: number;
-  ageToUnit: AgeUnit;
+  ageFromUnit: AgeUnit | null;
+  ageTo: number | null;
+  ageToUnit: AgeUnit | null;
   displayValue: string;
 }
 
