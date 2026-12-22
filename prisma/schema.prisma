@@ -3173,10 +3173,13 @@ model LabTestReferenceRange {
   // (`referenceRangeOverlap.ts`); not DB-enforced.
   isDefault    Boolean         @default(false) @map("is_default")
 
-  ageFrom     Int     @default(0) @map("age_from")
-  ageFromUnit AgeUnit @default(YEARS) @map("age_from_unit")
-  ageTo       Int     @default(999) @map("age_to")
-  ageToUnit   AgeUnit @default(YEARS) @map("age_to_unit")
+  // Nullable = "no age restriction" (all ages). The EZHT migration writes NULL
+  // when the legacy "Age Range" checkbox is unchecked; other callers that omit
+  // these still get the 0..999 default (so manual Master Data entry is unchanged).
+  ageFrom     Int?     @default(0) @map("age_from")
+  ageFromUnit AgeUnit? @default(YEARS) @map("age_from_unit")
+  ageTo       Int?     @default(999) @map("age_to")
+  ageToUnit   AgeUnit? @default(YEARS) @map("age_to_unit")
 
   lowerLimit              Decimal?     @map("lower_limit") @db.Decimal(10, 4)
   upperLimit              Decimal?     @map("upper_limit") @db.Decimal(10, 4)
@@ -3222,10 +3225,11 @@ model LabTestReferenceValue {
   method String?
   gender ReferenceGender @default(ALL)
 
-  ageFrom     Int     @default(0) @map("age_from")
-  ageFromUnit AgeUnit @default(YEARS) @map("age_from_unit")
-  ageTo       Int     @default(999) @map("age_to")
-  ageToUnit   AgeUnit @default(YEARS) @map("age_to_unit")
+  // Nullable = "no age restriction" (all ages) — see LabTestReferenceRange.
+  ageFrom     Int?     @default(0) @map("age_from")
+  ageFromUnit AgeUnit? @default(YEARS) @map("age_from_unit")
+  ageTo       Int?     @default(999) @map("age_to")
+  ageToUnit   AgeUnit? @default(YEARS) @map("age_to_unit")
 
   normalValueText         String       @map("normal_value_text")
   displayOfReferenceRange String?      @map("display_of_reference_range")

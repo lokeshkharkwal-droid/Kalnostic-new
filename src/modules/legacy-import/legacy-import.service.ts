@@ -41,22 +41,54 @@ export interface LegacyImportProgress {
   departmentsDone: number;
   testsTotal: number;
   testsProcessed: number;
-  created: number;
+  imported: number;
   skipped: number;
-  errors: number;
+  failed: number;
 }
 
-/** Final summary (written to the job's `result` JSON on success). */
+/** A test intentionally NOT imported, with why (for the "Show Test" dialog). */
+export interface SkippedTestInfo {
+  legacyId: number;
+  name: string;
+  reason: string;
+}
+
+/** A test that genuinely failed to import (nothing was written), with the error. */
+export interface FailedTestInfo {
+  legacyId: number;
+  name: string;
+  error: string;
+}
+
+/**
+ * Final summary (written to the job's `result` JSON on success). Counts reflect
+ * ACTUAL outcomes: `imported` = rows that landed in the DB (a successful write is
+ * never counted as a failure just because a later re-read/formatting step threw);
+ * `failed` = genuine failures where nothing was written. Reference-range results
+ * are tracked independently of lab-test results.
+ */
 export interface LegacyImportSummary {
   departments: { created: number; reused: number };
   tests: {
     total: number;
-    created: number;
+    imported: number;
+    skipped: number;
+    failed: number;
     skippedExisting: number;
     skippedRadiology: number;
     skippedPanel: number;
-    errors: number;
   };
+  referenceRanges: {
+    /** Reference ranges actually written (summed across imported tests). */
+    migrated: number;
+    /** Reference-range entries intentionally skipped during migration
+     *  (invalid/overlapping/duplicate age bands). */
+    skipped: number;
+  };
+  /** Names + reasons of the skipped tests (for the UI "Show Test" dialog). */
+  skippedTests: SkippedTestInfo[];
+  /** Names + error reasons of genuinely failed tests (for the UI dialog). */
+  failedTests: FailedTestInfo[];
 }
 
 /** Per-test outcome (returned to the CLI; not stored on the job row). */
@@ -66,6 +98,15 @@ interface TestOutcome {
   status: string;
   error?: string;
   notes: FieldNote[];
+}
+
+/** Outcome of a single create attempt: a committed write is `imported` even when
+ *  `create()`'s post-commit re-read threw (`committedAfterThrow`). */
+interface CreateOutcome {
+  status: 'imported' | 'failed';
+  id?: string;
+  error?: string;
+  committedAfterThrow?: boolean;
 }
 
 /** Full report returned by {@link LegacyImportService.importLegacyData}. */
@@ -233,9 +274,9 @@ export class LegacyImportService implements OnModuleInit {
       departmentsDone: 0,
       testsTotal: 0,
       testsProcessed: 0,
-      created: 0,
+      imported: 0,
       skipped: 0,
-      errors: 0,
+      failed: 0,
     };
   }
 
@@ -378,12 +419,16 @@ export class LegacyImportService implements OnModuleInit {
         departments: deptSummary,
         tests: {
           total: targetRows.length,
-          created: 0,
+          imported: 0,
+          skipped: 0,
+          failed: 0,
           skippedExisting: 0,
           skippedRadiology: 0,
           skippedPanel: 0,
-          errors: 0,
         },
+        referenceRanges: { migrated: 0, skipped: 0 },
+        skippedTests: [],
+        failedTests: [],
       };
       const tests: TestOutcome[] = [];
 
@@ -399,54 +444,92 @@ export class LegacyImportService implements OnModuleInit {
         const outcome: TestOutcome = {
           legacyId: row.id,
           testName: dto.testName,
-          status: 'created',
+          status: 'imported',
           notes,
+        };
+        // Reference-range stats are tracked independently of the test outcome.
+        const rangeCount = (dto.resultParams ?? []).reduce(
+          (n, p) => n + (p.referenceRanges?.length ?? 0),
+          0,
+        );
+        const rangeSkips = notes.filter((n) => this.isRangeSkipNote(n)).length;
+        /** Count a test's migrated/skipped reference ranges (only when it lands). */
+        const countRanges = (): void => {
+          summary.referenceRanges.migrated += rangeCount;
+          summary.referenceRanges.skipped += rangeSkips;
         };
 
         const kind = itemType.toLowerCase();
         if (kind === 'radiology') {
           outcome.status = 'skipped-radiology';
           summary.tests.skippedRadiology += 1;
+          summary.skippedTests.push({
+            legacyId: row.id,
+            name: dto.testName,
+            reason: 'Radiology item — not a diagnostic lab test',
+          });
         } else if (kind === 'panel') {
           outcome.status = 'skipped-panel';
           summary.tests.skippedPanel += 1;
+          summary.skippedTests.push({
+            legacyId: row.id,
+            name: dto.testName,
+            reason: 'Panel item — imported via the panel flow, not as a test',
+          });
         } else if (done.has(row.id)) {
           outcome.status = 'skipped-existing';
           summary.tests.skippedExisting += 1;
+          summary.skippedTests.push({
+            legacyId: row.id,
+            name: dto.testName,
+            reason: 'Already imported previously',
+          });
         } else if (dryRun) {
           outcome.status = 'would-create';
-          summary.tests.created += 1;
+          summary.tests.imported += 1;
+          countRanges();
         } else {
-          try {
-            const created = await this.createWithCodeRetry(
-              masterData.id,
-              targetTenantId,
-              actorId,
-              dto,
-              row.id,
-            );
-            await this.prisma.runWithTenant(targetTenantId, () =>
-              this.prisma.labTest.update({
-                where: { id: created.id },
-                data: { legacyLabTestId: row.id },
-              }),
-            );
-            summary.tests.created += 1;
-          } catch (e) {
+          const res = await this.createOne(
+            masterData.id,
+            targetTenantId,
+            actorId,
+            dto,
+            row.id,
+          );
+          if (res.status === 'imported') {
+            outcome.status = 'imported';
+            summary.tests.imported += 1;
+            countRanges();
+            if (res.committedAfterThrow) {
+              // The row WAS written; create() threw on its post-commit re-read.
+              // Record it as a note, NOT a failure (the key reporting fix).
+              outcome.notes.push({
+                level: 'approximated',
+                path: 'create',
+                detail: `imported — a post-write step reported an error that did not affect the saved record: ${res.error ?? ''}`,
+              });
+            }
+          } else {
             outcome.status = 'error';
-            outcome.error = messageOf(e);
-            summary.tests.errors += 1;
+            outcome.error = res.error;
+            summary.tests.failed += 1;
+            summary.failedTests.push({
+              legacyId: row.id,
+              name: dto.testName,
+              error: res.error ?? 'Unknown error',
+            });
           }
         }
         tests.push(outcome);
 
-        progress.testsProcessed = i + 1;
-        progress.created = summary.tests.created;
-        progress.skipped =
+        summary.tests.skipped =
           summary.tests.skippedExisting +
           summary.tests.skippedRadiology +
           summary.tests.skippedPanel;
-        progress.errors = summary.tests.errors;
+        progress.testsProcessed = i + 1;
+        progress.imported = summary.tests.imported;
+        progress.skipped = summary.tests.skipped;
+        progress.failed = summary.tests.failed;
         if ((i + 1) % 25 === 0 || i + 1 === targetRows.length) emit();
       }
 
@@ -529,28 +612,152 @@ export class LegacyImportService implements OnModuleInit {
     return { deptMap, summary, map };
   }
 
-  /** Create a lab test, retrying once with a legacy-id-suffixed code/name on a
-   *  unique conflict (duplicate test code/name in the target master data). */
-  private async createWithCodeRetry(
+  /** Whether a transform {@link FieldNote} marks a WHOLE reference range being
+   *  skipped during migration (invalid/overlapping/duplicate age band). Partial
+   *  critical-side skips and other notes are excluded. */
+  private isRangeSkipNote(n: FieldNote): boolean {
+    return n.level === 'dropped' && /reference range skipped/i.test(n.detail);
+  }
+
+  /**
+   * Create one lab test and report the ACTUAL outcome, retrying once with a
+   * legacy-id-suffixed code/name on a duplicate-code conflict.
+   *
+   * The critical bit (issue 2): `LabTestService.create()` writes everything in a
+   * transaction that COMMITS, then does a separate `findById` re-read to build its
+   * return value. If that re-read (or any post-commit step) throws, `create()`
+   * throws even though the row is already saved. So on any throw we VERIFY whether
+   * the row actually landed (`findCommitted`) and, if it did, count it as imported
+   * — a successful DB write is never reported as a failure.
+   */
+  private async createOne(
     masterDataId: string,
     tenantId: string,
     actorId: string,
     dto: ReturnType<typeof transformLabTest>['dto'],
     legacyId: number,
-  ): Promise<{ id: string }> {
+  ): Promise<CreateOutcome> {
+    // Attempt 1 — original code/name.
     try {
-      return await this.prisma.runWithTenant(tenantId, () =>
-        this.labTestService.create(masterDataId, tenantId, actorId, dto),
+      const created = await this.createOnce(
+        masterDataId,
+        tenantId,
+        actorId,
+        dto,
       );
-    } catch (e) {
-      if (!this.isConflict(e)) throw e;
+      await this.stampLegacyId(tenantId, created.id, legacyId);
+      return { status: 'imported', id: created.id };
+    } catch (e1) {
+      const committed = await this.findCommitted(
+        masterDataId,
+        tenantId,
+        dto.testCode,
+      );
+      if (committed) {
+        await this.stampLegacyId(tenantId, committed.id, legacyId);
+        return {
+          status: 'imported',
+          id: committed.id,
+          committedAfterThrow: true,
+          error: messageOf(e1),
+        };
+      }
+      if (!this.isConflict(e1)) {
+        return { status: 'failed', error: messageOf(e1) };
+      }
+      // Duplicate code/name → retry once with a legacy-id suffix.
       const retry = {
         ...dto,
         testCode: `${dto.testCode.slice(0, 44)}-${legacyId}`.slice(0, 50),
         testName: `${dto.testName} (${legacyId})`.slice(0, 255),
       };
-      return this.prisma.runWithTenant(tenantId, () =>
-        this.labTestService.create(masterDataId, tenantId, actorId, retry),
+      try {
+        const created = await this.createOnce(
+          masterDataId,
+          tenantId,
+          actorId,
+          retry,
+        );
+        await this.stampLegacyId(tenantId, created.id, legacyId);
+        return { status: 'imported', id: created.id };
+      } catch (e2) {
+        const committed2 = await this.findCommitted(
+          masterDataId,
+          tenantId,
+          retry.testCode,
+        );
+        if (committed2) {
+          await this.stampLegacyId(tenantId, committed2.id, legacyId);
+          return {
+            status: 'imported',
+            id: committed2.id,
+            committedAfterThrow: true,
+            error: messageOf(e2),
+          };
+        }
+        return { status: 'failed', error: messageOf(e2) };
+      }
+    }
+  }
+
+  /** One `LabTestService.create` call under the tenant's RLS context. */
+  private async createOnce(
+    masterDataId: string,
+    tenantId: string,
+    actorId: string,
+    dto: ReturnType<typeof transformLabTest>['dto'],
+  ): Promise<{ id: string }> {
+    return this.prisma.runWithTenant(tenantId, () =>
+      this.labTestService.create(masterDataId, tenantId, actorId, dto),
+    );
+  }
+
+  /**
+   * Find a just-created, not-yet-stamped lab test by its test code — used to tell
+   * a committed-but-post-read-failed `create()` from a genuine failure. The test
+   * is stamped with `legacyLabTestId` only AFTER it is confirmed, so a row still
+   * missing its stamp with this exact code is the one we just wrote.
+   */
+  private async findCommitted(
+    masterDataId: string,
+    tenantId: string,
+    testCode: string,
+  ): Promise<{ id: string } | null> {
+    return this.prisma.runWithTenant(tenantId, () =>
+      this.prisma.labTest.findFirst({
+        where: {
+          masterDataId,
+          tenantId,
+          testCode,
+          legacyLabTestId: null,
+          deletedAt: null,
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true },
+      }),
+    );
+  }
+
+  /**
+   * Best-effort stamp of the legacy id (the idempotency key). A stamp failure must
+   * NEVER turn a successful import into a failure — it only risks the test being
+   * re-created on a future import; it is logged, not thrown.
+   */
+  private async stampLegacyId(
+    tenantId: string,
+    id: string,
+    legacyId: number,
+  ): Promise<void> {
+    try {
+      await this.prisma.runWithTenant(tenantId, () =>
+        this.prisma.labTest.update({
+          where: { id },
+          data: { legacyLabTestId: legacyId },
+        }),
+      );
+    } catch (e) {
+      this.logger.warn(
+        `Imported lab test ${id} but failed to stamp legacyLabTestId ${legacyId}: ${messageOf(e)}`,
       );
     }
   }

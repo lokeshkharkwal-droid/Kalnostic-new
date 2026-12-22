@@ -44,23 +44,25 @@ export class LabTestReferenceRangeDto {
   @IsOptional()
   isDefault?: boolean;
 
+  // null = "no lower age bound" (all ages). @IsOptional skips validation for
+  // null/undefined, so an unrestricted (migrated) range passes without bounds.
   @IsInt()
   @Min(0)
   @IsOptional()
-  ageFrom?: number;
+  ageFrom?: number | null;
 
   @IsEnum(AgeUnit)
   @IsOptional()
-  ageFromUnit?: AgeUnit;
+  ageFromUnit?: AgeUnit | null;
 
   @IsInt()
   @Min(0)
   @IsOptional()
-  ageTo?: number;
+  ageTo?: number | null;
 
   @IsEnum(AgeUnit)
   @IsOptional()
-  ageToUnit?: AgeUnit;
+  ageToUnit?: AgeUnit | null;
 
   @IsNumber()
   @IsOptional()

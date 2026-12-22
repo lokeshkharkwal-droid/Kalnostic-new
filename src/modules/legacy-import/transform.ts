@@ -247,27 +247,88 @@ function resolveValueLimits(
   return { lower: val, upper: OPEN_UPPER_VALUE }; // lone value, no operator → open above
 }
 
+/** A resolved age band. `null` on a bound means "no age restriction" (all ages),
+ *  stored as NULL in Kalnostics — distinct from an omitted field (DB default). */
+interface ResolvedAge {
+  ageFrom?: number | null;
+  ageFromUnit?: AgeUnit | null;
+  ageTo?: number | null;
+  ageToUnit?: AgeUnit | null;
+}
+
+/** "No age range" — every bound an explicit NULL so the DTO stores NULL rather
+ *  than falling back to the column default (0 Years .. 999 Years). */
+const NO_AGE: ResolvedAge = {
+  ageFrom: null,
+  ageFromUnit: null,
+  ageTo: null,
+  ageToUnit: null,
+};
+
 /**
- * Convert a reference's age fields to numeric age_from/age_to (client rules 3–5):
- * "all" → 0..120y; both numeric → retain the dash range; single value + `<`/`<=`
- * → 0..value; `>`/`>=` → value..120y; `=`/none → value..value. Weeks → days (×7).
+ * Whether the legacy "Age Range" checkbox (`age_range_required`) is CHECKED.
+ * In `sampleUpdate(V3).php` this checkbox is the sole control that enables the
+ * numeric age inputs (`age_range_min/max/type/option`); unchecked disables them.
+ * Absent/blank → the legacy default (`default_reference.age_range_required =
+ * "true"` → checked); an explicit false/0/no/off → unchecked.
+ */
+function ageRangeChecked(v: unknown): boolean {
+  // `str` coerces string/number/boolean (and only those) → a non-empty string,
+  // else null. Absent/blank/unrecognised → the legacy default (checked = "true").
+  const t = (str(v) ?? '').toLowerCase();
+  if (t === '') return true;
+  return !(t === 'false' || t === '0' || t === 'no' || t === 'off');
+}
+
+/**
+ * Convert a reference's age fields to a {@link ResolvedAge}, respecting the
+ * legacy "Age Range" checkbox (client 2026-12-22):
+ *  - Checkbox UNCHECKED → the numeric age range is NOT migrated (→ NULL age),
+ *    even if stale numeric values are present. The gender_option age CATEGORY is
+ *    a separate control the checkbox doesn't govern, so it is still migrated.
+ *  - Checkbox CHECKED → migrate the numeric range (numeric wins over the
+ *    category when both present, #2); "all" or nothing resolvable → NULL; a
+ *    one-sided `<`/`>` operator → an open (NULL) bound on the unbounded side.
+ * Weeks → days (×7).
  */
 function resolveAge(
   ref: LegacyReference,
   notes: FieldNote[],
   path: string,
-): {
-  ageFrom: number;
-  ageFromUnit: AgeUnit;
-  ageTo: number;
-  ageToUnit: AgeUnit;
-} {
-  // Age category (client #1) in gender_option. Client #2: the NUMERIC age range
-  // wins when both are present, so the category band is used ONLY when there is
-  // no numeric age_range_min/max on the row.
+): ResolvedAge {
+  // gender_option carries the age CATEGORY (Newborn/Infant/Child/Adult). It is a
+  // separate control from the Age Range checkbox, so it migrates either way.
   const cat = ageCategoryBand(str(ref.gender_option) ?? '');
   const hasNumericAge =
     num(ref.age_range_min) !== null || num(ref.age_range_max) !== null;
+
+  // ── Age Range checkbox UNCHECKED: ignore the numeric age entirely. ──────────
+  if (!ageRangeChecked(ref.age_range_required)) {
+    if (cat) {
+      notes.push({
+        level: 'inferred',
+        path: `${path}.gender_option`,
+        detail: `age category "${str(ref.gender_option)}" → ${cat.from}${cat.fromUnit}..${cat.to}${cat.toUnit} (numeric age range unchecked)`,
+      });
+      return {
+        ageFrom: cat.from,
+        ageFromUnit: cat.fromUnit,
+        ageTo: cat.to,
+        ageToUnit: cat.toUnit,
+      };
+    }
+    if (hasNumericAge) {
+      notes.push({
+        level: 'dropped',
+        path: `${path}.age_range_required`,
+        detail:
+          'Age Range checkbox unchecked — numeric age not migrated (age left blank)',
+      });
+    }
+    return NO_AGE;
+  }
+
+  // ── Age Range checkbox CHECKED. #2: the numeric range wins over the category. ─
   if (cat && !hasNumericAge) {
     notes.push({
       level: 'inferred',
@@ -291,12 +352,7 @@ function resolveAge(
   const minType = (str(ref.age_range_min_type) ?? '').toLowerCase();
   const maxType = (str(ref.age_range_max_type) ?? '').toLowerCase();
   if (minType === 'all' || maxType === 'all') {
-    return {
-      ageFrom: 0,
-      ageFromUnit: AgeUnit.YEARS,
-      ageTo: AGE_OPEN_UPPER,
-      ageToUnit: AgeUnit.YEARS,
-    };
+    return NO_AGE; // explicit "all ages" → NULL
   }
   const minC = convertAge(ref.age_range_min, ref.age_range_min_type);
   const maxC = convertAge(ref.age_range_max, ref.age_range_max_type);
@@ -316,29 +372,24 @@ function resolveAge(
     };
   }
   const c = minC ?? maxC;
-  if (!c) {
-    return {
-      ageFrom: 0,
-      ageFromUnit: AgeUnit.YEARS,
-      ageTo: AGE_OPEN_UPPER,
-      ageToUnit: AgeUnit.YEARS,
-    };
-  }
+  if (!c) return NO_AGE; // nothing resolvable → NULL
   const op = (str(ref.age_range_option) ?? '').toLowerCase();
   if (op === '<' || op === '<=') {
+    // "below value" → no lower bound (NULL), upper = value.
     return {
-      ageFrom: 0,
-      ageFromUnit: c.unit,
+      ageFrom: null,
+      ageFromUnit: null,
       ageTo: c.value,
       ageToUnit: c.unit,
     };
   }
   if (op === '>' || op === '>=') {
+    // "above value" → lower = value, no upper bound (NULL).
     return {
       ageFrom: c.value,
       ageFromUnit: c.unit,
-      ageTo: AGE_OPEN_UPPER,
-      ageToUnit: AgeUnit.YEARS,
+      ageTo: null,
+      ageToUnit: null,
     };
   }
   return {
@@ -595,10 +646,11 @@ function buildBasicRange(
   return {
     gender: ReferenceGender.ALL,
     unit: str(result.unit)?.slice(0, 255) ?? undefined,
-    ageFrom: 0,
-    ageFromUnit: AgeUnit.YEARS,
-    ageTo: 999,
-    ageToUnit: AgeUnit.YEARS,
+    // Unstratified param-level range → no age restriction (all ages) → NULL.
+    ageFrom: null,
+    ageFromUnit: null,
+    ageTo: null,
+    ageToUnit: null,
     lowerLimit: lower ?? undefined,
     upperLimit: upper ?? undefined,
     isDefault: true,
@@ -703,10 +755,15 @@ function applyCriticalRanges(
         return null;
       }
       const age = resolveAge(ref, notes, `${path}.critical[${i}]`);
+      // NULL (no age restriction) → the all-ages band 0..999 for overlap matching,
+      // so an unstratified critical still covers every normal range.
       return {
         gender: mapRefGender(ref.gender),
-        from: { value: age.ageFrom, unit: age.ageFromUnit },
-        to: { value: age.ageTo, unit: age.ageToUnit },
+        from: {
+          value: age.ageFrom ?? 0,
+          unit: age.ageFromUnit ?? AgeUnit.YEARS,
+        },
+        to: { value: age.ageTo ?? 999, unit: age.ageToUnit ?? AgeUnit.YEARS },
         ...lim,
       };
     })

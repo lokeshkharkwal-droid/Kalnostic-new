@@ -283,18 +283,20 @@ export function resolvePrintStyle(input: {
  */
 export function sortRangesByAgeSpecificity<
   T extends {
-    ageFrom: number;
-    ageFromUnit: AgeUnit;
-    ageTo: number;
-    ageToUnit: AgeUnit;
+    // null = "no age restriction" (all ages) — treated as the widest band so an
+    // unrestricted range sorts as the LEAST specific.
+    ageFrom: number | null;
+    ageFromUnit: AgeUnit | null;
+    ageTo: number | null;
+    ageToUnit: AgeUnit | null;
   },
 >(rows: readonly T[]): T[] {
   return [...rows].sort(
     (a, b) =>
-      rangeAgeInDays(b.ageFrom, b.ageFromUnit) -
-        rangeAgeInDays(a.ageFrom, a.ageFromUnit) ||
-      rangeAgeInDays(a.ageTo, a.ageToUnit) -
-        rangeAgeInDays(b.ageTo, b.ageToUnit),
+      rangeAgeInDays(b.ageFrom ?? 0, b.ageFromUnit ?? AgeUnit.YEARS) -
+        rangeAgeInDays(a.ageFrom ?? 0, a.ageFromUnit ?? AgeUnit.YEARS) ||
+      rangeAgeInDays(a.ageTo ?? 999, a.ageToUnit ?? AgeUnit.YEARS) -
+        rangeAgeInDays(b.ageTo ?? 999, b.ageToUnit ?? AgeUnit.YEARS),
   );
 }
 
@@ -373,10 +375,11 @@ export function rangeAgeMatch(
     ageType: AgeType | null | undefined;
   },
   row: {
-    ageFrom: number;
-    ageFromUnit: AgeUnit;
-    ageTo: number;
-    ageToUnit: AgeUnit;
+    // null = "no age restriction" on that side (all ages).
+    ageFrom: number | null;
+    ageFromUnit: AgeUnit | null;
+    ageTo: number | null;
+    ageToUnit: AgeUnit | null;
   },
   exact?: ExactAge | null,
 ): RangeAgeMatch {
@@ -390,8 +393,8 @@ export function rangeAgeMatch(
       value: patient.age,
       unit: UNIT_OF_AGE_TYPE[patient.ageType ?? AgeType.YEARS],
     },
-    { value: row.ageFrom, unit: row.ageFromUnit },
-    { value: row.ageTo, unit: row.ageToUnit },
+    { value: row.ageFrom ?? 0, unit: row.ageFromUnit ?? AgeUnit.YEARS },
+    { value: row.ageTo ?? 999, unit: row.ageToUnit ?? AgeUnit.YEARS },
   );
 }
 
@@ -414,18 +417,24 @@ const ALL_AGES_UP_TO_YEARS = 120;
  * default band is 0 to 999 Years). Such a range is safe to pick for a patient whose age is not known.
  */
 export function coversAllAges(row: {
-  ageFrom: number;
-  ageFromUnit: AgeUnit;
-  ageTo: number;
-  ageToUnit: AgeUnit;
+  // null = "no age restriction" (all ages).
+  ageFrom: number | null;
+  ageFromUnit: AgeUnit | null;
+  ageTo: number | null;
+  ageToUnit: AgeUnit | null;
 }): boolean {
+  // No lower bound (null) is the same as starting at birth (0).
+  if ((row.ageFrom ?? 0) !== 0) return false;
+  // No upper bound (null) means it runs to end-of-life → covers all ages.
+  if (row.ageTo === null || row.ageTo === undefined) return true;
+  const unit = row.ageToUnit ?? AgeUnit.YEARS;
   const toInYears =
-    row.ageToUnit === AgeUnit.YEARS
+    unit === AgeUnit.YEARS
       ? row.ageTo
-      : row.ageToUnit === AgeUnit.MONTHS
+      : unit === AgeUnit.MONTHS
         ? row.ageTo / 12
         : row.ageTo / 365;
-  return row.ageFrom === 0 && toInYears >= ALL_AGES_UP_TO_YEARS;
+  return toInYears >= ALL_AGES_UP_TO_YEARS;
 }
 
 /**
@@ -444,10 +453,11 @@ export function candidateAgeMatch(
     ageType: AgeType | null | undefined;
   },
   row: {
-    ageFrom: number;
-    ageFromUnit: AgeUnit;
-    ageTo: number;
-    ageToUnit: AgeUnit;
+    // null = "no age restriction" (all ages).
+    ageFrom: number | null;
+    ageFromUnit: AgeUnit | null;
+    ageTo: number | null;
+    ageToUnit: AgeUnit | null;
   },
   exact?: ExactAge | null,
 ): RangeAgeMatch {

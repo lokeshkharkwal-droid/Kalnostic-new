@@ -83,8 +83,8 @@ async function main(): Promise<void> {
       onProgress: (p) =>
         logger.log(
           `[${p.phase}] depts ${p.departmentsDone}/${p.departmentsTotal} | ` +
-            `tests ${p.testsProcessed}/${p.testsTotal} | created ${p.created} ` +
-            `skipped ${p.skipped} errors ${p.errors}`,
+            `tests ${p.testsProcessed}/${p.testsTotal} | imported ${p.imported} ` +
+            `skipped ${p.skipped} failed ${p.failed}`,
         ),
     });
 
@@ -97,8 +97,10 @@ async function main(): Promise<void> {
     const s = report.summary;
     logger.log(
       `${dryRun ? '[DRY RUN] ' : ''}departments: created ${s.departments.created}, reused ${s.departments.reused}; ` +
-        `tests: ${dryRun ? 'would create' : 'created'} ${s.tests.created}, skipped existing ${s.tests.skippedExisting}, ` +
-        `radiology ${s.tests.skippedRadiology}, panel ${s.tests.skippedPanel}, errors ${s.tests.errors} (of ${s.tests.total}).`,
+        `tests: ${dryRun ? 'would import' : 'imported'} ${s.tests.imported}, skipped ${s.tests.skipped} ` +
+        `(existing ${s.tests.skippedExisting}, radiology ${s.tests.skippedRadiology}, panel ${s.tests.skippedPanel}), ` +
+        `failed ${s.tests.failed} (of ${s.tests.total}); ` +
+        `reference ranges: migrated ${s.referenceRanges.migrated}, skipped ${s.referenceRanges.skipped}.`,
     );
     if (dryRun) logger.log('Dry run — nothing written. Re-run with APPLY=1 to import.');
   } finally {

@@ -24,23 +24,24 @@ export class LabTestReferenceValueDto {
   @IsOptional()
   gender?: ReferenceGender;
 
+  // null = "no age bound" (all ages); @IsOptional skips validation for null.
   @IsInt()
   @Min(0)
   @IsOptional()
-  ageFrom?: number;
+  ageFrom?: number | null;
 
   @IsEnum(AgeUnit)
   @IsOptional()
-  ageFromUnit?: AgeUnit;
+  ageFromUnit?: AgeUnit | null;
 
   @IsInt()
   @Min(0)
   @IsOptional()
-  ageTo?: number;
+  ageTo?: number | null;
 
   @IsEnum(AgeUnit)
   @IsOptional()
-  ageToUnit?: AgeUnit;
+  ageToUnit?: AgeUnit | null;
 
   @IsString()
   @MinLength(1)
