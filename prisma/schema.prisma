@@ -3183,6 +3183,9 @@ model LabTestReferenceRange {
   criticalMin             Decimal?     @map("critical_min") @db.Decimal(10, 4)
   criticalMax             Decimal?     @map("critical_max") @db.Decimal(10, 4)
   displayOfReferenceRange String?      @map("display_of_reference_range")
+  /// Free-text note for this reference range (e.g. "Desirable", "Diabetes"),
+  /// ported from the legacy EzHealthTrack per-reference `notes`.
+  notes                   String?
   /// DEPRECATED 2026-11-19 — the style moved to `LabTestResultParam.abnormalFlagLogic`.
   /// No longer read or written by the app (rows take the default); kept only
   /// until the release clean-up migration drops this column.
@@ -3226,6 +3229,9 @@ model LabTestReferenceValue {
 
   normalValueText         String       @map("normal_value_text")
   displayOfReferenceRange String?      @map("display_of_reference_range")
+  /// Free-text note for this reference value, ported from the legacy
+  /// EzHealthTrack per-reference `notes`.
+  notes                   String?
   /// DEPRECATED 2026-11-19 — see `LabTestReferenceRange.abnormalFlagLogic`.
   abnormalFlagLogic       AbnormalFlag @default(BOLD_AND_RED) @map("abnormal_flag_logic")
 
@@ -10458,6 +10464,45 @@ model MasterDataImportJob {
 }
 
 enum MasterDataImportJobStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+  INTERRUPTED
+}
+
+/// SiteAdmin "Import from Legacy Data" job — a one-shot EzHealthTrack → Kalnostics
+/// migration (departments + lab tests) into a business. PLATFORM-LEVEL (SiteAdmin
+/// run, no RLS): `targetTenantId` is a plain column, not a tenant scope. Polled by
+/// the SiteAdmin UI for live progress.
+model LegacyImportJob {
+  id             String                @id @default(uuid())
+  /// Kalnostics tenant the data is imported INTO (the business on /admin/businesses/:id).
+  targetTenantId String                @map("target_tenant_id")
+  /// Source EzHealthTrack business id entered by the admin.
+  legacyTenantId Int                   @map("legacy_tenant_id")
+  status         LegacyImportJobStatus @default(RUNNING)
+  /// Live progress (phase + counts) — see `LegacyImportProgress` in the service.
+  progress       Json
+  /// Summary once SUCCEEDED: `{ departments: {...}, tests: {...} }`.
+  result         Json?
+  /// `{ code, message }` once FAILED / INTERRUPTED.
+  error          Json?
+  /// SiteAdmin id that started it.
+  startedBy      String?               @map("started_by")
+  /// Backend process running it (`host#pm2-instance`); on startup that process
+  /// marks its own leftover RUNNING jobs INTERRUPTED.
+  runner         String?
+  startedAt      DateTime              @default(now()) @map("started_at")
+  finishedAt     DateTime?             @map("finished_at")
+  createdAt      DateTime              @default(now()) @map("created_at")
+  updatedAt      DateTime              @updatedAt @map("updated_at")
+
+  @@index([targetTenantId, createdAt])
+  @@index([status])
+  @@map("legacy_import_jobs")
+}
+
+enum LegacyImportJobStatus {
   RUNNING
   SUCCEEDED
   FAILED

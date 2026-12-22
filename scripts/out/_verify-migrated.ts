@@ -42,11 +42,13 @@ async function main(): Promise<void> {
           const ranges = await prisma.labTestReferenceRange.findMany({ where: { paramId: p.id, deletedAt: null }, orderBy: { sortOrder: 'asc' } });
           for (const r of ranges) {
             console.log('        [range] gender=' + r.gender + ' age=' + r.ageFrom + r.ageFromUnit + '..' + r.ageTo + r.ageToUnit +
-              ' low=' + r.lowerLimit + ' up=' + r.upperLimit + ' disp=' + JSON.stringify(r.displayOfReferenceRange) + ' default=' + r.isDefault);
+              ' low=' + r.lowerLimit + ' up=' + r.upperLimit + ' disp=' + JSON.stringify(r.displayOfReferenceRange) +
+              ' notes=' + JSON.stringify(r.notes) + ' default=' + r.isDefault);
           }
           const vals = await prisma.labTestReferenceValue.findMany({ where: { paramId: p.id, deletedAt: null }, orderBy: { sortOrder: 'asc' } });
           for (const v of vals) {
-            console.log('        [value] gender=' + v.gender + ' normal=' + JSON.stringify(v.normalValueText) + ' disp=' + JSON.stringify(v.displayOfReferenceRange));
+            console.log('        [value] gender=' + v.gender + ' normal=' + JSON.stringify(v.normalValueText) +
+              ' disp=' + JSON.stringify(v.displayOfReferenceRange) + ' notes=' + JSON.stringify(v.notes));
           }
         }
       }

@@ -83,6 +83,12 @@ export class LabTestReferenceRangeDto {
   @MaxLength(255)
   displayOfReferenceRange?: string;
 
+  /** Free-text note for this reference range (e.g. "Desirable"). */
+  @IsString()
+  @IsOptional()
+  @MaxLength(1000)
+  notes?: string;
+
   /**
    * Position of this row in the test's whole Reference Range list (the
    * Master Data editor's drag-to-reorder order, which spans every parameter).

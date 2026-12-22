@@ -87,6 +87,7 @@ export interface LegacyLabTestRow {
   code: string | null;
   primary_category: string | null;
   other_category: string | null;
+  department_id: number | null;
   completion_time_min: string | null;
   completion_time_min_type: string | null;
   completion_time_max: string | null;

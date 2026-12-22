@@ -25,6 +25,7 @@ import { MasterDataModule } from './modules/master-data/master-data.module';
 import { LabTestModule } from './modules/lab-test/lab-test.module';
 import { LabPanelModule } from './modules/lab-panel/lab-panel.module';
 import { LabMetaCodeModule } from './modules/lab-meta-code/lab-meta-code.module';
+import { LegacyImportModule } from './modules/legacy-import/legacy-import.module';
 import { BranchLabTestModule } from './modules/branch-lab-test/branch-lab-test.module';
 import { BranchLabPanelModule } from './modules/branch-lab-panel/branch-lab-panel.module';
 import { BranchLabTestListModule } from './modules/branch-lab-test-list/branch-lab-test-list.module';
@@ -159,6 +160,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     LabTestModule,
     LabPanelModule,
     LabMetaCodeModule,
+    LegacyImportModule,
     BranchLabTestModule,
     BranchLabPanelModule,
     BranchLabTestListModule,

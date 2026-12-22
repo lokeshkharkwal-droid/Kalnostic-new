@@ -20,6 +20,8 @@ export const SITE_ADMIN_PERM = {
   REPORTS_FINANCE: 'reports:finance',
   PAYMENT_RULES_READ: 'payment-rules:read',
   PAYMENT_RULES_WRITE: 'payment-rules:write',
+  // Run a legacy-data import/migration into a business (EzHealthTrack → Kalnostics).
+  MIGRATION_RUN: 'migration:run',
   // super_owner only
   SYSTEM_CONFIG: 'system:config',
   SUBSCRIPTION_PLANS_WRITE: 'subscription-plans:write',
@@ -51,6 +53,7 @@ const FULL_ADMIN: SiteAdminPermission[] = [
   SITE_ADMIN_PERM.REPORTS_FINANCE,
   SITE_ADMIN_PERM.PAYMENT_RULES_READ,
   SITE_ADMIN_PERM.PAYMENT_RULES_WRITE,
+  SITE_ADMIN_PERM.MIGRATION_RUN,
 ];
 
 const SUPER_OWNER: SiteAdminPermission[] = [
