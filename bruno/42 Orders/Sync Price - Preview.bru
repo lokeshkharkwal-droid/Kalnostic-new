@@ -1,0 +1,62 @@
+meta {
+  name: Sync Price - Preview
+  type: http
+  seq: 50
+}
+
+post {
+  url: {{baseUrl}}/orders/{{orderId}}/price-sync/preview
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "decisions": [],
+    "clearLineDiscountItemIds": [],
+    "clearOrderDiscount": false
+  }
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("lists the lines and totals", function () {
+    const d = res.getBody().data;
+    expect(d.lines).to.be.an("array");
+    expect(d.totals).to.have.property("afterSync");
+  });
+}
+
+docs {
+  **Sync price - dry run.** After an order's Referral Panel changed (saved with `PATCH /orders/:id`,
+  lines still at their old prices), shows what re-pricing it from the new panel's list would do.
+  Nothing is saved.
+
+  Needs the "Allow create order" permission (a B2B panel role does not hold it).
+
+  Body (all optional) - the user's choices so far. A missing Delete / Continue choice counts as Continue:
+  - `decisions[]`: `{ orderItemId, decision: "CONTINUE" | "DELETE" }` per off-list test.
+  - `clearLineDiscountItemIds[]`: lines whose manual discount the user clears.
+  - `clearOrderDiscount`: clear the manual order discount.
+
+  Response `data`:
+  - `applicable`, `pricesSynced`, `targetLists { testListId, panelListId, testListName, panelListName }`.
+  - `lines[]`: `orderItemId`, `kind` (TEST / PANEL / DIRECT), `status` (`REPRICED` | `UNCHANGED` |
+    `OFF_LIST` | `DIRECT`), `oldPrice`, `newPrice`, `oldDiscount`, `newDiscount`, `canDelete`,
+    `deleteBlockReason` (`REPORT_APPROVED` | `RESULT_ENTERED` | `SAMPLE_ACCEPTED`),
+    `deleteBlockMessage`, `decision`, `hasManualDiscount`.
+  - `offListCount`, `orderDiscount { oldAmount, newAmount, isManual }`, `payer { type, patientPaid }`.
+  - `totals { current, afterSync }` each `{ gross, discount, net, payable, balance }`.
+  - `warnings[]` (`PREPAID_PANEL`, `PATIENT_PAID_ON_CREDIT_PANEL`) - never block Apply.
+  - `blockers[]` - stop Apply: not applicable, order invoiced, a payment held by a settlement,
+    Delete chosen where not allowed, a discount / TDS rule breached on the new numbers.
+
+  A test is matched to the new list by its Master Data source (never by name or code), in the target
+  list, the active default variant. Errors: 404 `ORDER_NOT_FOUND`; 403 for a B2B session.
+}

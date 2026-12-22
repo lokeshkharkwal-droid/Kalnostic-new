@@ -194,3 +194,58 @@ export function hasValueInPrintedGroup(
     return g === '' || !off.has(g);
   });
 }
+
+/** What the lock needs of one value of a save. */
+export interface GroupLockValue {
+  resultParamId: string;
+  observed1?: string | null;
+  observed2?: string | null;
+  /** A calculated value the technician typed over (it then counts as typed, not computed). */
+  isManualOverride?: boolean;
+}
+
+/**
+ * The groups whose results a save would change while the group is not checked (the "Check" box, CR-04 v4.0, change of 2026-12-21).
+ * An unchecked group is locked: its values are kept and not printed, and nobody edits them until it is checked again. A value
+ * counts as a change only when it differs from what is stored, so a screen that sends a row unchanged is not refused, and a value a
+ * calculated parameter takes from the others is not a typed change (a calculated value is the system's own, unless typed over).
+ * The caller passes the groups that were unchecked before the save and stay unchecked after it, so checking a group and editing it
+ * in one Save works, and so does typing in a group and unchecking it in the same Save.
+ *
+ * @param values the values of the save
+ * @param stored what is stored now for those parameters (observed values), by parameter id; a missing entry means nothing stored
+ * @param params each parameter's group name and whether it is a calculated parameter, by parameter id
+ * @param unprintedGroups the unchecked groups
+ * @returns the unchecked groups a value would change, trimmed, without repeats, in the order met
+ */
+export function valueChangesInUncheckedGroups(
+  values: readonly GroupLockValue[],
+  stored: ReadonlyMap<
+    string,
+    { observed1?: string | null; observed2?: string | null }
+  >,
+  params: ReadonlyMap<
+    string,
+    { groupName?: string | null; calculated: boolean }
+  >,
+  unprintedGroups: readonly string[],
+): string[] {
+  const off = new Set(unprintedGroups.map(groupKey));
+  off.delete('');
+  if (off.size === 0) return [];
+  const text = (v: string | null | undefined): string => (v ?? '').trim();
+  const hit: string[] = [];
+  for (const v of values) {
+    const p = params.get(v.resultParamId);
+    const g = groupKey(p?.groupName);
+    if (!p || g === '' || !off.has(g) || hit.includes(g)) continue;
+    if (p.calculated && v.isManualOverride !== true) continue;
+    const was = stored.get(v.resultParamId);
+    const changed =
+      (v.observed1 !== undefined &&
+        text(v.observed1) !== text(was?.observed1)) ||
+      (v.observed2 !== undefined && text(v.observed2) !== text(was?.observed2));
+    if (changed) hit.push(g);
+  }
+  return hit;
+}

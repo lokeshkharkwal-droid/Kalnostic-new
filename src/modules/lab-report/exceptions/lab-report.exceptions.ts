@@ -442,6 +442,21 @@ export class LabReportStaleGroupSelectionException extends KaltrosException {
 }
 
 /**
+ * 409 — a save (or Clear Results) would change the results of a group whose Check box is off. An unchecked group is locked: its
+ * values are kept and are not printed, and they cannot be changed until the group is checked again (change of 2026-12-21).
+ */
+export class LabReportGroupNotCheckedException extends KaltrosException {
+  constructor(id: string, groups: readonly string[]) {
+    super(
+      'LAB_REPORT_GROUP_NOT_CHECKED',
+      `The results of ${quotedGroupList(groups)} cannot be changed because ${groups.length === 1 ? 'the group is' : 'the groups are'} not checked. Check ${groups.length === 1 ? 'it' : 'them'} first, then save again.`,
+      { id, groups: [...groups] },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
  * 409 — Update Results on a parameter whose group was renamed in Master Data after the report was released: the corrected reading
  * would print under the new name next to its unchanged neighbours under the old one (CR-04 v4.0).
  */

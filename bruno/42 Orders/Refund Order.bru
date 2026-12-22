@@ -65,4 +65,10 @@ docs {
   (`GET /orders/:id/audit-trail`) with the user, time and every changed field's
   previous → new value, in the same transaction as the change (one `audit_logs`
   row, `resource_id` = order id, `metadata.trail = 'ORDER'`, kept forever).
+
+  **Credit panel orders:** when the order's referral panel is a Credit (postpaid) panel, the panel owes the
+  order amount, not the patient, so the patient's payment is refundable up to the order's effective paid
+  amount (not only an overpayment beyond the net). The payment ledger does not record who paid, so the user
+  chooses the amount. After the refund the panel's receivable (net - paid) is the full order amount again.
+  Used after "Sync price" moves an order that the patient already paid onto a Credit panel.
 }

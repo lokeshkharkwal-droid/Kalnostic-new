@@ -6,9 +6,11 @@ import {
   PaymentEntryType,
   PaymentMode,
   Prisma,
+  ReferralClientType,
   TransactionType,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CreditPanelPaymentBlockedException } from '../../common/exceptions/credit-panel-payment-blocked.exception';
 import { ReferralPanelAccessDeniedException } from '../../common/exceptions/referral-panel-access.exception';
 import { getReferralPanelId } from '../../prisma/tenant-context';
 import { PaginatedResult } from '../../common/dto/response.dto';
@@ -216,6 +218,10 @@ export class PaymentDetailsService {
       throw new PaymentOrderCancelledException(dto.orderId);
     }
     await this.assertOrderNotInvoiced(tenantId, dto.orderId, 'create');
+    // An order billed to a Credit panel takes no ordinary payment: the panel pays through its invoice.
+    if ((dto.paidAmount ?? 0) > 0) {
+      await this.assertOrderNotCreditPanel(tenantId, dto.orderId, 'create');
+    }
     // A quotation is an estimate, not a bill — it cannot take a payment.
     assertQuoteTakesNoNewMoney(order.status, dto.paidAmount ?? 0);
     await this.assertCanCollect(tenantId, order, personId);
@@ -235,6 +241,15 @@ export class PaymentDetailsService {
     }
     const { paymentDate, ...rest } = dto;
     const result = await this.prisma.withTenant(tenantId, async (tx) => {
+      // The checks above ran before this transaction; run them again now that the order row is locked, so an invoice or a
+      // panel change committed in between cannot be missed.
+      await this.assertOrderOpenInTx(
+        tx,
+        tenantId,
+        dto.orderId,
+        'create',
+        (dto.paidAmount ?? 0) > 0,
+      );
       const auditBefore = await this.auditBefore(tx, tenantId, dto.orderId);
       const pending = await this.computePendingBalance(
         tx,
@@ -488,6 +503,18 @@ export class PaymentDetailsService {
   ): Promise<PaymentDetailsEntity> {
     const existing = await this.findById(id, tenantId);
     await this.assertOrderNotInvoiced(tenantId, existing.orderId, 'update');
+    // Raising a payment adds money, so it is refused on a Credit-panel order just like a new payment; lowering or
+    // keeping the amount (and editing the mode, date, reference or notes) is fine.
+    if (
+      dto.paidAmount !== undefined &&
+      dto.paidAmount > (existing.paidAmount ?? 0)
+    ) {
+      await this.assertOrderNotCreditPanel(
+        tenantId,
+        existing.orderId,
+        'update',
+      );
+    }
     await this.assertCanCollectForOrder(tenantId, existing.orderId, personId);
     // Raising a payment on a quotation is refused (lowering/keeping is fine).
     if (dto.paidAmount !== undefined) {
@@ -503,6 +530,14 @@ export class PaymentDetailsService {
     }
     const { paymentDate, ...rest } = dto;
     return this.prisma.withTenant(tenantId, async (tx) => {
+      await this.assertOrderOpenInTx(
+        tx,
+        tenantId,
+        existing.orderId,
+        'update',
+        dto.paidAmount !== undefined &&
+          dto.paidAmount > (existing.paidAmount ?? 0),
+      );
       const auditBefore = await this.auditBefore(
         tx,
         tenantId,
@@ -547,6 +582,13 @@ export class PaymentDetailsService {
     await this.assertOrderNotInvoiced(tenantId, existing.orderId, 'delete');
     await this.assertCanCollectForOrder(tenantId, existing.orderId, personId);
     return this.prisma.withTenant(tenantId, async (tx) => {
+      await this.assertOrderOpenInTx(
+        tx,
+        tenantId,
+        existing.orderId,
+        'delete',
+        false,
+      );
       const auditBefore = await this.auditBefore(
         tx,
         tenantId,
@@ -623,6 +665,13 @@ export class PaymentDetailsService {
         ? existing.refundAmount
         : existing.paidAmount;
     return this.prisma.withTenant(tenantId, async (tx) => {
+      await this.assertOrderOpenInTx(
+        tx,
+        tenantId,
+        existing.orderId,
+        'revert',
+        false,
+      );
       const auditBefore = await this.auditBefore(
         tx,
         tenantId,
@@ -697,6 +746,73 @@ export class PaymentDetailsService {
   ): Promise<void> {
     if (await this.isOrderInvoiced(tenantId, orderId)) {
       throw new PaymentBlockedOrderInvoicedException(orderId, action);
+    }
+  }
+
+  /**
+   * Refuse to take a new ordinary payment on an order billed to a Credit (postpaid) panel: the panel's money is
+   * recorded on its invoice, never as a payment on the order. Money already on the order is not affected; a Cash or
+   * Prepaid panel and a walk-in order are never refused. Online payments are checked when they are STARTED (the
+   * payment gateway), not here, so a payment the gateway has already confirmed is always recorded.
+   * @throws CreditPanelPaymentBlockedException when the order's panel is a Credit panel
+   */
+  private async assertOrderNotCreditPanel(
+    tenantId: string,
+    orderId: string,
+    action: 'create' | 'update',
+  ): Promise<void> {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, tenantId, deletedAt: null },
+      select: { referralPanel: { select: { clientType: true } } },
+    });
+    if (order?.referralPanel?.clientType === ReferralClientType.POSTPAID) {
+      throw new CreditPanelPaymentBlockedException(orderId, action);
+    }
+  }
+
+  /**
+   * The same two rules as {@link assertOrderNotInvoiced} and {@link assertOrderNotCreditPanel}, run INSIDE the write's
+   * transaction after the order row is locked. The checks made before the transaction can be overtaken: an invoice created,
+   * or the panel changed to a Credit panel, between the check and the write. Locking first means a competing save either
+   * commits before this one (and is seen here) or waits for it. It reads through `tx` (a lookup made on the service's own
+   * connection inside a transaction would see no rows under enforced row-level security).
+   * @param addsMoney true when the write adds money (the Credit-panel rule applies only then)
+   * @throws PaymentBlockedOrderInvoicedException / PaymentRevertBlockedOrderInvoicedException when the order is on an invoice
+   * @throws CreditPanelPaymentBlockedException when it adds money to a Credit-panel order
+   */
+  private async assertOrderOpenInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+    action: 'create' | 'update' | 'delete' | 'revert',
+    addsMoney: boolean,
+  ): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${tenantId} FOR UPDATE`;
+    const link = await tx.invoiceSourceOrder.findFirst({
+      where: {
+        tenantId,
+        orderId,
+        deletedAt: null,
+        invoice: { deletedAt: null },
+      },
+      select: { id: true },
+    });
+    if (link) {
+      if (action === 'revert') {
+        throw new PaymentRevertBlockedOrderInvoicedException(orderId);
+      }
+      throw new PaymentBlockedOrderInvoicedException(orderId, action);
+    }
+    if (!addsMoney) return;
+    const order = await tx.order.findFirst({
+      where: { id: orderId, tenantId },
+      select: { referralPanel: { select: { clientType: true } } },
+    });
+    if (order?.referralPanel?.clientType === ReferralClientType.POSTPAID) {
+      throw new CreditPanelPaymentBlockedException(
+        orderId,
+        action === 'update' ? 'update' : 'create',
+      );
     }
   }
 

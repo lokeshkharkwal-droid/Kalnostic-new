@@ -13,9 +13,11 @@ import { TenantModule } from '../tenant/tenant.module';
 import { PatientModule } from '../patient/patient.module';
 import { UserDepartmentScopeModule } from '../department/user-department-scope.module';
 import { OrderAuditTrailModule } from '../order-audit-trail/order-audit-trail.module';
+import { ReferralListModule } from '../referral-list/referral-list.module';
 import { OrderController } from './order.controller';
 import { RegistrationReportController } from './registration-report.controller';
 import { OrderService } from './order.service';
+import { OrderPriceSyncService } from './order-price-sync.service';
 
 /**
  * Order Management feature module. Tenant-scoped + branch-level. All foreign
@@ -46,9 +48,10 @@ import { OrderService } from './order.service';
     PatientModule,
     UserDepartmentScopeModule,
     OrderAuditTrailModule,
+    ReferralListModule,
   ],
   controllers: [OrderController, RegistrationReportController],
-  providers: [OrderService],
+  providers: [OrderService, OrderPriceSyncService],
   exports: [OrderService],
 })
 export class OrderModule {}

@@ -6,6 +6,7 @@ import {
   rowHasValue,
   selectPrintedGroups,
   staleGroupSelections,
+  valueChangesInUncheckedGroups,
 } from './group-selection.util';
 
 const row = (group: string, v1 = '', v2 = '') => ({
@@ -191,5 +192,98 @@ describe('groupRenamesSinceFrozen (a reading frozen under another group name)', 
       { paramId: 'p2', from: '', to: 'New' },
       { paramId: 'p3', from: 'Old', to: '' },
     ]);
+  });
+});
+
+describe('valueChangesInUncheckedGroups (an unchecked group is locked, change of 2026-12-21)', () => {
+  const params = new Map([
+    ['a1', { groupName: 'First 24H', calculated: false }],
+    ['a2', { groupName: ' First 24H ', calculated: false }],
+    ['b1', { groupName: 'Second 24H', calculated: false }],
+    ['c1', { groupName: 'Second 24H', calculated: true }],
+    ['u1', { groupName: null, calculated: false }],
+  ]);
+  const stored = new Map([
+    ['a1', { observed1: '5', observed2: null }],
+    ['b1', { observed1: '7', observed2: '' }],
+  ]);
+  const check = (
+    values: Parameters<typeof valueChangesInUncheckedGroups>[0],
+    off: string[],
+  ) => valueChangesInUncheckedGroups(values, stored, params, off);
+
+  it('refuses a changed value in an unchecked group and names the group', () => {
+    expect(
+      check([{ resultParamId: 'a1', observed1: '6' }], ['First 24H']),
+    ).toEqual(['First 24H']);
+  });
+
+  it('a value typed into an empty parameter of an unchecked group is a change', () => {
+    expect(
+      check([{ resultParamId: 'a2', observed1: '9' }], ['First 24H']),
+    ).toEqual(['First 24H']);
+  });
+
+  it('a row sent unchanged is not a change (blank and missing are the same)', () => {
+    expect(
+      check(
+        [
+          { resultParamId: 'a1', observed1: ' 5 ', observed2: '' },
+          { resultParamId: 'b1', observed1: '7' },
+        ],
+        ['First 24H', 'Second 24H'],
+      ),
+    ).toEqual([]);
+  });
+
+  it('a value in a checked group, or in no group, is never refused', () => {
+    expect(
+      check(
+        [
+          { resultParamId: 'b1', observed1: '8' },
+          { resultParamId: 'u1', observed1: '1' },
+        ],
+        ['First 24H'],
+      ),
+    ).toEqual([]);
+  });
+
+  it('an emptied value is a change (clearing is editing)', () => {
+    expect(
+      check([{ resultParamId: 'a1', observed1: '' }], ['First 24H']),
+    ).toEqual(['First 24H']);
+  });
+
+  it('a calculated value that moved is the system own, unless the technician typed over it', () => {
+    expect(
+      check([{ resultParamId: 'c1', observed1: '3.2' }], ['Second 24H']),
+    ).toEqual([]);
+    expect(
+      check(
+        [{ resultParamId: 'c1', observed1: '3.2', isManualOverride: true }],
+        ['Second 24H'],
+      ),
+    ).toEqual(['Second 24H']);
+  });
+
+  it('lists each locked group once, in the order met; a field not sent is not a change', () => {
+    expect(
+      check(
+        [
+          { resultParamId: 'b1', observed1: '1' },
+          { resultParamId: 'a1', observed1: '2' },
+          { resultParamId: 'a2', observed1: '3' },
+          { resultParamId: 'b1', observed2: undefined },
+        ],
+        ['First 24H', 'Second 24H'],
+      ),
+    ).toEqual(['Second 24H', 'First 24H']);
+  });
+
+  it('nothing is unchecked: nothing is refused; an unknown parameter is ignored', () => {
+    expect(check([{ resultParamId: 'a1', observed1: '6' }], [])).toEqual([]);
+    expect(
+      check([{ resultParamId: 'zzz', observed1: '6' }], ['First 24H']),
+    ).toEqual([]);
   });
 });

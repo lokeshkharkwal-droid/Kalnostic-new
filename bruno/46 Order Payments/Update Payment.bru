@@ -42,6 +42,9 @@ docs {
   `BillingMenu_AllowCollectionOfAmountByOtherUser` is off (acting user = JWT
   `person_id`; legacy orders with no `createdBy` stay permissive).
 
+  `PAYMENT_BLOCKED_CREDIT_PANEL_ORDER` (409) when the change RAISES `paidAmount` on an order billed to a Credit
+  (postpaid) panel (more money is refused like a new payment; keeping or lowering the amount, and editing only
+  the mode, date, reference or notes, is allowed).
   `PAYMENT_BLOCKED_ORDER_INVOICED` (409) when the order is on a live invoice.
 
   **Order Audit Trail:** this payment change is recorded on its order's Audit

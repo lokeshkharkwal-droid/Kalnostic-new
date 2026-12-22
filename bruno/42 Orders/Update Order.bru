@@ -66,6 +66,11 @@ tests {
 }
 
 docs {
+  **Credit-panel payment block.** An order billed to a Credit (postpaid) panel takes no ordinary payment: sending
+  NEW money in `payments` for it is refused with `PAYMENT_BLOCKED_CREDIT_PANEL_ORDER` (409), because the panel pays
+  through its finance invoice. Money already on the order is untouched: moving a walk-in order that already holds a payment onto the panel, or re-saving the unchanged ledger, is allowed; only an increase is refused. Taking the panel off in the same request makes it a walk-in again.
+
+
   Update an order (scoped to the caller's tenant). Scalar fields (incl. `status`)
   are patched. When `items` is supplied the list is **diff-applied by stable
   `OrderItem.id`** — see the "items[] diff semantics" section below. When a
@@ -277,4 +282,24 @@ docs {
   (`GET /orders/:id/audit-trail`) with the user, time and every changed field's
   previous → new value, in the same transaction as the change (one `audit_logs`
   row, `resource_id` = order id, `metadata.trail = 'ORDER'`, kept forever).
+
+  Referral fields (`referredByDoctorId`, `referralPanelId`, `internalReferralId`, `externalReferralId`,
+  `b2bClient`): omitted = unchanged, a value = set, **`null` = clear** (`referralPanelId`, `referredByDoctorId`,
+  `internalReferralId`, `externalReferralId`). `ptCategoryId` (optional, `null` = none) stores the Patient Category the lists were
+  resolved with. Changing a referral field is refused with 409 `ORDER_REFERRAL_SETTLEMENT_LOCKED` while a
+  payment of the order is in a settlement (pending, approved, partly settled or settled; a rejected one does not
+  count) made for THAT field's party: `referralPanelId` <-> B2B, `referredByDoctorId` <-> REFERRED_BY,
+  `internalReferralId` <-> INTERNAL_REFERRAL_USER, `externalReferralId` <-> EXTERNAL_REFERRAL_USER. The other
+  referral fields stay editable. Removing a referral (`null`) is a change too. Changing the panel does NOT re-price: kept lines stay
+  at their stored prices until `POST /orders/:id/price-sync` is run.
+
+  Lists: when a referral field or `ptCategoryId` changes and the patch sends NO `branchLabTestListId` /
+  `branchLabPanelListId`, the server resolves the lists of the new referral context and stores them (a list
+  the caller does send wins). This keeps `priceSyncPending` ("Prices not synced") correct for any client.
+
+  Taking the panel OFF a placed order (`referralPanelId: null`) makes the branch's previous-dues and partial-billing
+  rules apply to it. If `previousDuesCleared` > 0 on that save, the amount is BOOKED as a payment on the patient's
+  old unpaid orders at the branch, oldest first, once (the same booking Create Order makes). More than is owed:
+  422 `PREVIOUS_DUES_OVERPAYMENT`; less than the branch requires: `PREVIOUS_DUES_NOT_CLEARED`. Any other re-save of a
+  placed order does not book `previousDuesCleared`.
 }

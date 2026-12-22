@@ -11,6 +11,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { SlotReservationService } from '../phlebotomist-schedule/slot-reservation.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
 import { PaginatedResult, paginated } from '../../common/dto/response.dto';
+import { assertAppointmentCancelAllowedInTx } from '../order/utils/appointment-cancel-guard.util';
 import { CreateAppointmentDto } from './dto/create-appointment.dto';
 import { UpdateAppointmentStatusDto } from './dto/update-appointment-status.dto';
 import { ListAppointmentsDto } from './dto/list-appointments.dto';
@@ -21,7 +22,15 @@ import {
 import {
   AppointmentCodeConflictException,
   AppointmentNotFoundException,
+  AppointmentUseCheckinScreenException,
 } from './exceptions/appointment.exceptions';
+
+/** Appointment statuses that can only be reached after a real check-in; `CHECKED_IN` may be set again from them (Revert). */
+const POST_CHECKIN_STATUSES: AppointmentStatus[] = [
+  AppointmentStatus.CHECKED_IN,
+  AppointmentStatus.IN_PROGRESS,
+  AppointmentStatus.COMPLETED,
+];
 
 /**
  * Appointment status tracking. Tenant-scoped (RLS) + branch-level
@@ -382,6 +391,16 @@ export class AppointmentService {
     dto: UpdateAppointmentStatusDto,
   ): Promise<AppointmentWithHistory> {
     const existing = await this.findById(id, tenantId);
+    // A first-time check-in is not a status change: it needs the payment checks and the lab samples, which only the
+    // Check-In action on the Appointments screen (an order update with `checkIn`) does. This route accepts
+    // CHECKED_IN only from a state that follows a check-in (CHECKED_IN, IN_PROGRESS, COMPLETED), which is what Revert
+    // sends (In Progress back to Checked-In). From NEW, CONFIRMED, RESCHEDULED and CANCELLED it is refused.
+    if (
+      dto.status === AppointmentStatus.CHECKED_IN &&
+      !POST_CHECKIN_STATUSES.includes(existing.status)
+    ) {
+      throw new AppointmentUseCheckinScreenException(id, existing.status);
+    }
     // Linked order booking — cancelling frees the phlebotomist slot; reactivating
     // (out of CANCELLED) re-reserves it.
     const order = await this.prisma.order.findFirst({
@@ -405,6 +424,14 @@ export class AppointmentService {
     const wasCancelled = existing.status === AppointmentStatus.CANCELLED;
     const willCancel = dto.status === AppointmentStatus.CANCELLED;
     await this.prisma.withTenant(tenantId, async (tx) => {
+      // Cancelling only the appointment would leave any money on its order with no refund (and hide it from Outstanding),
+      // and an invoiced order is immutable. Such an appointment is cancelled from Billings, which books the refund. The
+      // guard takes the order row lock first, so a payment or an invoice committed a moment earlier is always seen.
+      if (willCancel && !wasCancelled) {
+        await assertAppointmentCancelAllowedInTx(tx, tenantId, {
+          appointmentId: existing.id,
+        });
+      }
       await this.transitionStatusInTx(
         tx,
         tenantId,

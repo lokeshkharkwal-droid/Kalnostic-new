@@ -533,6 +533,36 @@ describe('PatientPortalService.getHome', () => {
       expect(home.stats.balanceDue).toBe(1590);
     });
 
+    it('counts only live bills: ORDER and APPOINTMENT statuses, never an order whose appointment was cancelled', async () => {
+      const { service, prisma } = build(
+        single({ balance: { sum: 400, bills: 2 } }),
+      );
+      await service.getHome(PERSON);
+      // the balance sum, and the "bills with a balance" count (the one count call that filters on balanceAmount)
+      const countIdx = prisma.order.count.mock.calls.findIndex(
+        (c: unknown[]) =>
+          (c[0] as { where?: { balanceAmount?: unknown } })?.where
+            ?.balanceAmount !== undefined,
+      );
+      expect(countIdx).toBeGreaterThanOrEqual(0);
+      const calls: Array<[jest.Mock, number]> = [
+        [prisma.order.aggregate, 0],
+        [prisma.order.count, countIdx],
+      ];
+      for (const [fn, idx] of calls) {
+        expect(at(fn, 'where.status', idx)).toEqual({
+          in: [OrderStatus.ORDER, OrderStatus.APPOINTMENT],
+        });
+        expect(at(fn, 'where.deletedAt', idx)).toBeNull();
+        expect(at(fn, 'where.NOT', idx)).toEqual({
+          appointment: { is: { status: AppointmentStatus.CANCELLED } },
+        });
+      }
+      expect(at(prisma.order.count, 'where.balanceAmount', countIdx)).toEqual({
+        gt: 0,
+      });
+    });
+
     it('treats a null balance sum as 0', async () => {
       const { service } = build(single({ balance: { sum: null, bills: 0 } }));
       const home = await service.getHome(PERSON);

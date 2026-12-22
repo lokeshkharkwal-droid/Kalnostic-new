@@ -274,6 +274,18 @@ export class OrderReferralPanelNotFoundException extends KaltrosException {
   }
 }
 
+/** 422 - the referenced Patient Category (PT Category) does not exist in the caller's tenant. */
+export class OrderPtCategoryNotFoundException extends KaltrosException {
+  constructor(ptCategoryId: string) {
+    super(
+      'ORDER_PT_CATEGORY_NOT_FOUND',
+      'The referenced patient category does not exist in this tenant',
+      { ptCategoryId },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
 /** 422 — the referenced internal referral does not exist in the caller's tenant. */
 export class OrderInternalReferralNotFoundException extends KaltrosException {
   constructor(internalReferralId: string) {
@@ -378,6 +390,38 @@ export class OrderAlreadyInvoicedException extends KaltrosException {
           ? 'This order cannot be refunded because an invoice has already been generated for this order'
           : 'This order cannot be updated because an invoice has already been generated for this order',
       { id, action },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — an appointment whose order holds money cannot be cancelled from the Appointments status route or the home-visit
+ * collection screen: that cancels only the appointment, leaves the money on the order with no refund, and the cancelled
+ * appointment then drops out of the Outstanding report. Billings → Cancel Order cancels the order and the appointment
+ * together and books the refund.
+ */
+export class AppointmentCancelHoldsMoneyException extends KaltrosException {
+  constructor(orderId: string, held: number) {
+    super(
+      'APPOINTMENT_CANCEL_HOLDS_MONEY',
+      'This appointment holds a payment. Cancel it from Billings so the refund is handled.',
+      { orderId, held },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — an appointment whose order is on an active invoice cannot be cancelled: an invoiced order is immutable and any
+ * money on it belongs to the invoice. Reverting the receipts and cancelling the invoice (Finance) frees it again.
+ */
+export class AppointmentCancelInvoicedException extends KaltrosException {
+  constructor(orderId: string) {
+    super(
+      'APPOINTMENT_CANCEL_INVOICED',
+      'This appointment is on an invoice. Cancel the invoice first (revert any receipt in Finance), then cancel the appointment.',
+      { orderId },
       HttpStatus.CONFLICT,
     );
   }
@@ -1053,6 +1097,123 @@ export class OrderIdempotencyKeyConflictException extends KaltrosException {
       `This submission was already used to create order ${orderCode}. Reload the screen and start a new order.`,
       { orderCode },
       HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — "Sync price" does not apply to this order: it is cancelled, or it is still a
+ * draft / quote / appointment that has not been checked in. Those orders already take
+ * their prices from the current list every time they are saved.
+ */
+export class OrderPriceSyncNotApplicableException extends KaltrosException {
+  constructor(id: string, status: string) {
+    super(
+      'ORDER_PRICE_SYNC_NOT_APPLICABLE',
+      'Sync price applies only to a placed order. Drafts, quotes, appointments that are not checked in, and cancelled orders are re-priced when they are saved.',
+      { id, status },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — a payment of this order is already part of a pending or approved settlement,
+ * so the party it was reserved for would be paid for an order that no longer belongs
+ * to it. Reject the settlement first (a rejected settlement releases its payments).
+ */
+export class OrderPriceSyncSettlementLockedException extends KaltrosException {
+  constructor(orderId: string, settlementIds: string[]) {
+    super(
+      'ORDER_PRICE_SYNC_SETTLEMENT_LOCKED',
+      'A payment of this order is already in a settlement, so its panel cannot be re-priced. Reject the settlement first, then try again.',
+      { orderId, settlementIds },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 - a payment of this order is already in a settlement made for the party that sits in
+ * the referral field being changed (panel, referred-by doctor, internal or external
+ * referral). The payout goes to the party saved on the settlement, so the order must keep
+ * naming it. Reject the settlement first (a rejected settlement releases its payments).
+ */
+export class OrderReferralSettlementLockedException extends KaltrosException {
+  constructor(orderId: string, fieldLabel: string, settlementIds: string[]) {
+    super(
+      'ORDER_REFERRAL_SETTLEMENT_LOCKED',
+      `A payment of this order is already in a settlement for its ${fieldLabel}, so the ${fieldLabel} cannot be changed. Reject the settlement first, then try again.`,
+      { orderId, fieldLabel, settlementIds },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 422 — some tests are not in the new panel's list and the request gave no Delete /
+ * Continue choice for them. Apply needs a choice for every off-list test.
+ */
+export class OrderPriceSyncDecisionRequiredException extends KaltrosException {
+  constructor(orderItemIds: string[]) {
+    super(
+      'ORDER_PRICE_SYNC_DECISION_REQUIRED',
+      "Choose Delete or Continue at previous price for every test that is not in the new panel's list.",
+      { orderItemIds },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — Delete was chosen for a test that cannot be deleted in a price sync: a result
+ * is entered, its report is approved, or the lab has already accepted its sample.
+ * `reason` is one of REPORT_APPROVED / RESULT_ENTERED / SAMPLE_ACCEPTED.
+ */
+export class OrderPriceSyncDeleteNotAllowedException extends KaltrosException {
+  constructor(
+    orderItemId: string,
+    name: string | null,
+    reason: string,
+    message: string,
+  ) {
+    super(
+      'ORDER_PRICE_SYNC_DELETE_NOT_ALLOWED',
+      name ? `${name}: ${message}` : message,
+      { orderItemId, name, reason },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 409 - the order's referral context (panel, doctor, internal / external referral, PT
+ * Category) changed between the moment Sync price resolved the pricing lists and the
+ * moment it locked the order, so the lists it resolved may no longer apply. Nothing was
+ * changed; try again.
+ */
+export class OrderPriceSyncStaleException extends KaltrosException {
+  constructor(orderId: string) {
+    super(
+      'ORDER_PRICE_SYNC_STALE',
+      'This order was changed while its prices were being synced. Nothing was changed; open Sync price again.',
+      { orderId },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 422 - every test of the order was chosen for Delete. An order must keep at least one
+ * test, so at least one off-list test has to be kept (Continue at previous price).
+ */
+export class OrderPriceSyncNoLinesLeftException extends KaltrosException {
+  constructor(orderId: string) {
+    super(
+      'ORDER_PRICE_SYNC_NO_LINES_LEFT',
+      'An order must keep at least one test. Choose Continue at previous price for at least one test.',
+      { orderId },
+      HttpStatus.UNPROCESSABLE_ENTITY,
     );
   }
 }

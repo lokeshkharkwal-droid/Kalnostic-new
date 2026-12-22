@@ -605,6 +605,8 @@ export class PatientPortalService {
       patientId: { in: patientIds },
       deletedAt: null,
       status: { in: BILLABLE_ORDER_STATUSES },
+      // A cancelled appointment keeps the order status APPOINTMENT: it owes nothing.
+      NOT: { appointment: { is: { status: 'CANCELLED' } } },
     };
     const [sum, billsCount] = await Promise.all([
       this.prisma.order.aggregate({
