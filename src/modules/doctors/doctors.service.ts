@@ -56,7 +56,8 @@ export class DoctorsService {
    * name joined. Returns the full array when `page` is omitted, or a paginated
    * envelope when `page` is supplied.
    * @param tenantId tenant scope
-   * @param filters optional `branchId`, `search`, and opt-in `page`/`limit`
+   * @param filters optional `branchId`, `search`, `status` (omitted = any status),
+   *   and opt-in `page`/`limit`
    * @returns the full `{ id, name }[]` array, or a paginated `{ data, total, page, limit }` envelope
    */
   async findOptions(
@@ -64,6 +65,7 @@ export class DoctorsService {
     filters: {
       branchId?: string;
       search?: string;
+      status?: DoctorStatus;
       page?: number;
       limit?: number;
     } = {},
@@ -78,6 +80,9 @@ export class DoctorsService {
     };
     if (filters.branchId) {
       where.branchId = filters.branchId;
+    }
+    if (filters.status) {
+      where.status = filters.status;
     }
     const search = filters.search?.trim();
     if (search) {

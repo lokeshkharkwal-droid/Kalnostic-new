@@ -107,61 +107,66 @@ export class DoctorScheduleService {
 
     const config = this.resolveConfigFromCreate(dto);
     this.validateConfig(config);
+    this.validateOverrides(dto.overrides);
 
     const status = dto.status ?? DoctorScheduleStatus.ACTIVE;
     if (status === DoctorScheduleStatus.ACTIVE) {
       await this.assertNoActiveSchedule(tenantId, dto.doctorId, dto.branchId);
     }
 
-    return this.prisma.withTenant(tenantId, async (tx) => {
-      const schedule = await tx.doctorSchedule.create({
-        data: {
-          tenantId,
-          branchId: dto.branchId,
-          doctorId: dto.doctorId,
-          consultationMode: dto.consultationMode,
-          slotType: dto.slotType,
-          status,
-          startTime: dto.startTime,
-          endTime: dto.endTime,
-          breakStart: dto.breakStart ?? null,
-          breakEnd: dto.breakEnd ?? null,
-          durationMinutes: dto.durationMinutes,
-          slotIntervalMinutes: dto.slotIntervalMinutes,
-          maxPatientsPerSlot: dto.maxPatientsPerSlot,
-          bufferMinutes: dto.bufferMinutes ?? 0,
-          recurrencePattern: dto.recurrencePattern,
-          createdBy: actorId ?? null,
-          updatedBy: actorId ?? null,
-          days: {
-            create: this.dayCreates(tenantId, config),
+    return this.prisma
+      .withTenant(tenantId, async (tx) => {
+        const schedule = await tx.doctorSchedule.create({
+          data: {
+            tenantId,
+            branchId: dto.branchId,
+            doctorId: dto.doctorId,
+            consultationMode: dto.consultationMode,
+            slotType: dto.slotType,
+            status,
+            startTime: dto.startTime,
+            endTime: dto.endTime,
+            breakStart: dto.breakStart ?? null,
+            breakEnd: dto.breakEnd ?? null,
+            durationMinutes: dto.durationMinutes,
+            slotIntervalMinutes: dto.slotIntervalMinutes,
+            maxPatientsPerSlot: dto.maxPatientsPerSlot,
+            bufferMinutes: dto.bufferMinutes ?? 0,
+            recurrencePattern: dto.recurrencePattern,
+            createdBy: actorId ?? null,
+            updatedBy: actorId ?? null,
+            days: {
+              create: this.dayCreates(tenantId, config),
+            },
+            holidays: {
+              create: this.holidayCreates(tenantId, dto.holidays),
+            },
+            overrides: {
+              create: this.overrideCreates(tenantId, dto.overrides),
+            },
           },
-          holidays: {
-            create: this.holidayCreates(tenantId, dto.holidays),
-          },
-          overrides: {
-            create: this.overrideCreates(tenantId, dto.overrides),
-          },
-        },
-        include: DOCTOR_SCHEDULE_DETAIL_INCLUDE,
-      });
+          include: DOCTOR_SCHEDULE_DETAIL_INCLUDE,
+        });
 
-      if (status === DoctorScheduleStatus.ACTIVE) {
-        await this.regenerateFutureSlots(
-          tx,
-          tenantId,
-          dto.branchId,
-          dto.doctorId,
-          schedule.id,
-          config,
-          dto.holidays ?? [],
-          dto.overrides ?? [],
-          dto.horizonWeeks ?? DEFAULT_HORIZON_WEEKS,
-        );
-      }
+        if (status === DoctorScheduleStatus.ACTIVE) {
+          await this.regenerateFutureSlots(
+            tx,
+            tenantId,
+            dto.branchId,
+            dto.doctorId,
+            schedule.id,
+            config,
+            dto.holidays ?? [],
+            dto.overrides ?? [],
+            dto.horizonWeeks ?? DEFAULT_HORIZON_WEEKS,
+          );
+        }
 
-      return schedule;
-    });
+        return schedule;
+      })
+      .catch((e: unknown) =>
+        this.rethrowActiveConflict(e, tenantId, dto.doctorId, dto.branchId),
+      );
   }
 
   /**
@@ -239,6 +244,7 @@ export class DoctorScheduleService {
 
     const config = this.resolveConfigFromUpdate(existing, dto);
     this.validateConfig(config);
+    this.validateOverrides(dto.overrides);
 
     const status = dto.status ?? existing.status;
     if (status === DoctorScheduleStatus.ACTIVE) {
@@ -266,89 +272,134 @@ export class DoctorScheduleService {
         endTime: o.endTime ?? undefined,
       }));
 
-    return this.prisma.withTenant(tenantId, async (tx) => {
-      const data: Prisma.DoctorScheduleUpdateInput = {};
-      if (dto.consultationMode !== undefined) {
-        data.consultationMode = dto.consultationMode;
-      }
-      if (dto.slotType !== undefined) data.slotType = dto.slotType;
-      if (dto.status !== undefined) data.status = dto.status;
-      if (dto.startTime !== undefined) data.startTime = dto.startTime;
-      if (dto.endTime !== undefined) data.endTime = dto.endTime;
-      if (dto.breakStart !== undefined)
-        data.breakStart = dto.breakStart ?? null;
-      if (dto.breakEnd !== undefined) data.breakEnd = dto.breakEnd ?? null;
-      if (dto.durationMinutes !== undefined) {
-        data.durationMinutes = dto.durationMinutes;
-      }
-      if (dto.slotIntervalMinutes !== undefined) {
-        data.slotIntervalMinutes = dto.slotIntervalMinutes;
-      }
-      if (dto.maxPatientsPerSlot !== undefined) {
-        data.maxPatientsPerSlot = dto.maxPatientsPerSlot;
-      }
-      if (dto.bufferMinutes !== undefined) {
-        data.bufferMinutes = dto.bufferMinutes;
-      }
-      if (dto.recurrencePattern !== undefined) {
-        data.recurrencePattern = dto.recurrencePattern;
-      }
-      if (actorId !== undefined) data.updatedBy = actorId;
+    return this.prisma
+      .withTenant(tenantId, async (tx) => {
+        const data: Prisma.DoctorScheduleUpdateInput = {};
+        if (dto.consultationMode !== undefined) {
+          data.consultationMode = dto.consultationMode;
+        }
+        if (dto.slotType !== undefined) data.slotType = dto.slotType;
+        if (dto.status !== undefined) data.status = dto.status;
+        if (dto.startTime !== undefined) data.startTime = dto.startTime;
+        if (dto.endTime !== undefined) data.endTime = dto.endTime;
+        if (dto.breakStart !== undefined)
+          data.breakStart = dto.breakStart ?? null;
+        if (dto.breakEnd !== undefined) data.breakEnd = dto.breakEnd ?? null;
+        if (dto.durationMinutes !== undefined) {
+          data.durationMinutes = dto.durationMinutes;
+        }
+        if (dto.slotIntervalMinutes !== undefined) {
+          data.slotIntervalMinutes = dto.slotIntervalMinutes;
+        }
+        if (dto.maxPatientsPerSlot !== undefined) {
+          data.maxPatientsPerSlot = dto.maxPatientsPerSlot;
+        }
+        if (dto.bufferMinutes !== undefined) {
+          data.bufferMinutes = dto.bufferMinutes;
+        }
+        if (dto.recurrencePattern !== undefined) {
+          data.recurrencePattern = dto.recurrencePattern;
+        }
+        if (actorId !== undefined) data.updatedBy = actorId;
 
-      // Regenerated child config is replaced wholesale. The new rows reuse the
-      // same unique keys (e.g. (scheduleId, dayOfWeek)), so the previous rows
-      // must be hard-deleted — soft-deleting would leave the unique key occupied
-      // and the re-create would collide. Reads already filter deletedAt: null,
-      // so nothing depended on retaining these rows.
-      if (
-        dto.selectedDays !== undefined ||
-        dto.recurrencePattern !== undefined
-      ) {
-        await tx.doctorScheduleDay.deleteMany({
-          where: { scheduleId: id, tenantId },
-        });
-        data.days = { create: this.dayCreates(tenantId, config) };
-      }
-      if (dto.holidays !== undefined) {
-        await tx.doctorScheduleHoliday.deleteMany({
-          where: { scheduleId: id, tenantId },
-        });
-        data.holidays = { create: this.holidayCreates(tenantId, dto.holidays) };
-      }
-      if (dto.overrides !== undefined) {
-        await tx.doctorScheduleOverride.deleteMany({
-          where: { scheduleId: id, tenantId },
-        });
-        data.overrides = {
-          create: this.overrideCreates(tenantId, dto.overrides),
-        };
-      }
+        // Regenerated child config is replaced wholesale. The new rows reuse the
+        // same unique keys (e.g. (scheduleId, dayOfWeek)), so the previous rows
+        // must be hard-deleted — soft-deleting would leave the unique key occupied
+        // and the re-create would collide. Reads already filter deletedAt: null,
+        // so nothing depended on retaining these rows.
+        if (
+          dto.selectedDays !== undefined ||
+          dto.recurrencePattern !== undefined
+        ) {
+          await tx.doctorScheduleDay.deleteMany({
+            where: { scheduleId: id, tenantId },
+          });
+          data.days = { create: this.dayCreates(tenantId, config) };
+        }
+        if (dto.holidays !== undefined) {
+          await tx.doctorScheduleHoliday.deleteMany({
+            where: { scheduleId: id, tenantId },
+          });
+          data.holidays = {
+            create: this.holidayCreates(tenantId, dto.holidays),
+          };
+        }
+        if (dto.overrides !== undefined) {
+          await tx.doctorScheduleOverride.deleteMany({
+            where: { scheduleId: id, tenantId },
+          });
+          data.overrides = {
+            create: this.overrideCreates(tenantId, dto.overrides),
+          };
+        }
 
-      const schedule = await tx.doctorSchedule.update({
-        where: { id },
-        data,
-        include: DOCTOR_SCHEDULE_DETAIL_INCLUDE,
-      });
+        const schedule = await tx.doctorSchedule.update({
+          where: { id },
+          data,
+          include: DOCTOR_SCHEDULE_DETAIL_INCLUDE,
+        });
 
-      if (status === DoctorScheduleStatus.ACTIVE) {
-        await this.regenerateFutureSlots(
-          tx,
+        if (status === DoctorScheduleStatus.ACTIVE) {
+          await this.regenerateFutureSlots(
+            tx,
+            tenantId,
+            existing.branchId,
+            existing.doctorId,
+            id,
+            config,
+            holidays,
+            overrides,
+            dto.horizonWeeks ?? DEFAULT_HORIZON_WEEKS,
+          );
+        } else {
+          // No longer active — retire future unbooked slots.
+          await this.softDeleteFutureUnbookedSlots(tx, tenantId, id);
+        }
+
+        return schedule;
+      })
+      .catch((e: unknown) =>
+        this.rethrowActiveConflict(
+          e,
           tenantId,
-          existing.branchId,
           existing.doctorId,
-          id,
-          config,
-          holidays,
-          overrides,
-          dto.horizonWeeks ?? DEFAULT_HORIZON_WEEKS,
-        );
-      } else {
-        // No longer active — retire future unbooked slots.
-        await this.softDeleteFutureUnbookedSlots(tx, tenantId, id);
-      }
+          existing.branchId,
+        ),
+      );
+  }
 
-      return schedule;
-    });
+  /**
+   * Two concurrent writes can both pass {@link assertNoActiveSchedule}; the
+   * loser then trips the partial unique index
+   * `doctor_schedules_active_doctor_branch_unique` (P2002). Report that as the
+   * same 409 the pre-check gives instead of an unhandled 500. Anything else is
+   * rethrown unchanged.
+   */
+  private async rethrowActiveConflict(
+    e: unknown,
+    tenantId: string,
+    doctorId: string,
+    branchId: string | null,
+  ): Promise<never> {
+    if (
+      e instanceof Prisma.PrismaClientKnownRequestError &&
+      e.code === 'P2002'
+    ) {
+      const winner = await this.prisma.doctorSchedule.findFirst({
+        where: {
+          tenantId,
+          doctorId,
+          branchId,
+          status: DoctorScheduleStatus.ACTIVE,
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+      if (winner) {
+        throw new DoctorScheduleOverlapException(doctorId, branchId, winner.id);
+      }
+    }
+    throw e;
   }
 
   /**
@@ -532,6 +583,28 @@ export class DoctorScheduleService {
   }
 
   /**
+   * An override that gives both times must end after it starts (the same rule as
+   * the working window). One with no times is a day off and is fine.
+   * @throws InvalidScheduleConfigException on an inverted override window
+   */
+  private validateOverrides(
+    overrides: ScheduleOverrideDto[] | undefined,
+  ): void {
+    for (const o of overrides ?? []) {
+      if (
+        o.startTime &&
+        o.endTime &&
+        toMinutes(o.endTime) <= toMinutes(o.startTime)
+      ) {
+        throw new InvalidScheduleConfigException(
+          'Override endTime must be after startTime',
+          { date: o.date, startTime: o.startTime, endTime: o.endTime },
+        );
+      }
+    }
+  }
+
+  /**
    * Reject a second ACTIVE schedule for the same doctor + branch. Backs up the
    * partial unique index (rls.sql) with a friendly 409.
    * @throws DoctorScheduleOverlapException
@@ -563,8 +636,8 @@ export class DoctorScheduleService {
   /**
    * Regenerate future slots for a schedule. Soft-deletes existing **future
    * unbooked** slots, then creates fresh slots across the horizon — skipping any
-   * date/time that still has an active (booked) slot, so booked slots are never
-   * duplicated or disturbed. Past slots are untouched.
+   * slot that would overlap a still-active (booked) slot, so booked slots are
+   * never duplicated, overlapped or disturbed. Past slots are untouched.
    */
   private async regenerateFutureSlots(
     tx: Prisma.TransactionClient,
@@ -588,11 +661,18 @@ export class DoctorScheduleService {
         deletedAt: null,
         slotDate: { gte: today },
       },
-      select: { slotDate: true, startTime: true },
+      select: { slotDate: true, startTime: true, endTime: true },
     });
-    const occupied = new Set(
-      retained.map((s) => `${formatDate(s.slotDate)}|${s.startTime}`),
-    );
+    // Retained slots per date as [start, end) minute ranges: a new slot must not
+    // overlap one (an edited grid can straddle a booked slot without sharing its
+    // start time), so booked patients are never double-booked.
+    const occupied = new Map<string, Array<[number, number]>>();
+    for (const s of retained) {
+      const key = formatDate(s.slotDate);
+      const ranges = occupied.get(key) ?? [];
+      ranges.push([toMinutes(s.startTime), toMinutes(s.endTime)]);
+      occupied.set(key, ranges);
+    }
 
     const holidaySet = new Set(
       holidays.map((h) => formatDate(toUtcDateOnly(h.date))),
@@ -648,8 +728,14 @@ export class DoctorScheduleService {
         ) {
           continue;
         }
+        if (
+          (occupied.get(dateStr) ?? []).some(
+            ([bs, be]) => t < be && bs < slotEnd,
+          )
+        ) {
+          continue;
+        }
         const startStr = fromMinutes(t);
-        if (occupied.has(`${dateStr}|${startStr}`)) continue;
 
         rows.push({
           tenantId,
