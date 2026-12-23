@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import {
   AppointmentStatus,
   DoctorScheduleStatus,
+  DoctorStatus,
   DoctorType,
   Prisma,
 } from '@prisma/client';
@@ -40,7 +41,7 @@ interface EnrichedRow {
   assignedAppointments: number;
   completedAppointments: number;
   status: ListRow['status'];
-  currentStatus: 'Active' | 'On Leave';
+  currentStatus: 'Active' | 'Inactive' | 'On Leave';
 }
 
 /**
@@ -110,7 +111,12 @@ export class DoctorListService {
       assignedAppointments: assigned.get(d.id) ?? 0,
       completedAppointments: completed.get(d.id) ?? 0,
       status: d.status,
-      currentStatus: onLeave.has(d.id) ? 'On Leave' : 'Active',
+      currentStatus:
+        d.status === DoctorStatus.INACTIVE
+          ? 'Inactive'
+          : onLeave.has(d.id)
+            ? 'On Leave'
+            : 'Active',
     }));
 
     this.sort(enriched, query.sortBy, query.sortOrder ?? 'asc');
@@ -244,7 +250,8 @@ export class DoctorListService {
       case 'speciality':
         return this.cmpStr(a.speciality, b.speciality);
       case 'status':
-        return this.cmpStr(a.status, b.status);
+        // The Status column displays currentStatus, so sort by it.
+        return this.cmpStr(a.currentStatus, b.currentStatus);
       case 'name':
       default:
         return this.cmpStr(a.name, b.name);

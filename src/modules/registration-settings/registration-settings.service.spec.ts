@@ -1,6 +1,7 @@
 import { PrismaService } from '../../prisma/prisma.service';
 import { BranchService } from '../branch/branch.service';
 import { RegistrationSettingsService } from './registration-settings.service';
+import { SaveRegistrationSettingsDto } from './dto/save-registration-settings.dto';
 import { ConflictingDiscountModeException } from './exceptions/registration-settings.exceptions';
 import { ValidationException } from '../../common/exceptions/kaltros.exception';
 
@@ -126,6 +127,53 @@ describe('RegistrationSettingsService', () => {
         service.saveForBranch('t1', 'b1', {
           ChargesAndDeductions_MinimumTdsPercent: 15,
         }),
+      ).rejects.toThrow(ValidationException);
+    });
+
+    // The DTO class as the ValidationPipe builds it: every setting that was not sent is
+    // present as `undefined`, which used to hide the saved value from these checks.
+    const received = (sent: Partial<SaveRegistrationSettingsDto>) =>
+      Object.assign(new SaveRegistrationSettingsDto(), {
+        ChargesAndDeductions_MaximumTdsPercent: undefined,
+        ChargesAndDeductions_AllowOrderDiscountOnly: undefined,
+        ...sent,
+      });
+
+    it('checks a partial patch against the saved row, not against its unsent fields', async () => {
+      prismaMock.registrationSetting.findUnique.mockResolvedValue({
+        ChargesAndDeductions_MinimumTdsPercent: 10,
+        ChargesAndDeductions_MaximumTdsPercent: 20,
+        ChargesAndDeductions_AllowOrderDiscountOnly: true,
+      });
+
+      await expect(
+        service.saveForBranch(
+          't1',
+          'b1',
+          received({ ChargesAndDeductions_MinimumTdsPercent: 21 }),
+        ),
+      ).rejects.toThrow(ValidationException);
+      await expect(
+        service.saveForBranch(
+          't1',
+          'b1',
+          received({ ChargesAndDeductions_AllowLineDiscountOnly: true }),
+        ),
+      ).rejects.toThrow(ConflictingDiscountModeException);
+      expect(prismaMock.registrationSetting.upsert).not.toHaveBeenCalled();
+    });
+
+    it('checks a partial patch of the business-wide row the same way', async () => {
+      prismaMock.registrationSetting.findFirst.mockResolvedValue({
+        id: 'r1',
+        ChargesAndDeductions_MaximumTdsPercent: 20,
+      });
+
+      await expect(
+        service.saveTenantLevel(
+          't1',
+          received({ ChargesAndDeductions_MinimumTdsPercent: 21 }),
+        ),
       ).rejects.toThrow(ValidationException);
     });
 

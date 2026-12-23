@@ -5,11 +5,14 @@ import {
   AppointmentStatusHistory,
   ExternalIdFormat,
   ExternalIdPurpose,
+  PaymentStatus,
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SlotReservationService } from '../phlebotomist-schedule/slot-reservation.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
+import { RegistrationSettingsService } from '../registration-settings/registration-settings.service';
+import { AppointmentPaymentRequiredException } from '../order/exceptions/order.exceptions';
 import { PaginatedResult, paginated } from '../../common/dto/response.dto';
 import { assertAppointmentCancelAllowedInTx } from '../order/utils/appointment-cancel-guard.util';
 import { CreateAppointmentDto } from './dto/create-appointment.dto';
@@ -46,6 +49,7 @@ export class AppointmentService {
     private readonly prisma: PrismaService,
     private readonly slotReservation: SlotReservationService,
     private readonly externalIdService: ExternalIdService,
+    private readonly registrationSettingsService: RegistrationSettingsService,
   ) {}
 
   /**
@@ -97,7 +101,7 @@ export class AppointmentService {
       this.rethrowConflict(e);
       throw e;
     }
-    return this.findById(createdId, tenantId);
+    return this.findById(createdId, tenantId, null);
   }
 
   /**
@@ -337,17 +341,25 @@ export class AppointmentService {
   }
 
   /**
-   * Fetch one appointment (with its status history) scoped to the tenant.
+   * Fetch one appointment (with its status history) scoped to the tenant and the
+   * caller's active branch.
    * @param id appointment id
    * @param tenantId tenant scope
-   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant
+   * @param branchId active branch; null = tenant-wide (tenant-level profiles)
+   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant/other branch
    */
   async findById(
     id: string,
     tenantId: string,
+    branchId: string | null,
   ): Promise<AppointmentWithHistory> {
     const appointment = await this.prisma.appointment.findFirst({
-      where: { id, tenantId, deletedAt: null },
+      where: {
+        id,
+        tenantId,
+        deletedAt: null,
+        ...(branchId ? { branchId } : {}),
+      },
       include: APPOINTMENT_INCLUDE,
     });
     if (!appointment) {
@@ -360,13 +372,15 @@ export class AppointmentService {
    * Return an appointment's status-history log (newest first), tenant-scoped.
    * @param id appointment id
    * @param tenantId tenant scope
-   * @throws AppointmentNotFoundException if the appointment is missing
+   * @param branchId active branch; null = tenant-wide
+   * @throws AppointmentNotFoundException if missing or at another branch
    */
   async findHistory(
     id: string,
     tenantId: string,
+    branchId: string | null,
   ): Promise<AppointmentStatusHistory[]> {
-    await this.findById(id, tenantId);
+    await this.findById(id, tenantId, branchId);
     return this.prisma.appointmentStatusHistory.findMany({
       where: { appointmentId: id, tenantId, deletedAt: null },
       orderBy: { createdAt: 'desc' },
@@ -379,18 +393,22 @@ export class AppointmentService {
    * person from the JWT.
    * @param id appointment id
    * @param tenantId tenant scope
+   * @param branchId active branch; null = tenant-wide
    * @param personId acting person id (from JWT)
    * @param dto new status + optional notes
    * @returns the updated appointment with its history
-   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant
+   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant/other branch
+   * @throws AppointmentPaymentRequiredException on a first check-in that is not fully
+   *   paid while the branch allows check-in for paid appointments only
    */
   async updateStatus(
     id: string,
     tenantId: string,
+    branchId: string | null,
     personId: string | null,
     dto: UpdateAppointmentStatusDto,
   ): Promise<AppointmentWithHistory> {
-    const existing = await this.findById(id, tenantId);
+    const existing = await this.findById(id, tenantId, branchId);
     // A first-time check-in is not a status change: it needs the payment checks and the lab samples, which only the
     // Check-In action on the Appointments screen (an order update with `checkIn`) does. This route accepts
     // CHECKED_IN only from a state that follows a check-in (CHECKED_IN, IN_PROGRESS, COMPLETED), which is what Revert
@@ -407,6 +425,10 @@ export class AppointmentService {
       where: { appointmentId: id, tenantId, deletedAt: null },
       select: {
         branchId: true,
+        checkedInAt: true,
+        paymentStatus: true,
+        netAmount: true,
+        paidAmount: true,
         diagnostics: {
           select: {
             isHomeVisit: true,
@@ -417,6 +439,27 @@ export class AppointmentService {
         },
       },
     });
+    // "Allow Check-in for Paid Appointments Only" (Registration Settings →
+    // Appointment): the same rule OrderService.update applies to the Check-In
+    // form. Only the FIRST check-in counts, so reverting In Progress → Checked-In
+    // is never blocked.
+    if (
+      dto.status === AppointmentStatus.CHECKED_IN &&
+      order?.branchId &&
+      !order.checkedInAt &&
+      order.paymentStatus !== PaymentStatus.PAID
+    ) {
+      const settings = await this.registrationSettingsService.getForBranch(
+        tenantId,
+        order.branchId,
+      );
+      if (settings.Appointment_AllowCheckInForPaidAppointmentsOnly) {
+        throw new AppointmentPaymentRequiredException(
+          order.netAmount,
+          order.paidAmount,
+        );
+      }
+    }
     const reservation = this.homeVisitReservation(
       order?.branchId ?? null,
       order?.diagnostics,
@@ -461,17 +504,22 @@ export class AppointmentService {
         }
       }
     });
-    return this.findById(id, tenantId);
+    return this.findById(id, tenantId, branchId);
   }
 
   /**
    * Soft-delete an appointment (sets `deletedAt`; history rows are preserved).
    * @param id appointment id
    * @param tenantId tenant scope
-   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant
+   * @param branchId active branch; null = tenant-wide
+   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant/other branch
    */
-  async remove(id: string, tenantId: string): Promise<Appointment> {
-    await this.findById(id, tenantId);
+  async remove(
+    id: string,
+    tenantId: string,
+    branchId: string | null,
+  ): Promise<Appointment> {
+    await this.findById(id, tenantId, branchId);
     return this.prisma.appointment.update({
       where: { id },
       data: { deletedAt: new Date() },

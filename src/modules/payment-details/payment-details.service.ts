@@ -267,6 +267,9 @@ export class PaymentDetailsService {
           tenantId,
           branchId: order.branchId,
           paymentDate: paymentDate ? new Date(paymentDate) : null,
+          // Who took the money — not necessarily the order's creator, whom the
+          // Collection report falls back to when no collector is recorded.
+          collectedBy: personId,
           // What this payment was collected FOR (patient transaction page). A
           // standalone collection on an appointment order is still APPOINTMENT;
           // on a normal order it's a later BILL payment (vs. the inline ORDER

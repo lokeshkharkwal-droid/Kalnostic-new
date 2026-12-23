@@ -408,11 +408,16 @@ export class AuthService {
     activeBranchId: string | null,
     activeProfile: string | null,
   ): Promise<JwtPayload> {
-    const [person, allProfiles] = await Promise.all([
+    const [person, allProfiles, credentials] = await Promise.all([
       this.prisma.person.findFirst({
         where: { id: personId, deletedAt: null },
       }),
       this.usersService.getPersonProfiles(personId),
+      // Login username for the app-shell label (platform table, no RLS).
+      this.prisma.personCredentials.findUnique({
+        where: { personId },
+        select: { systemUsername: true },
+      }),
     ]);
 
     // Resolve tenant context, with a fallback when ownerTenantId has no profiles.
@@ -507,6 +512,12 @@ export class AuthService {
       profiles: profileEntries,
       is_patient: person?.isPatient ?? false,
       platform_mrn: person?.platformMrn ?? null,
+      username: credentials?.systemUsername ?? null,
+      display_name:
+        [person?.firstName, person?.lastName]
+          .map((part) => part?.trim())
+          .filter(Boolean)
+          .join(' ') || null,
       referral_panel_id: resolveReferralPanelClaim(
         allProfiles,
         effectiveBranchId,

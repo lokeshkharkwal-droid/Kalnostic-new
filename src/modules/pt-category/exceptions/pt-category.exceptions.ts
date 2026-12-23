@@ -81,6 +81,18 @@ export class CannotModifyGeneralPtCategoryException extends KaltrosException {
   }
 }
 
+/** 422 — "General" is the branch's default category, so it cannot be switched off. */
+export class GeneralPtCategoryIsDefaultException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'GENERAL_PT_CATEGORY_IS_DEFAULT',
+      'The "General" PT category is the default and cannot be switched off. Make another category the default first.',
+      { id },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
 /** 400 — the caller has no active branch profile, required for PT category scoping. */
 export class ActiveBranchRequiredException extends KaltrosException {
   constructor() {

@@ -16,7 +16,11 @@ import { InvalidCredentialsException } from './exceptions/auth.exceptions';
  */
 describe('AuthService.login — which login row answers (STAFF logins only)', () => {
   const prismaMock = {
-    personCredentials: { findFirst: jest.fn(), update: jest.fn() },
+    personCredentials: {
+      findFirst: jest.fn(),
+      findUnique: jest.fn(),
+      update: jest.fn(),
+    },
     person: { findFirst: jest.fn() },
     tenantStaffMembership: { findFirst: jest.fn() },
     refreshToken: { create: jest.fn() },
@@ -52,6 +56,7 @@ describe('AuthService.login — which login row answers (STAFF logins only)', ()
       failedAttempts: 1,
     });
     prismaMock.person.findFirst.mockResolvedValue(person());
+    prismaMock.personCredentials.findUnique.mockResolvedValue(null);
     prismaMock.tenantStaffMembership.findFirst.mockResolvedValue(null);
     prismaMock.refreshToken.create.mockResolvedValue({});
     passwordMock.verify.mockResolvedValue(true);

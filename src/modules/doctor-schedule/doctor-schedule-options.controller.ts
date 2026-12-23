@@ -1,4 +1,5 @@
 import { Controller, Get, Query } from '@nestjs/common';
+import { DoctorStatus } from '@prisma/client';
 import { DoctorListService } from './doctor-list.service';
 import { DoctorsService } from '../doctors/doctors.service';
 import { BranchService } from '../branch/branch.service';
@@ -19,7 +20,10 @@ export class DoctorScheduleOptionsController {
     private readonly branchService: BranchService,
   ) {}
 
-  /** CONSULTANT doctor options (optionally filtered by branch / name search). */
+  /**
+   * ACTIVE CONSULTANT doctor options (optionally filtered by branch / name
+   * search) — an inactive doctor can't be given a new schedule from the form.
+   */
   @Get('doctors')
   doctors(
     @CurrentTenant() tenantId: string,
@@ -28,6 +32,7 @@ export class DoctorScheduleOptionsController {
     return this.doctorsService.findOptions(tenantId, {
       branchId: query.branchId,
       search: query.search,
+      status: DoctorStatus.ACTIVE,
       page: query.page,
       limit: query.limit,
     });
