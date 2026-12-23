@@ -75,7 +75,7 @@ export const ROLE_BASELINE_MODULES: Record<ProfileKey, string[]> = {
   logistics_executive: ['inventory', 'accession'],
   opd_assistant: [],
   radiologist: ['radiology'],
-  radiology_assistant: [],
+  radiology_assistant: ['radiology'],
   nursing_staff: [],
   nursing_incharge: [],
   // Typist — types lab-report results; defaults to the whole Laboratory and
@@ -103,6 +103,7 @@ function allAccessModules(): string[] {
     'operation',
     'registration',
     'lab_operations',
+    'radiology',
   ];
 }
 

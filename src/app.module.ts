@@ -26,9 +26,19 @@ import { LabTestModule } from './modules/lab-test/lab-test.module';
 import { LabPanelModule } from './modules/lab-panel/lab-panel.module';
 import { LabMetaCodeModule } from './modules/lab-meta-code/lab-meta-code.module';
 import { LegacyImportModule } from './modules/legacy-import/legacy-import.module';
+import { RadiologyTestModule } from './modules/radiology-test/radiology-test.module';
+import { RadiologyCertificateModule } from './modules/radiology-certificate/radiology-certificate.module';
+import { RadiologyPanelModule } from './modules/radiology-panel/radiology-panel.module';
 import { BranchLabTestModule } from './modules/branch-lab-test/branch-lab-test.module';
 import { BranchLabPanelModule } from './modules/branch-lab-panel/branch-lab-panel.module';
 import { BranchLabTestListModule } from './modules/branch-lab-test-list/branch-lab-test-list.module';
+import { BranchRadiologyTestModule } from './modules/branch-radiology-test/branch-radiology-test.module';
+import { BranchRadiologyTestListModule } from './modules/branch-radiology-test-list/branch-radiology-test-list.module';
+import { BranchRadiologyPanelModule } from './modules/branch-radiology-panel/branch-radiology-panel.module';
+import { BranchRadiologyPanelListModule } from './modules/branch-radiology-panel-list/branch-radiology-panel-list.module';
+import { RadiologyReportingDoctorModule } from './modules/radiology-reporting-doctor/radiology-reporting-doctor.module';
+import { RadiologyOutsourceCenterModule } from './modules/radiology-outsource-center/radiology-outsource-center.module';
+import { RadiologyModule } from './modules/radiology/radiology.module';
 import { BranchLabPanelListModule } from './modules/branch-lab-panel-list/branch-lab-panel-list.module';
 import { BranchListSyncModule } from './modules/branch-list-sync/branch-list-sync.module';
 import { ReferralListModule } from './modules/referral-list/referral-list.module';
@@ -161,11 +171,21 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     LabPanelModule,
     LabMetaCodeModule,
     LegacyImportModule,
+    RadiologyTestModule,
+    RadiologyCertificateModule,
+    RadiologyPanelModule,
     BranchLabTestModule,
     BranchLabPanelModule,
     BranchLabTestListModule,
     BranchLabPanelListModule,
     BranchListSyncModule,
+    BranchRadiologyTestModule,
+    BranchRadiologyTestListModule,
+    BranchRadiologyPanelModule,
+    BranchRadiologyPanelListModule,
+    RadiologyReportingDoctorModule,
+    RadiologyOutsourceCenterModule,
+    RadiologyModule,
     ReferralListModule,
     TestGroupModule,
     EquipmentModule,

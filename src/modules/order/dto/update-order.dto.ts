@@ -163,6 +163,15 @@ export class UpdateOrderDto {
   @IsUUID()
   ptCategoryId?: string | null;
 
+  /** Radiology pricing lists resolved for this order (§B5); items snapshot listPrice. */
+  @IsOptional()
+  @IsUUID()
+  branchRadiologyTestListId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  branchRadiologyPanelListId?: string;
+
   @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })

@@ -317,6 +317,8 @@ export class ReferralDoctorService {
         {
           branchLabTestListId: dto.branchLabTestListId,
           branchLabPanelListId: dto.branchLabPanelListId,
+          branchRadiologyTestListId: dto.branchRadiologyTestListId,
+          branchRadiologyPanelListId: dto.branchRadiologyPanelListId,
         },
       );
     }
@@ -573,7 +575,9 @@ export class ReferralDoctorService {
       const lists =
         branchId &&
         (dto.branchLabTestListId !== undefined ||
-          dto.branchLabPanelListId !== undefined)
+          dto.branchLabPanelListId !== undefined ||
+          dto.branchRadiologyTestListId !== undefined ||
+          dto.branchRadiologyPanelListId !== undefined)
           ? await this.listAssignmentService.upsert(
               tenantId,
               branchId,
@@ -583,6 +587,8 @@ export class ReferralDoctorService {
               {
                 branchLabTestListId: dto.branchLabTestListId,
                 branchLabPanelListId: dto.branchLabPanelListId,
+                branchRadiologyTestListId: dto.branchRadiologyTestListId,
+                branchRadiologyPanelListId: dto.branchRadiologyPanelListId,
               },
               tx,
             )
@@ -976,6 +982,9 @@ export class ReferralDoctorService {
       })),
       branchLabTestListId: assignment?.branchLabTestListId ?? null,
       branchLabPanelListId: assignment?.branchLabPanelListId ?? null,
+      branchRadiologyTestListId: assignment?.branchRadiologyTestListId ?? null,
+      branchRadiologyPanelListId:
+        assignment?.branchRadiologyPanelListId ?? null,
     };
   }
 
@@ -1013,6 +1022,8 @@ export class ReferralDoctorService {
       status: row.status,
       labTestList: assignment?.labTestList ?? null,
       labPanelList: assignment?.labPanelList ?? null,
+      radiologyTestList: assignment?.radiologyTestList ?? null,
+      radiologyPanelList: assignment?.radiologyPanelList ?? null,
       hasActiveOrder,
       lastOrderCreatedAt,
       // Only referral panels can have a B2B login today (see the entity doc).

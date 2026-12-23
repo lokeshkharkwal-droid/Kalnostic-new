@@ -324,6 +324,8 @@ export class InternalReferralService {
         {
           branchLabTestListId: dto.branchLabTestListId,
           branchLabPanelListId: dto.branchLabPanelListId,
+          branchRadiologyTestListId: dto.branchRadiologyTestListId,
+          branchRadiologyPanelListId: dto.branchRadiologyPanelListId,
         },
       );
     }
@@ -407,6 +409,8 @@ export class InternalReferralService {
       ...r,
       labTestList: assignments.get(r.id)?.labTestList ?? null,
       labPanelList: assignments.get(r.id)?.labPanelList ?? null,
+      radiologyTestList: assignments.get(r.id)?.radiologyTestList ?? null,
+      radiologyPanelList: assignments.get(r.id)?.radiologyPanelList ?? null,
       hasActiveOrder: activeIds.has(r.id),
       lastOrderCreatedAt: lastOrderAt.get(r.id) ?? null,
       // Only referral panels can have a B2B login today (see the entity doc).
@@ -545,7 +549,9 @@ export class InternalReferralService {
       const lists =
         branchId &&
         (dto.branchLabTestListId !== undefined ||
-          dto.branchLabPanelListId !== undefined)
+          dto.branchLabPanelListId !== undefined ||
+          dto.branchRadiologyTestListId !== undefined ||
+          dto.branchRadiologyPanelListId !== undefined)
           ? await this.listAssignmentService.upsert(
               tenantId,
               branchId,
@@ -555,6 +561,8 @@ export class InternalReferralService {
               {
                 branchLabTestListId: dto.branchLabTestListId,
                 branchLabPanelListId: dto.branchLabPanelListId,
+                branchRadiologyTestListId: dto.branchRadiologyTestListId,
+                branchRadiologyPanelListId: dto.branchRadiologyPanelListId,
               },
               tx,
             )
@@ -877,6 +885,9 @@ export class InternalReferralService {
       ...referral,
       branchLabTestListId: assignment?.branchLabTestListId ?? null,
       branchLabPanelListId: assignment?.branchLabPanelListId ?? null,
+      branchRadiologyTestListId: assignment?.branchRadiologyTestListId ?? null,
+      branchRadiologyPanelListId:
+        assignment?.branchRadiologyPanelListId ?? null,
     };
   }
 

@@ -19,11 +19,14 @@ import {
   MessagingChannel,
   Order,
   OrderDateType,
+  OrderKind,
+  OrderSection,
   OrderStatus,
   PaymentEntryType,
   PaymentMode,
   PaymentStatus,
   Prisma,
+  RadiologyStudyStatus,
   RecipientType,
   QuotationStatus,
   ReferralClientType,
@@ -55,6 +58,7 @@ import {
 import { OrderPrintType } from './dto/print-order.dto';
 import { AppointmentService } from '../appointment/appointment.service';
 import { OrderSampleService } from '../accession/accession-sample.service';
+import { RadiologyStudyService } from '../radiology/radiology-study.service';
 import { BarcodeService } from '../accession/barcode.service';
 import { SlotReservationService } from '../phlebotomist-schedule/slot-reservation.service';
 import { PhlebotomistCollectionService } from '../phlebotomist-collection/phlebotomist-collection.service';
@@ -68,6 +72,8 @@ import { CommunicationRecipientNotAllowedException } from '../referral-credit/re
 import { TenantService } from '../tenant/tenant.service';
 import { PatientService } from '../patient/patient.service';
 import { UserDepartmentScopeService } from '../department/user-department-scope.service';
+import { PermissionCheckService } from '../permissions/services/permission-check.service';
+import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
 import type { GeneratePdfDto } from '../pdf-report-template/dto/generate-pdf.dto';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
@@ -129,6 +135,8 @@ import { CreditPanelPaymentBlockedException } from '../../common/exceptions/cred
 import { OrderPaymentDto } from './dto/order-payment.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
 import { RefundOrderDto } from './dto/refund-order.dto';
+import { PayAllOrdersDto } from './dto/pay-all-orders.dto';
+import { RefundAllOrdersDto } from './dto/refund-all-orders.dto';
 import { BillingDetailsDto } from './dto/billing-details.dto';
 import { OrderDiagnosticsDto } from './dto/order-diagnostics.dto';
 import { OrderOpdDto } from './dto/order-opd.dto';
@@ -137,6 +145,7 @@ import {
   ORDER_INCLUDE,
   ORDER_LIST_INCLUDE,
   OrderListRow,
+  deriveOrderSections,
   BranchDueRow,
   PatientDuesResult,
   OrderWithRelations,
@@ -154,6 +163,9 @@ import {
   deriveReportStatusCounts,
   orderItemNames,
   orderItemDetails,
+  deriveConsultant,
+  deriveOrderTat,
+  buildSubRow,
 } from './entities/order.entity';
 import { computeBillingTotals } from './utils/billing-totals';
 import {
@@ -165,6 +177,7 @@ import {
   billStatusLabel,
   deriveBillStatus,
   recomputeBillStatusInTx,
+  recomputeParentAggregateInTx,
 } from './utils/bill-status';
 import { CANCEL_BLOCKING_REPORT_WHERE } from './utils/cancel-rules.util';
 import {
@@ -186,6 +199,16 @@ import {
   effectiveReportStatus,
   effectiveReportStatusWhere,
 } from '../../common/utils/effective-report-status.util';
+import {
+  splitPaymentsBySection,
+  SplitItemInput,
+  distributeCappedByWeight,
+} from './utils/suborder-split';
+import {
+  computePendingBalance,
+  computeRefundableBalance,
+  type LedgerAggregate,
+} from './utils/payment-math';
 import { BillingGroupBy } from './dto/billing-grouped-query.dto';
 import { BillingDimension } from './dto/billing-query.dto';
 import {
@@ -318,6 +341,8 @@ import {
   OrderBranchLabPanelNotFoundException,
   OrderBranchLabTestNotFoundException,
   OrderPanelAllTestsDisabledException,
+  OrderBranchRadiologyTestNotFoundException,
+  OrderBranchRadiologyPanelNotFoundException,
   OrderCodeConflictException,
   OrderIdempotencyKeyConflictException,
   OrderConsultantDoctorNotFoundException,
@@ -378,6 +403,10 @@ import {
   OrderInventoryConsumeFailedException,
   OrderPtCategoryNotFoundException,
   OrderReferralSettlementLockedException,
+  NotACombinedOrderException,
+  CombinedPaymentInvalidException,
+  SubOrderNotInParentException,
+  SubOrderOverpaymentException,
 } from './exceptions/order.exceptions';
 import type { RegistrationSetting } from '@prisma/client';
 // Reused so an inline order-payment overpayment raises the SAME
@@ -457,6 +486,43 @@ export interface OrderNoteView {
   /** `LAB_REPORT` and `ACCESSION` notes: the sample(s) it belongs to, as
    * "<sample name> · <barcode>" (comma-separated for a test on several samples). */
   sampleLabel?: string | null;
+}
+
+/** One chronological event on an order's Timeline. */
+export interface OrderTimelineEvent {
+  type:
+    | 'CREATED'
+    | 'UPDATED'
+    | 'REPORT_FILLED'
+    | 'REPORT_APPROVED'
+    | 'REPORT_PUBLISHED'
+    | 'NOTE';
+  at: Date;
+  actorName: string | null;
+  /** UPDATED events only — the 1-based edit iteration number. */
+  iteration?: number;
+  /** NOTE events only — the note body. */
+  body?: string;
+  /** REPORT_FILLED / REPORT_APPROVED / REPORT_PUBLISHED events only — the study (RAD id) involved. */
+  studyNo?: string;
+}
+
+/**
+ * An order's full history for the Timeline view: creation, every recorded update
+ * (with its iteration number, from `Order.updateHistory`), every radiology
+ * report-fill AND report-publish (from `RadiologyStudyStatusHistory`), and every
+ * ORDER-level note — merged into one chronological list, plus the per-kind totals.
+ */
+export interface OrderTimeline {
+  orderId: string;
+  createdAt: Date;
+  createdByName: string | null;
+  updateCount: number;
+  reportFillCount: number;
+  approveCount: number;
+  publishCount: number;
+  noteCount: number;
+  events: OrderTimelineEvent[];
 }
 
 /** The order documents that support "Share and Inform". */
@@ -602,6 +668,27 @@ const BILL_DOCUMENT_PRINT_TYPES = new Set<OrderPrintType>([
   'referral_patient_bill_print',
 ]);
 
+/**
+ * Sum a sub-order's active payment rows into the {@link LedgerAggregate} the
+ * pending/refundable helpers consume (Prisma `Decimal` → `number` via `toNum`).
+ * Used by the combined pay-all/refund-all to derive each sub-order's balance.
+ */
+function sumLedgerRows(
+  rows: Array<{
+    netAmount: Prisma.Decimal;
+    paidAmount: Prisma.Decimal;
+    refundAmount: Prisma.Decimal;
+    refundCharge: Prisma.Decimal;
+  }>,
+): LedgerAggregate {
+  return {
+    netAmount: rows.reduce((s, r) => s + toNum(r.netAmount), 0),
+    paidAmount: rows.reduce((s, r) => s + toNum(r.paidAmount), 0),
+    refundAmount: rows.reduce((s, r) => s + toNum(r.refundAmount), 0),
+    refundCharge: rows.reduce((s, r) => s + toNum(r.refundCharge), 0),
+  };
+}
+
 @Injectable()
 export class OrderService {
   private readonly logger = new Logger(OrderService.name);
@@ -610,6 +697,7 @@ export class OrderService {
     private readonly prisma: PrismaService,
     private readonly appointmentService: AppointmentService,
     private readonly orderSamples: OrderSampleService,
+    private readonly radiologyStudies: RadiologyStudyService,
     private readonly barcodeService: BarcodeService,
     private readonly slotReservation: SlotReservationService,
     private readonly homeVisitCollections: PhlebotomistCollectionService,
@@ -635,7 +723,35 @@ export class OrderService {
     // Resolves the pricing lists of an order's referral context. Optional for the same
     // reason: positional unit specs omit it, and then no list is resolved on update.
     private readonly referralLists?: ReferralListAssignmentService,
+    // Business RBAC permission checks (new radiology flow). Optional for the same
+    // positional-spec reason; when absent (unit specs) the permission assertions
+    // are simply skipped — the real app always injects it (global provider).
+    private readonly permissionCheck?: PermissionCheckService,
   ) {}
+
+  /**
+   * When `orderId` is a CHILD sub-order of a combined order, re-aggregate its
+   * PARENT's billing/payment/refund status so the parent stays consistent after
+   * a write to one sub-order (cancel / refund / receive-payment / update). A
+   * no-op for STANDALONE / PARENT orders. Call it inside the same transaction,
+   * right after the child's own status recompute.
+   * @param tx active tenant-scoped transaction client
+   * @param tenantId tenant scope
+   * @param orderId the order just written (may or may not be a child)
+   */
+  private async syncParentAggregateInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+  ): Promise<void> {
+    const row = await tx.order.findFirst({
+      where: { id: orderId, tenantId },
+      select: { parentOrderId: true },
+    });
+    if (row?.parentOrderId) {
+      await recomputeParentAggregateInTx(tx, tenantId, row.parentOrderId);
+    }
+  }
 
   /**
    * True when an order at `status` is a confirmed diagnostic order — the point at
@@ -650,6 +766,23 @@ export class OrderService {
     hasDiagnostics: boolean,
   ): boolean {
     return hasDiagnostics && status === OrderStatus.ORDER;
+  }
+
+  /**
+   * True when any of the order's items is a radiology test/panel — the signal
+   * that a confirmed order should spawn RadiologyStudy worklist rows (the
+   * radiology pipeline, which skips accession/specimen collection).
+   */
+  private hasRadiologyItems(
+    items?: Array<{
+      branchRadiologyTestId?: string;
+      branchRadiologyPanelId?: string;
+    }>,
+  ): boolean {
+    return (items ?? []).some(
+      (i) =>
+        Boolean(i.branchRadiologyTestId) || Boolean(i.branchRadiologyPanelId),
+    );
   }
 
   /**
@@ -952,6 +1085,56 @@ export class OrderService {
     let createdId: string;
     try {
       createdId = await this.prisma.withTenant(tenantId, async (tx) => {
+        // ── Combined (diagnostic + radiology) order → parent + two children ──
+        // A registration carrying BOTH lab/direct items and radiology items is
+        // stored as a PARENT order (identity + main orderCode, no items/payments)
+        // plus two CHILD sub-orders (one DIAGNOSTICS, one RADIOLOGY), each with
+        // its own items, section, split payments, and samples/studies. The money
+        // entered once at the order level is split proportionally across the two
+        // children (see suborder-split). Single-section orders fall through to the
+        // STANDALONE path below, unchanged.
+        const itemSection = (i: OrderItemDto): OrderSection =>
+          i.branchRadiologyTestId || i.branchRadiologyPanelId
+            ? OrderSection.RADIOLOGY
+            : OrderSection.DIAGNOSTICS;
+        const resolveUnitPrice = (i: OrderItemDto): number =>
+          i.direct
+            ? (i.unitPrice ?? 0)
+            : (itemPrices.get(
+                i.branchLabTestId ??
+                  i.branchLabPanelId ??
+                  i.branchRadiologyTestId ??
+                  i.branchRadiologyPanelId ??
+                  '',
+              ) ?? 0);
+        const allItems = dto.items ?? [];
+        const hasLabPart = allItems.some(
+          (i) => itemSection(i) === OrderSection.DIAGNOSTICS,
+        );
+        const hasRadPart = allItems.some(
+          (i) => itemSection(i) === OrderSection.RADIOLOGY,
+        );
+        if (hasLabPart && hasRadPart) {
+          return await this.createCombinedInTx(tx, {
+            tenantId,
+            branchId,
+            personId,
+            dto,
+            itemPrices,
+            timezone,
+            appointmentAt,
+            appointmentType,
+            paymentStatus,
+            billNotGenerated,
+            externalIdIsManual,
+            manualExternalId,
+            externalIdPurpose,
+            externalIdFormat,
+            itemSection,
+            resolveUnitPrice,
+          });
+        }
+
         // A diagnostic order is a bill — bump the per-tenant diagnostic bill
         // counter alongside the order counter so it gets a `DIG-001…` bill id.
         const isDiagnosticBill = Boolean(dto.diagnostics);
@@ -1063,6 +1246,8 @@ export class OrderService {
             branchLabTestListId: dto.branchLabTestListId ?? null,
             branchLabPanelListId: dto.branchLabPanelListId ?? null,
             ptCategoryId: dto.ptCategoryId ?? null,
+            branchRadiologyTestListId: dto.branchRadiologyTestListId ?? null,
+            branchRadiologyPanelListId: dto.branchRadiologyPanelListId ?? null,
           },
         });
         // Order-level barcode — a separate entity from sample barcodes (own
@@ -1127,6 +1312,8 @@ export class OrderService {
               orderId: order.id,
               branchLabTestId: i.branchLabTestId ?? null,
               branchLabPanelId: i.branchLabPanelId ?? null,
+              branchRadiologyTestId: i.branchRadiologyTestId ?? null,
+              branchRadiologyPanelId: i.branchRadiologyPanelId ?? null,
               direct: i.direct ?? null,
               // Partial panel selection (empty = all members; always empty on a
               // test/direct line). Only the listed members flow into accession/
@@ -1137,7 +1324,11 @@ export class OrderService {
               unitPrice: i.direct
                 ? (i.unitPrice ?? 0)
                 : (itemPrices.get(
-                    i.branchLabTestId ?? i.branchLabPanelId ?? '',
+                    i.branchLabTestId ??
+                      i.branchLabPanelId ??
+                      i.branchRadiologyTestId ??
+                      i.branchRadiologyPanelId ??
+                      '',
                   ) ?? 0),
               catalogSnapshot: this.snapshotJson(
                 itemSnapshots.get(
@@ -1191,6 +1382,24 @@ export class OrderService {
               branchId,
               order.id,
             ),
+          });
+        }
+        // Persist radiology prescription files as the patient's documents —
+        // identical to the diagnostics section above, so they surface in the
+        // patient page's Documents panel. Kept OUTSIDE the `dto.radiology` block:
+        // the radiology section requires a radiologist, but a prescription can be
+        // attached to a radiology order that has only items and no radiologist.
+        const radAttachments = dto.radiologyPrescriptionAttachments ?? [];
+        if (radAttachments.length) {
+          await this.patientService.createPatientDocumentsInTx(tx, {
+            tenantId,
+            branchId,
+            patientId: dto.patientId,
+            actorId: personId,
+            docs: radAttachments.map((a) => ({
+              name: a.name,
+              documentUrl: a.url,
+            })),
           });
         }
         if (dto.payments?.length) {
@@ -1291,6 +1500,22 @@ export class OrderService {
         // (status NEW) from the ordered items. Idempotent per order.
         if (this.shouldGenerateSamples(dto.status, Boolean(dto.diagnostics))) {
           await this.orderSamples.generateForOrderInTx(
+            tx,
+            tenantId,
+            branchId,
+            personId,
+            order.id,
+          );
+        }
+        // A confirmed order with radiology items enters the radiology worklist
+        // (parallel to accession, but SKIPPING specimen collection): generate its
+        // RadiologyStudy rows (status NEW). Idempotent per order.
+        if (
+          this.hasRadiologyItems(dto.items) &&
+          (dto.status === OrderStatus.ORDER ||
+            dto.status === OrderStatus.APPOINTMENT)
+        ) {
+          await this.radiologyStudies.generateStudiesForOrderInTx(
             tx,
             tenantId,
             branchId,
@@ -1420,6 +1645,499 @@ export class OrderService {
   }
 
   /**
+   * Create a COMBINED (diagnostic + radiology) order as a PARENT order plus two
+   * CHILD sub-orders, inside the caller's transaction. The parent holds the
+   * patient/referral identity and the main `orderCode`; each child holds its
+   * own section's items, section row, split payments, samples/studies and (for
+   * an APPOINTMENT) its own lifecycle appointment. The order-level money is
+   * split proportionally across the two children (see
+   * {@link splitPaymentsBySection}); the parent's billing figures are the
+   * aggregate of its children ({@link recomputeParentAggregateInTx}).
+   *
+   * All pre-transaction context (validated amounts, resolved external-id config,
+   * item prices, derived appointment) is passed in so this mirrors the
+   * standalone create path exactly — it is only reached when the order genuinely
+   * spans both sections.
+   *
+   * @returns the created PARENT order id
+   */
+  private async createCombinedInTx(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      tenantId: string;
+      branchId: string | null;
+      personId: string | null;
+      dto: CreateOrderDto;
+      itemPrices: Map<string, number>;
+      timezone: string;
+      appointmentAt: Date | null;
+      appointmentType: AppointmentType | null;
+      paymentStatus: PaymentStatus;
+      billNotGenerated: boolean;
+      externalIdIsManual: boolean;
+      manualExternalId: string | null;
+      externalIdPurpose: ExternalIdPurpose;
+      externalIdFormat: ExternalIdFormat;
+      itemSection: (i: OrderItemDto) => OrderSection;
+      resolveUnitPrice: (i: OrderItemDto) => number;
+    },
+  ): Promise<string> {
+    const {
+      tenantId,
+      branchId,
+      personId,
+      dto,
+      timezone,
+      appointmentAt,
+      appointmentType,
+      paymentStatus,
+      billNotGenerated,
+      externalIdIsManual,
+      manualExternalId,
+      externalIdPurpose,
+      externalIdFormat,
+      itemSection,
+      resolveUnitPrice,
+    } = ctx;
+    const allItems = dto.items ?? [];
+
+    // Parent code (bumps the order counter once); a diagnostic child also gets a
+    // DIG bill id (bumps the diagnostic bill counter).
+    const isDiagnosticBill = Boolean(dto.diagnostics);
+    const tenant = await tx.tenant.update({
+      where: { id: tenantId },
+      data: {
+        orderCounter: { increment: 1 },
+        ...(isDiagnosticBill
+          ? { diagnosticBillCounter: { increment: 1 } }
+          : {}),
+      },
+      select: { orderCounter: true, diagnosticBillCounter: true },
+    });
+    const parentCode = `ORD-${String(tenant.orderCounter).padStart(5, '0')}`;
+    const diagBillId = isDiagnosticBill
+      ? `DIG-${String(tenant.diagnosticBillCounter).padStart(3, '0')}`
+      : null;
+
+    // External Order/Quote id — resolved on the PARENT only (the user-facing id
+    // of the combined order); children carry none. Mirrors the standalone path.
+    let externalOrderId: string | null = null;
+    if (branchId) {
+      if (externalIdIsManual) {
+        externalOrderId = manualExternalId;
+        if (externalOrderId) {
+          const dup = await tx.order.findFirst({
+            where: { branchId, externalOrderId, deletedAt: null },
+            select: { id: true },
+          });
+          if (dup) {
+            throw new DuplicateExternalOrderIdException(externalOrderId);
+          }
+        }
+      } else {
+        const branchRow = await tx.branch.findUnique({
+          where: { id: branchId },
+          select: { shortName: true },
+        });
+        externalOrderId = await this.externalIdService.generateInTx(
+          tx,
+          tenantId,
+          branchId,
+          externalIdPurpose,
+          externalIdFormat,
+          branchRow?.shortName ?? '',
+        );
+      }
+    }
+
+    // Fields shared by the parent and both children.
+    const commonOrderData = {
+      tenantId,
+      branchId,
+      patientId: dto.patientId,
+      status: dto.status ?? OrderStatus.DRAFT,
+      orderDate: new Date(dto.orderDate),
+      orderDateType: classifyOrderDate(dto.orderDate, timezone),
+      orderType: dto.orderType,
+      billingType: dto.billingType,
+      isUrgentBill: dto.isUrgentBill ?? false,
+      isBillGenerated: dto.isBillGenerated ?? true,
+      orderNotes: dto.orderNotes ?? null,
+      orderTime: dto.orderTime ?? null,
+      billingDetails:
+        (dto.billingDetails as Prisma.InputJsonValue) ?? Prisma.JsonNull,
+      referredByDoctorId: dto.referredByDoctorId ?? null,
+      referralPanelId: dto.referralPanelId ?? null,
+      b2bClient: dto.b2bClient ?? null,
+      internalReferralId: dto.internalReferralId ?? null,
+      externalReferralId: dto.externalReferralId ?? null,
+      branchLabTestListId: dto.branchLabTestListId ?? null,
+      branchLabPanelListId: dto.branchLabPanelListId ?? null,
+      branchRadiologyTestListId: dto.branchRadiologyTestListId ?? null,
+      branchRadiologyPanelListId: dto.branchRadiologyPanelListId ?? null,
+      createdBy: personId,
+      updatedBy: personId,
+    };
+
+    // 1. Parent order — identity + main code; no items/payments/sections.
+    const parent = await tx.order.create({
+      data: {
+        ...commonOrderData,
+        orderKind: OrderKind.PARENT,
+        orderCode: parentCode,
+        billId: null,
+        externalOrderId,
+        appointmentId: null,
+        appointmentAt,
+        appointmentType,
+        paymentStatus,
+        quotationStatus:
+          dto.quotationStatus ??
+          (dto.status === OrderStatus.QUOTE ? QuotationStatus.DRAFT : null),
+        quotationValidTill: dto.quotationValidTill
+          ? new Date(dto.quotationValidTill)
+          : null,
+        sourceQuotationId:
+          dto.sourceQuotationId && dto.status !== OrderStatus.QUOTE
+            ? dto.sourceQuotationId
+            : null,
+      },
+    });
+    if (dto.sourceQuotationId && dto.status !== OrderStatus.QUOTE) {
+      await this.markSourceQuotationConvertedInTx(
+        tx,
+        tenantId,
+        dto.sourceQuotationId,
+        personId,
+      );
+    }
+    if (dto.orderNotes && personId) {
+      await tx.orderNote.create({
+        data: {
+          tenantId,
+          branchId,
+          orderId: parent.id,
+          category: 'ORDER',
+          body: dto.orderNotes,
+          createdBy: personId,
+        },
+      });
+    }
+
+    // Split the order-level money across the two sections.
+    const splitItems: SplitItemInput[] = allItems.map((i) => ({
+      section: itemSection(i),
+      unitPrice: resolveUnitPrice(i),
+      discount: i.discount ?? 0,
+    }));
+    // Manual per-sub-order paid split (combined orders): when the operator chose
+    // how the collected payment lands on each sub-order, validate it sums to the
+    // total paid, then record exactly those amounts instead of auto-splitting the
+    // paid amount proportionally. Every other field still splits proportionally.
+    let paidSplitBySection: Partial<Record<OrderSection, number>> | undefined;
+    if (dto.subOrderPaidSplit) {
+      const totalPaid = roundToTwoDecimalPlaces(
+        (dto.payments ?? []).reduce((s, p) => s + (p.paidAmount ?? 0), 0),
+      );
+      const splitSum = roundToTwoDecimalPlaces(
+        dto.subOrderPaidSplit.diagnostics + dto.subOrderPaidSplit.radiology,
+      );
+      if (splitSum !== totalPaid) {
+        throw new CombinedPaymentInvalidException(
+          'The sub-order paid split must equal the total amount paid',
+        );
+      }
+      paidSplitBySection = {
+        [OrderSection.DIAGNOSTICS]: dto.subOrderPaidSplit.diagnostics,
+        [OrderSection.RADIOLOGY]: dto.subOrderPaidSplit.radiology,
+      };
+    }
+    const splits = splitPaymentsBySection(splitItems, dto.payments ?? [], {
+      paidSplitBySection,
+    });
+    const splitBySection = new Map(splits.map((s) => [s.section, s.payments]));
+    const srcPayments = dto.payments ?? [];
+
+    // 2. Children — one DIAGNOSTICS, one RADIOLOGY.
+    for (const section of [
+      OrderSection.DIAGNOSTICS,
+      OrderSection.RADIOLOGY,
+    ] as const) {
+      const isDiag = section === OrderSection.DIAGNOSTICS;
+      const childCode = `${parentCode}-${isDiag ? 'D' : 'R'}`;
+      const childApptAt = isDiag
+        ? dto.diagnostics?.appointmentAt
+        : dto.radiology?.appointmentAt;
+      const childApptType = isDiag
+        ? AppointmentType.DIAGNOSTIC
+        : AppointmentType.RADIOLOGY;
+      const childAppointmentId =
+        dto.status === OrderStatus.APPOINTMENT
+          ? await this.appointmentService.createInTx(
+              tx,
+              tenantId,
+              branchId,
+              personId,
+              { appointmentType: childApptType },
+            )
+          : null;
+
+      // This child's share of the split money → its own payment rows + status.
+      const money = splitBySection.get(section) ?? [];
+      const childNet = billNotGenerated
+        ? 0
+        : roundToTwoDecimalPlaces(money.reduce((s, m) => s + m.netAmount, 0));
+      const childPaid = billNotGenerated
+        ? 0
+        : roundToTwoDecimalPlaces(money.reduce((s, m) => s + m.paidAmount, 0));
+      const childPaymentStatus = billNotGenerated
+        ? PaymentStatus.PAID
+        : derivePaymentStatus(childNet, childPaid);
+
+      const child = await tx.order.create({
+        data: {
+          ...commonOrderData,
+          orderKind: OrderKind.CHILD,
+          parentOrderId: parent.id,
+          section,
+          orderCode: childCode,
+          billId: isDiag ? diagBillId : null,
+          externalOrderId: null,
+          appointmentId: childAppointmentId,
+          appointmentAt: childApptAt ? new Date(childApptAt) : appointmentAt,
+          appointmentType:
+            dto.status === OrderStatus.APPOINTMENT ? childApptType : null,
+          paymentStatus: childPaymentStatus,
+        },
+      });
+
+      // Each sub-order gets its own order barcode (branch-scoped counter).
+      if (branchId) {
+        const barcodeValue = await this.barcodeService.allocateOrderNumberInTx(
+          tx,
+          tenantId,
+          branchId,
+        );
+        const barcodeImageUrl = await this.barcodeService.generateAndUpload(
+          barcodeValue,
+          tenantId,
+        );
+        await tx.order.update({
+          where: { id: child.id },
+          data: {
+            orderIdBarcode: barcodeValue,
+            orderIdQrCode: barcodeImageUrl,
+          },
+        });
+      }
+      // Seed the order notes on the child too so its Overview/ViewBill shows them.
+      if (dto.orderNotes && personId) {
+        await tx.orderNote.create({
+          data: {
+            tenantId,
+            branchId,
+            orderId: child.id,
+            category: 'ORDER',
+            body: dto.orderNotes,
+            createdBy: personId,
+          },
+        });
+      }
+
+      // Items — only this section's lines.
+      const sliceItems = allItems.filter((i) => itemSection(i) === section);
+      if (sliceItems.length) {
+        await tx.orderItem.createMany({
+          data: sliceItems.map((i) => ({
+            tenantId,
+            branchId,
+            orderId: child.id,
+            branchLabTestId: i.branchLabTestId ?? null,
+            branchLabPanelId: i.branchLabPanelId ?? null,
+            branchRadiologyTestId: i.branchRadiologyTestId ?? null,
+            branchRadiologyPanelId: i.branchRadiologyPanelId ?? null,
+            direct: i.direct ?? null,
+            unitPrice: resolveUnitPrice(i),
+            discount: i.discount ?? 0,
+            discountMode: i.discountMode ?? null,
+            discountValue: i.discountValue ?? null,
+            outsourceCenterId: i.outsourceCenterId ?? null,
+          })),
+        });
+      }
+
+      // Section row + prescription documents.
+      if (isDiag && dto.diagnostics) {
+        await tx.orderDiagnostics.create({
+          data: this.diagnosticsData(
+            dto.diagnostics,
+            tenantId,
+            branchId,
+            child.id,
+          ),
+        });
+        const attachments = dto.diagnostics.prescriptionAttachments ?? [];
+        if (attachments.length) {
+          await this.patientService.createPatientDocumentsInTx(tx, {
+            tenantId,
+            branchId,
+            patientId: dto.patientId,
+            actorId: personId,
+            docs: attachments.map((a) => ({
+              name: a.name,
+              documentUrl: a.url,
+            })),
+          });
+        }
+      }
+      if (!isDiag && dto.radiology) {
+        await tx.orderRadiology.create({
+          data: this.radiologyData(dto.radiology, tenantId, branchId, child.id),
+        });
+      }
+      if (!isDiag) {
+        const radAttachments = dto.radiologyPrescriptionAttachments ?? [];
+        if (radAttachments.length) {
+          await this.patientService.createPatientDocumentsInTx(tx, {
+            tenantId,
+            branchId,
+            patientId: dto.patientId,
+            actorId: personId,
+            docs: radAttachments.map((a) => ({
+              name: a.name,
+              documentUrl: a.url,
+            })),
+          });
+        }
+      }
+
+      // Payments — this section's split rows.
+      if (money.length) {
+        await tx.paymentDetails.createMany({
+          data: money.map((m, idx) => {
+            const s = srcPayments[idx];
+            return {
+              tenantId,
+              branchId,
+              orderId: child.id,
+              totalAmount: m.totalAmount,
+              orderDiscount: m.orderDiscount,
+              orderDiscountMode: m.orderDiscountMode,
+              orderDiscountValue: m.orderDiscountValue,
+              netDiscount: m.netDiscount,
+              visitingCharges: m.visitingCharges,
+              netAmount: m.netAmount,
+              deductFromWallet: m.deductFromWallet,
+              deductFromPoints: m.deductFromPoints,
+              hasClearedPreviousDues: s?.hasClearedPreviousDues ?? false,
+              tdsDeduction: m.tdsDeduction,
+              payableAmount: m.payableAmount,
+              paidAmount: m.paidAmount,
+              remainingBalance: m.remainingBalance,
+              paymentMode: s?.paymentMode ?? PaymentMode.CASH,
+              paymentDate: s?.paymentDate ? new Date(s.paymentDate) : null,
+              reference: s?.reference ?? null,
+              notes: s?.notes ?? null,
+              collectedBy: personId,
+              ...(billNotGenerated
+                ? {
+                    orderDiscount: 0,
+                    netDiscount: 0,
+                    netAmount: 0,
+                    payableAmount: 0,
+                    paidAmount: 0,
+                    remainingBalance: 0,
+                    tdsDeduction: 0,
+                  }
+                : {}),
+            };
+          }),
+        });
+      }
+
+      // Cross-order previous-dues settlement — attributed to the diagnostic
+      // child (it owns the diagnostic bill). Only on a finalized billed order.
+      if (
+        isDiag &&
+        dto.status === OrderStatus.ORDER &&
+        branchId &&
+        !billNotGenerated &&
+        (dto.previousDuesCleared ?? 0) > 0
+      ) {
+        await this.settlePreviousDuesInTx(
+          tx,
+          tenantId,
+          dto.patientId,
+          dto.previousDuesCleared ?? 0,
+          child.id,
+          childCode,
+          this.settlementPaymentMode(dto.payments),
+          new Date(dto.orderDate),
+          personId,
+          branchId,
+        );
+      }
+
+      // Home-visit reservation + Collection Schedule — diagnostic child only.
+      if (isDiag) {
+        const reservation = this.homeVisitReservation(
+          dto.status,
+          branchId,
+          dto.diagnostics,
+        );
+        if (reservation) {
+          await this.slotReservation.reserveInTx(
+            tx,
+            tenantId,
+            reservation.branchId,
+            reservation.phlebotomistId,
+            reservation.at,
+          );
+        }
+      }
+
+      // Accession samples (diagnostic child) / radiology studies (radiology child)
+      // for a finalized order — each keyed off the child's own items.
+      const isFinalized =
+        dto.status === OrderStatus.ORDER ||
+        dto.status === OrderStatus.APPOINTMENT;
+      if (isDiag && isFinalized) {
+        await this.orderSamples.generateForOrderInTx(
+          tx,
+          tenantId,
+          branchId,
+          personId,
+          child.id,
+        );
+      }
+      if (!isDiag && isFinalized) {
+        await this.radiologyStudies.generateStudiesForOrderInTx(
+          tx,
+          tenantId,
+          branchId,
+          personId,
+          child.id,
+        );
+      }
+      if (isDiag) {
+        await this.homeVisitCollections.createForOrderInTx(
+          tx,
+          tenantId,
+          branchId,
+          personId,
+          child.id,
+        );
+      }
+
+      await recomputeBillStatusInTx(tx, tenantId, child.id);
+    }
+
+    // Parent billing = aggregate of its two children.
+    await recomputeParentAggregateInTx(tx, tenantId, parent.id);
+    return parent.id;
+  }
+
+  /**
    * Duplicate an EXPIRED quotation into a fresh DRAFT quote dated today, reusing
    * the source's patient, items (with per-line discounts), referrals, billing
    * sub-form and order-level totals. The new quote gets today's order date, so a
@@ -1540,6 +2258,12 @@ export class OrderService {
       ...(source.branchLabPanelListId
         ? { branchLabPanelListId: source.branchLabPanelListId }
         : {}),
+      ...(source.branchRadiologyTestListId
+        ? { branchRadiologyTestListId: source.branchRadiologyTestListId }
+        : {}),
+      ...(source.branchRadiologyPanelListId
+        ? { branchRadiologyPanelListId: source.branchRadiologyPanelListId }
+        : {}),
       ...(items.length ? { items } : {}),
       ...(payments.length ? { payments } : {}),
     };
@@ -1598,7 +2322,12 @@ export class OrderService {
   private async loadItemUnitPrices(
     tenantId: string,
     branchId: string | null,
-    items: Array<{ branchLabTestId?: string; branchLabPanelId?: string }>,
+    items: Array<{
+      branchLabTestId?: string;
+      branchLabPanelId?: string;
+      branchRadiologyTestId?: string;
+      branchRadiologyPanelId?: string;
+    }>,
     emergency = false,
   ): Promise<Map<string, number>> {
     const prices = new Map<string, number>();
@@ -1611,7 +2340,13 @@ export class OrderService {
     const panelIds = items
       .map((i) => i.branchLabPanelId)
       .filter((v): v is string => Boolean(v));
-    const [tests, panels] = await Promise.all([
+    const radTestIds = items
+      .map((i) => i.branchRadiologyTestId)
+      .filter((v): v is string => Boolean(v));
+    const radPanelIds = items
+      .map((i) => i.branchRadiologyPanelId)
+      .filter((v): v is string => Boolean(v));
+    const [tests, panels, radTests, radPanels] = await Promise.all([
       testIds.length
         ? this.prisma.branchLabTest.findMany({
             where: { id: { in: testIds }, tenantId, branchId, deletedAt: null },
@@ -1629,6 +2364,28 @@ export class OrderService {
             select: { id: true, listPrice: true },
           })
         : Promise.resolve([]),
+      radTestIds.length
+        ? this.prisma.branchRadiologyTest.findMany({
+            where: {
+              id: { in: radTestIds },
+              tenantId,
+              branchId,
+              deletedAt: null,
+            },
+            select: { id: true, listPrice: true },
+          })
+        : Promise.resolve([]),
+      radPanelIds.length
+        ? this.prisma.branchRadiologyPanel.findMany({
+            where: {
+              id: { in: radPanelIds },
+              tenantId,
+              branchId,
+              deletedAt: null,
+            },
+            select: { id: true, listPrice: true },
+          })
+        : Promise.resolve([]),
     ]);
     for (const t of tests) {
       prices.set(
@@ -1637,6 +2394,12 @@ export class OrderService {
       );
     }
     for (const p of panels) {
+      prices.set(p.id, p.listPrice);
+    }
+    for (const t of radTests) {
+      prices.set(t.id, t.listPrice);
+    }
+    for (const p of radPanels) {
       prices.set(p.id, p.listPrice);
     }
     return prices;
@@ -1780,6 +2543,10 @@ export class OrderService {
     // per-order balance (floored at 0) by branch. Only finalized ORDER-status
     // orders are dues — an APPOINTMENT is a draft booking (its payment is
     // collected at check-in, not at creation), so its balance is never a due.
+    // The order being edited is excluded so its OWN unpaid balance is never
+    // counted as the patient's "previous dues" — exactly what the finalize-time
+    // previous-dues gate does (`assertBillingRules` passes the same
+    // `excludeOrderId`), so the Create screen's figure and the gate always agree.
     const orders = await this.prisma.order.findMany({
       where: {
         tenantId,
@@ -2501,11 +3268,53 @@ export class OrderService {
       paidAmount,
       hasInvoice: invoiceCodes.has(id),
       invoiceCode: invoiceCodes.get(id) ?? null,
+      // Item-derived module sections — same classification as the list, so the
+      // Billing detail view / Order Overview label the module consistently.
+      sections: deriveOrderSections(order.items, order.opd != null),
       cancelBlockedReason: cancelBlocked.get(id) ?? null,
       removeBlockedItemIds,
       priceSyncPending,
       ptCategory,
     };
+  }
+
+  /**
+   * Resolve a combined order's CHILD sub-orders as fully-composed orders. The
+   * `id` may be the PARENT order or either CHILD — both resolve to the same
+   * parent, and all of its active children are returned (DIAGNOSTICS first, then
+   * RADIOLOGY), each via {@link findById} so the combined Order Overview gets the
+   * same rich shape (items, sections, billing rollups, payments) it uses for a
+   * standalone order. Returns an empty array for a STANDALONE order.
+   * @param id a parent or child order id
+   * @param tenantId tenant scope (from JWT)
+   * @returns the parent's child sub-orders, fully composed
+   * @throws OrderNotFoundException if the order is missing/soft-deleted/other tenant
+   */
+  async findSubOrders(
+    id: string,
+    tenantId: string,
+  ): Promise<OrderWithRelations[]> {
+    const order = await this.prisma.order.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: { id: true, orderKind: true, parentOrderId: true },
+    });
+    if (!order) {
+      throw new OrderNotFoundException(id);
+    }
+    const parentId =
+      order.orderKind === OrderKind.CHILD && order.parentOrderId
+        ? order.parentOrderId
+        : order.id;
+    const children = await this.prisma.order.findMany({
+      where: {
+        parentOrderId: parentId,
+        tenantId,
+        deletedAt: null,
+      },
+      select: { id: true, section: true },
+      orderBy: { section: 'asc' }, // DIAGNOSTICS before RADIOLOGY
+    });
+    return Promise.all(children.map((c) => this.findById(c.id, tenantId)));
   }
 
   // ── Order Overview notes (Order / Sample / Tech tabs) ───────────────────────
@@ -2838,6 +3647,133 @@ export class OrderService {
    * to the caller's tenant and is active, without loading its full graph.
    * @throws OrderNotFoundException if missing/soft-deleted/other tenant
    */
+  /**
+   * Assemble an order's Timeline: its creation, every recorded update (with the
+   * 1-based iteration from `Order.updateHistory`), and every ORDER-level note —
+   * merged chronologically, with actor names resolved and the update/note totals.
+   * Uses only real persisted data (creation timestamp, the update-history array,
+   * and OrderNote rows) — nothing is fabricated.
+   * @throws OrderNotFoundException if the order is missing/soft-deleted/other tenant
+   */
+  async getTimeline(id: string, tenantId: string): Promise<OrderTimeline> {
+    const order = await this.prisma.order.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: {
+        id: true,
+        createdAt: true,
+        createdBy: true,
+        updateHistory: true,
+      },
+    });
+    if (!order) {
+      throw new OrderNotFoundException(id);
+    }
+    // Only ORDER-level notes belong on the order timeline (sample/tech notes live
+    // in their own streams).
+    const notes = await this.prisma.orderNote.findMany({
+      where: { orderId: id, tenantId, category: 'ORDER' },
+      orderBy: { createdAt: 'asc' },
+    });
+    const updates = Array.isArray(order.updateHistory)
+      ? (order.updateHistory as Array<{
+          iteration?: number;
+          at?: string;
+          by?: string | null;
+        }>)
+      : [];
+
+    // Radiology report lifecycle for this order's studies — each `report` (fill)
+    // and `publish` action is a separate `RadiologyStudyStatusHistory` row written
+    // when that transition succeeded, so every occurrence (including re-reports and
+    // re-publishes) surfaces independently.
+    const studies = await this.prisma.radiologyStudy.findMany({
+      where: { orderId: id, tenantId, deletedAt: null },
+      select: { id: true, studyNo: true },
+    });
+    const studyNoById = new Map(studies.map((s) => [s.id, s.studyNo]));
+    const studyHistory = studies.length
+      ? await this.prisma.radiologyStudyStatusHistory.findMany({
+          where: {
+            tenantId,
+            studyId: { in: studies.map((s) => s.id) },
+            action: { in: ['report', 'approve', 'publish'] },
+            deletedAt: null,
+          },
+          orderBy: { createdAt: 'asc' },
+          select: {
+            studyId: true,
+            action: true,
+            changedBy: true,
+            createdAt: true,
+          },
+        })
+      : [];
+    const reportFills = studyHistory.filter((h) => h.action === 'report');
+    const approvals = studyHistory.filter((h) => h.action === 'approve');
+    const publishes = studyHistory.filter((h) => h.action === 'publish');
+
+    // One batched name lookup for the creator + every updater + reporter/publisher
+    // + note author.
+    const nameById = await this.resolveActorNames([
+      order.createdBy,
+      ...updates.map((u) => u.by ?? null),
+      ...studyHistory.map((h) => h.changedBy),
+      ...notes.map((n) => n.createdBy),
+    ]);
+    const nameOf = (pid?: string | null): string | null =>
+      pid ? (nameById.get(pid) ?? pid) : null;
+
+    const events: OrderTimelineEvent[] = [
+      {
+        type: 'CREATED' as const,
+        at: order.createdAt,
+        actorName: nameOf(order.createdBy),
+      },
+      ...updates.map((u, i) => ({
+        type: 'UPDATED' as const,
+        at: u.at ? new Date(u.at) : order.createdAt,
+        actorName: nameOf(u.by),
+        iteration: u.iteration ?? i + 1,
+      })),
+      ...reportFills.map((r) => ({
+        type: 'REPORT_FILLED' as const,
+        at: r.createdAt,
+        actorName: nameOf(r.changedBy),
+        studyNo: studyNoById.get(r.studyId) ?? undefined,
+      })),
+      ...approvals.map((a) => ({
+        type: 'REPORT_APPROVED' as const,
+        at: a.createdAt,
+        actorName: nameOf(a.changedBy),
+        studyNo: studyNoById.get(a.studyId) ?? undefined,
+      })),
+      ...publishes.map((p) => ({
+        type: 'REPORT_PUBLISHED' as const,
+        at: p.createdAt,
+        actorName: nameOf(p.changedBy),
+        studyNo: studyNoById.get(p.studyId) ?? undefined,
+      })),
+      ...notes.map((n) => ({
+        type: 'NOTE' as const,
+        at: n.createdAt,
+        actorName: nameOf(n.createdBy),
+        body: n.body,
+      })),
+    ].sort((a, b) => a.at.getTime() - b.at.getTime());
+
+    return {
+      orderId: order.id,
+      createdAt: order.createdAt,
+      createdByName: nameOf(order.createdBy),
+      updateCount: updates.length,
+      reportFillCount: reportFills.length,
+      approveCount: approvals.length,
+      publishCount: publishes.length,
+      noteCount: notes.length,
+      events,
+    };
+  }
+
   private async assertOrderExists(id: string, tenantId: string): Promise<void> {
     const order = await this.prisma.order.findFirst({
       where: { id, tenantId, deletedAt: null },
@@ -3597,6 +4533,29 @@ export class OrderService {
         }),
       },
     };
+  }
+
+  /**
+   * Public reuse hook for the **flat bill `{variables}`** of an order — the exact
+   * gross/discount/net/paid/balance/refund money tags (plus patient + referral
+   * tags) the `bill_print` document exposes, built off the same authoritative
+   * `findById` rollup. Used by the radiology report/all-report print paths
+   * (RadiologyPrintService / RadiologyAllReportService) so a radiology template
+   * can carry the same billing figures a lab bill does, without duplicating the
+   * money math. Returns only the flat `variables` map (the bill's `sections`
+   * item/payment rows are not relevant to a radiology report).
+   * @param orderId the order whose bill figures are wanted
+   * @param tenantId tenant scope (from JWT)
+   * @returns the flat `{tag → value}` billing map (empty object if the order has
+   *   no billing context)
+   */
+  async getBillVariables(
+    orderId: string,
+    tenantId: string,
+  ): Promise<Record<string, unknown>> {
+    const order = await this.findById(orderId, tenantId);
+    const ctx = await this.buildBillContext(order, tenantId);
+    return ctx.variables ?? {};
   }
 
   /**
@@ -4511,7 +5470,11 @@ export class OrderService {
     query: ListOrdersDto,
     tenantId: string,
     activeBranchId: string | null,
-    opts?: { classificationCoarse?: boolean; departmentScopeIds?: string[] },
+    opts?: {
+      classificationCoarse?: boolean;
+      departmentScopeIds?: string[];
+      groupCombinedParents?: boolean;
+    },
   ): Promise<{
     where: Prisma.OrderWhereInput;
     quotationValidityValue: number | null;
@@ -4519,6 +5482,19 @@ export class OrderService {
     quotationExpiryCutoff: Date | null;
   }> {
     const where: Prisma.OrderWhereInput = { tenantId, deletedAt: null };
+    // A combined order is a PARENT aggregate container with no items/payments of
+    // its own + two CHILD sub-orders that hold the real rows. Two list shapes:
+    //  • Section-scoped tabs (Diagnostics/Radiology/OPD) AND every money
+    //    AGGREGATION (Billing summary cards, Finance reports) operate on the real
+    //    ledger, so they exclude PARENTs → CHILD + STANDALONE show/aggregate.
+    //  • The unscoped Billings "All" list groups each combined order into a SINGLE
+    //    PARENT row (its aggregated figures), so it excludes CHILDren →
+    //    PARENT + STANDALONE show. `groupCombinedParents` (set only by the list,
+    //    only when no `section` filter is active) selects that grouped view.
+    where.orderKind =
+      opts?.groupCombinedParents && !query.section
+        ? { not: OrderKind.CHILD }
+        : { not: OrderKind.PARENT };
     // Extra clauses are pushed here so independent filters compose (never
     // clobber each other by re-assigning `where.AND`).
     const and: Prisma.OrderWhereInput[] = [];
@@ -4758,24 +5734,63 @@ export class OrderService {
       where.appointmentAt = appointmentAt;
     }
 
-    // Section scope + diagnostics-only flags collapse into one relation filter
-    // on the diagnostics section (so an order without a diagnostics row is
-    // excluded when any of these is set).
+    // Diagnostics-only flags (home visit / outsource) scope to the diagnostics
+    // relation. These are independent of the `section` scope below — an order can
+    // carry a diagnostics relation (home-visit/sample-source metadata) whether or
+    // not it also has lab items, so they stay a relation filter.
     const diagnosticsWhere: Prisma.OrderDiagnosticsWhereInput = {};
-    let hasDiagnosticsFilter = query.section === 'DIAGNOSTICS';
+    let hasDiagnosticsRelationFilter = false;
     if (query.isHomeVisit !== undefined) {
       diagnosticsWhere.isHomeVisit = query.isHomeVisit;
-      hasDiagnosticsFilter = true;
+      hasDiagnosticsRelationFilter = true;
     }
     if (query.isOutsource !== undefined) {
       diagnosticsWhere.sampleSource = query.isOutsource
         ? SampleSource.SUPPLIED
         : SampleSource.IN_HOUSE;
-      hasDiagnosticsFilter = true;
+      hasDiagnosticsRelationFilter = true;
     }
-    if (hasDiagnosticsFilter) where.diagnostics = { is: diagnosticsWhere };
+    if (hasDiagnosticsRelationFilter)
+      where.diagnostics = { is: diagnosticsWhere };
     if (query.section === 'OPD') where.opd = { is: {} };
-    if (query.section === 'RADIOLOGY') where.radiology = { is: {} };
+    if (query.section === 'DIAGNOSTICS') {
+      // A diagnostics (lab) order is one with at least one NON-radiology item: a
+      // lab test/panel, or a free-text `direct` entry. Matching on items — parallel
+      // to RADIOLOGY below — is authoritative: the `OrderDiagnostics` relation is
+      // created whenever the Diagnostics service is enabled on the form (even for a
+      // radiology order), so a radiology-only order can carry a diagnostics row and
+      // must NOT surface here. A mixed lab+radiology order has items of both kinds
+      // and so correctly appears in BOTH the DIAGNOSTICS and RADIOLOGY sections.
+      and.push({
+        items: {
+          some: {
+            deletedAt: null,
+            OR: [
+              { branchLabTestId: { not: null } },
+              { branchLabPanelId: { not: null } },
+              { direct: { not: null } },
+            ],
+          },
+        },
+      });
+    }
+    if (query.section === 'RADIOLOGY') {
+      // A radiology order is one with radiology ITEMS. The `OrderRadiology`
+      // metadata row is OPTIONAL (only created when a radiologist/department/
+      // technician is filled), so matching on the relation would miss plain
+      // radiology orders. Match on items so every radiology order appears.
+      and.push({
+        items: {
+          some: {
+            deletedAt: null,
+            OR: [
+              { branchRadiologyTestId: { not: null } },
+              { branchRadiologyPanelId: { not: null } },
+            ],
+          },
+        },
+      });
+    }
 
     // Item-relation filters (department / test / panel / sample status) are
     // pushed as separate AND clauses so several can co-exist without a single
@@ -5278,6 +6293,7 @@ export class OrderService {
       quotationExpiryCutoff,
     } = await this.buildOrderWhere(query, tenantId, scopeBranchId, {
       departmentScopeIds,
+      groupCombinedParents: query.groupCombined === true,
     });
 
     const [rows, total] = await Promise.all([
@@ -5292,26 +6308,49 @@ export class OrderService {
     ]);
 
     const orderIds = rows.map((r) => r.id);
+    // Grouped ("All" console) mode surfaces one row per logical order with its
+    // sub-orders stacked; child ids are needed so each sub-row resolves its own
+    // panel-member counts and radiology status.
+    const isGrouped = query.groupCombined === true;
+    const childOrderIds = isGrouped
+      ? rows.flatMap((r) => r.childOrders.map((c) => c.id))
+      : [];
     const panelIds = [
       ...new Set(
         rows
-          .flatMap((r) => r.items.map((it) => it.branchLabPanel?.id))
+          .flatMap((r) => [
+            ...r.items.map((it) => it.branchLabPanel?.id),
+            ...r.childOrders.flatMap((c) =>
+              c.items.map((it) => it.branchLabPanel?.id),
+            ),
+          ])
           .filter((id): id is string => id != null),
       ),
     ];
     const panelMemberCounts = await this.panelMemberCounts(panelIds);
     const panelMembers = await this.panelMemberTests(tenantId, panelIds);
-    const [counts, collectionByOrderId, invoiceCodes, cancelBlocked, notes] =
-      await Promise.all([
-        this.countItemsByOrder(tenantId, orderIds),
-        collectionProgressByOrder(this.prisma, tenantId, orderIds),
-        this.invoicedOrderCodes(tenantId, orderIds),
-        this.cancelBlockedReasons(tenantId, orderIds),
-        // Order Console notes icons - opt-in, other list screens skip the queries.
-        query.includeNoteCounts
-          ? this.noteCountsByOrder(tenantId, orderIds)
-          : Promise.resolve(null),
-      ]);
+    const [
+      counts,
+      collectionByOrderId,
+      invoiceCodes,
+      cancelBlocked,
+      notes,
+      radiologyStatusByOrder,
+      radiologyDepartmentsByOrder,
+    ] = await Promise.all([
+      this.countItemsByOrder(tenantId, orderIds),
+      collectionProgressByOrder(this.prisma, tenantId, orderIds),
+      this.invoicedOrderCodes(tenantId, orderIds),
+      this.cancelBlockedReasons(tenantId, orderIds),
+      // Order Console notes icons - opt-in, other list screens skip the queries.
+      query.includeNoteCounts
+        ? this.noteCountsByOrder(tenantId, orderIds)
+        : Promise.resolve(null),
+      // Include child ids so a grouped PARENT's per-section sub-rows resolve their
+      // own radiology stage (the parent itself has no studies).
+      this.radiologyStatusByOrder(tenantId, [...orderIds, ...childOrderIds]),
+      this.radiologyDepartmentsByOrder(tenantId, orderIds),
+    ]);
     const data: OrderListRow[] = rows.map((r) => {
       // Authoritative gross/discount/net/paid via the shared rollup helper —
       // derived from the persisted item prices and the persisted order-discount
@@ -5319,27 +6358,84 @@ export class OrderService {
       // item total (not a stale frozen amount). Legacy orders (no mode/value)
       // retain the previous Σ-payment behaviour. Detail responses share this
       // exact derivation (see `findById`), so the list and detail never diverge.
-      const { grossAmount, discountAmount, netAmount, paidAmount } =
-        this.billingRollups(r.payments, r.items);
-      const tdsAmount = r.payments.reduce(
-        (s, p) => s + toNum(p.tdsDeduction),
-        0,
-      );
+      // A combined PARENT row holds no ledger of its own: aggregate its billing
+      // figures from its CHILD sub-orders (each rolled up with its own
+      // discount handling, then summed). Only the grouped Billings "All" list
+      // surfaces PARENT rows here; every other caller excludes them, so a
+      // STANDALONE / CHILD row rolls up its own items + payments as before.
+      const isParentRow = r.orderKind === OrderKind.PARENT;
+      let grossAmount = 0;
+      let discountAmount = 0;
+      let netAmount = 0;
+      let paidAmount = 0;
+      let tdsAmount = 0;
+      let refundedAmount = 0;
+      let refundChargeTotal = 0;
+      // Aggregated cancellation charge across a parent's children — folds into the
+      // row's `cancellationCharge` so the FE's effective-paid/balance (which
+      // subtracts it) matches the parent's stored aggregate status.
+      let childCancellationCharge = 0;
+      if (isParentRow) {
+        for (const child of r.childOrders) {
+          const roll = this.billingRollups(child.payments, child.items);
+          grossAmount += roll.grossAmount;
+          discountAmount += roll.discountAmount;
+          netAmount += roll.netAmount;
+          paidAmount += roll.paidAmount;
+          childCancellationCharge += toNum(child.cancellationCharge);
+          tdsAmount += child.payments.reduce(
+            (s, p) => s + toNum(p.tdsDeduction),
+            0,
+          );
+          refundedAmount += child.payments.reduce(
+            (s, p) => s + toNum(p.refundAmount),
+            0,
+          );
+          refundChargeTotal += child.payments.reduce(
+            (s, p) => s + toNum(p.refundCharge),
+            0,
+          );
+        }
+        grossAmount = roundToTwoDecimalPlaces(grossAmount);
+        discountAmount = roundToTwoDecimalPlaces(discountAmount);
+        netAmount = roundToTwoDecimalPlaces(netAmount);
+        paidAmount = roundToTwoDecimalPlaces(paidAmount);
+      } else {
+        const roll = this.billingRollups(r.payments, r.items);
+        grossAmount = roll.grossAmount;
+        discountAmount = roll.discountAmount;
+        netAmount = roll.netAmount;
+        paidAmount = roll.paidAmount;
+        tdsAmount = r.payments.reduce((s, p) => s + toNum(p.tdsDeduction), 0);
+        refundedAmount = r.payments.reduce(
+          (s, p) => s + toNum(p.refundAmount),
+          0,
+        );
+        refundChargeTotal = r.payments.reduce(
+          (s, p) => s + toNum(p.refundCharge),
+          0,
+        );
+      }
       const dueAmount = Math.max(0, netAmount - paidAmount);
-      const refundedAmount = r.payments.reduce(
-        (s, p) => s + toNum(p.refundAmount),
-        0,
-      );
-      const refundChargeTotal = r.payments.reduce(
-        (s, p) => s + toNum(p.refundCharge),
-        0,
-      );
       const count = counts.get(r.id);
       // Workflow-facing item view: bill-only tests/panels are billed but never
       // enter the lab workflow, so they're excluded from the Order Console's
       // item names and report-status derivation (they have no samples/reports).
       // `r.items` (all items) still feeds `billingRollups` above so they're billed.
       const workflowItems = r.items.filter(
+        (it) =>
+          !it.branchLabTest?.isBillOnlyTest &&
+          !it.branchLabPanel?.isBillOnlyTest,
+      );
+      // Items driving the displayed Module/item-names/count: for a combined PARENT
+      // row these live on the CHILD sub-orders (the parent has none of its own).
+      // Report-status/report-counts stay keyed off `workflowItems` (empty for a
+      // parent → PENDING/0), which is the correct fallback — the grouped "All" row
+      // is a billing view, not a workflow row.
+      const displayItems = isParentRow
+        ? r.childOrders.flatMap((c) => c.items)
+        : r.items;
+      const displayWorkflowItems = displayItems.filter(
         (it) =>
           !it.branchLabTest?.isBillOnlyTest &&
           !it.branchLabPanel?.isBillOnlyTest,
@@ -5367,9 +6463,14 @@ export class OrderService {
       // The order this quote was converted into (most recent), if any — surfaces
       // the "View Order" link on a CONVERTED quotation row.
       const converted = r.convertedOrder[0] ?? null;
+      // The module sections this order spans, derived from its ITEMS (plus the OPD
+      // relation) — the authoritative classification the frontend uses to route a
+      // row into the Diagnostics / Radiology panels and to label its "Module"
+      // (e.g. "Combined" when it carries both lab and radiology items).
+      const sections = deriveOrderSections(displayItems, r.opd != null);
       return {
         ...r,
-        itemCount: count?.total ?? 0,
+        itemCount: isParentRow ? displayItems.length : (count?.total ?? 0),
         collectedItemCount: count?.collected ?? 0,
         // Sample Status: derived from the order's SAMPLES (any collect path sets
         // them), not from the item flag above — see `collection-progress.util`.
@@ -5382,8 +6483,8 @@ export class OrderService {
         // worklist; names resolved from the already-included test/panel refs.
         // Bill-only items are excluded (no workflow, no reports).
         reportStatusCounts: deriveReportStatusCounts(workflowItems),
-        itemNames: orderItemNames(workflowItems),
-        itemDetails: orderItemDetails(workflowItems, panelMembers),
+        itemNames: orderItemNames(displayWorkflowItems),
+        itemDetails: orderItemDetails(displayWorkflowItems, panelMembers),
         grossAmount,
         discountAmount,
         netAmount,
@@ -5403,11 +6504,163 @@ export class OrderService {
         // update/cancel guards).
         hasInvoice: invoiceCodes.has(r.id),
         invoiceCode: invoiceCodes.get(r.id) ?? null,
+        // Radiology "Order Status": the aggregated current stage of the order's
+        // RadiologyStudy rows (null for non-radiology orders). Drives the Radiology
+        // Order Console's Order Status column.
+        radiologyStatus: radiologyStatusByOrder.get(r.id) ?? null,
+        // Distinct department names across the order's radiology studies — drives
+        // the Radiology Order Console's Department column.
+        radiologyDepartments: radiologyDepartmentsByOrder.get(r.id) ?? [],
+        // Consultant / Radiologist (+ designation) and aggregated TaT for the
+        // combined Order Console's "All" tab — derived from the already-included
+        // OPD/radiology relation and the items' TAT metadata (no extra query).
+        ...(() => {
+          const consultant = deriveConsultant(r);
+          // TAT is read off the row's own items (which carry the TAT metadata);
+          // a combined PARENT row has none of its own (null TaT), but the console
+          // lists the CHILD sub-orders, each of which carries its items + TAT.
+          const tat = deriveOrderTat(r.items);
+          return {
+            consultantName: consultant.name,
+            consultantDesignation: consultant.designation,
+            ...tat,
+          };
+        })(),
+        // Grouped ("All" console) sub-orders: one row per logical order stacking
+        // its per-section sub-orders. A standalone order yields a single entry
+        // (itself); a combined PARENT yields one per CHILD. Only built in grouped
+        // mode so section-scoped lists stay lean.
+        ...(isGrouped
+          ? {
+              subOrders:
+                r.childOrders.length > 0
+                  ? r.childOrders.map((c) =>
+                      buildSubRow(c, radiologyStatusByOrder, panelMemberCounts),
+                    )
+                  : [buildSubRow(r, radiologyStatusByOrder, panelMemberCounts)],
+            }
+          : {}),
+        // Module sections this order spans (item-derived) — drives the frontend's
+        // Diagnostics/Radiology panel split and the Billing "Module" label.
+        sections,
+        // A grouped PARENT row carries its children's summed cancellation charge
+        // (it has none of its own) so the FE's balance math matches its status.
+        // Kept a Prisma.Decimal (like the column) — the ResponseInterceptor
+        // converts it to a number for the JSON response.
+        ...(isParentRow
+          ? {
+              cancellationCharge: new Prisma.Decimal(
+                roundToTwoDecimalPlaces(childCancellationCharge),
+              ),
+            }
+          : {}),
         cancelBlockedReason: cancelBlocked.get(r.id) ?? null,
         ...(notes ? { noteCounts: notes.get(r.id) ?? emptyNoteCounts() } : {}),
       };
     });
     return { data, total, page, limit };
+  }
+
+  /**
+   * Aggregate each order's `RadiologyStudy` rows into one "current stage" for the
+   * Radiology Order Console's Order Status column. An order can have several
+   * studies (one per radiology item); the overall status is the LEAST-advanced
+   * active (non-cancelled) study — the stage the order as a whole is still at —
+   * or `CANCELLED` when every study is cancelled. Orders with no studies (i.e.
+   * non-radiology orders) are absent from the map.
+   * @param tenantId tenant scope
+   * @param orderIds the listed order ids
+   * @returns map of orderId → aggregated {@link RadiologyStudyStatus}
+   */
+  private async radiologyStatusByOrder(
+    tenantId: string,
+    orderIds: string[],
+  ): Promise<Map<string, RadiologyStudyStatus>> {
+    const result = new Map<string, RadiologyStudyStatus>();
+    if (orderIds.length === 0) return result;
+    const studies = await this.prisma.radiologyStudy.findMany({
+      where: { tenantId, orderId: { in: orderIds }, deletedAt: null },
+      select: { orderId: true, status: true },
+    });
+    // Lifecycle rank: the lowest active rank is the order's current stage. HOLD
+    // ranks lowest so a held study surfaces for attention; CANCELLED is terminal.
+    const RANK: Record<RadiologyStudyStatus, number> = {
+      HOLD: 0,
+      NEW: 1,
+      SCHEDULED: 2,
+      ACQUIRED: 3,
+      REPORTED: 4,
+      VALIDATED: 5,
+      APPROVED: 6,
+      PUBLISHED: 7,
+      CANCELLED: 99,
+    };
+    const byOrder = new Map<string, RadiologyStudyStatus[]>();
+    for (const s of studies) {
+      const list = byOrder.get(s.orderId) ?? [];
+      list.push(s.status);
+      byOrder.set(s.orderId, list);
+    }
+    for (const [orderId, statuses] of byOrder) {
+      const active = statuses.filter(
+        (st) => st !== RadiologyStudyStatus.CANCELLED,
+      );
+      if (active.length === 0) {
+        result.set(orderId, RadiologyStudyStatus.CANCELLED);
+        continue;
+      }
+      const current = active.reduce((lowest, st) =>
+        RANK[st] < RANK[lowest] ? st : lowest,
+      );
+      result.set(orderId, current);
+    }
+    return result;
+  }
+
+  /**
+   * Resolve each order's distinct radiology department names from its
+   * `RadiologyStudy` rows (`departmentId` is a logical reference with no
+   * relation, so names are resolved in one batched Department lookup). Orders
+   * with no radiology studies are absent from the map.
+   * @param tenantId tenant scope
+   * @param orderIds the listed order ids
+   * @returns map of orderId → distinct department names
+   */
+  private async radiologyDepartmentsByOrder(
+    tenantId: string,
+    orderIds: string[],
+  ): Promise<Map<string, string[]>> {
+    const result = new Map<string, string[]>();
+    if (orderIds.length === 0) return result;
+    const studies = await this.prisma.radiologyStudy.findMany({
+      where: { tenantId, orderId: { in: orderIds }, deletedAt: null },
+      select: { orderId: true, departmentId: true },
+    });
+    const deptIds = [
+      ...new Set(
+        studies
+          .map((s) => s.departmentId)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    if (deptIds.length === 0) return result;
+    const depts = await this.prisma.department.findMany({
+      where: { id: { in: deptIds }, tenantId },
+      select: { id: true, name: true },
+    });
+    const nameById = new Map(depts.map((d) => [d.id, d.name]));
+    const byOrder = new Map<string, Set<string>>();
+    for (const s of studies) {
+      const name = s.departmentId ? nameById.get(s.departmentId) : null;
+      if (!name) continue;
+      const set = byOrder.get(s.orderId) ?? new Set<string>();
+      set.add(name);
+      byOrder.set(s.orderId, set);
+    }
+    for (const [orderId, names] of byOrder) {
+      result.set(orderId, [...names]);
+    }
+    return result;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -7932,6 +9185,7 @@ export class OrderService {
         isBillGenerated: true,
         isEmergencyPricing: true,
         createdBy: true,
+        updateHistory: true,
         appointmentId: true,
         appointmentAt: true,
         appointment: { select: { status: true } },
@@ -8581,11 +9835,26 @@ export class OrderService {
             )
           : undefined;
 
+      // Append this edit to the order's Timeline history (1-based iteration),
+      // authoritative because it is written inside the update transaction.
+      const prevUpdateHistory = Array.isArray(existing?.updateHistory)
+        ? (existing.updateHistory as unknown[])
+        : [];
+      const nextUpdateHistory = [
+        ...prevUpdateHistory,
+        {
+          iteration: prevUpdateHistory.length + 1,
+          at: now.toISOString(),
+          by: personId ?? null,
+        },
+      ];
+
       await tx.order.update({
         where: { id },
         data: {
           status: dto.status,
           updatedBy: personId,
+          updateHistory: nextUpdateHistory as Prisma.InputJsonValue,
           appointmentId,
           externalOrderId: externalOrderIdUpdate,
           // Recompute only when the payment ledger is part of this patch;
@@ -8638,6 +9907,14 @@ export class OrderService {
             resolvedLists?.branchLabPanelListId ??
             undefined,
           ptCategoryId: dto.ptCategoryId,
+          branchRadiologyTestListId:
+            dto.branchRadiologyTestListId ??
+            resolvedLists?.branchRadiologyTestListId ??
+            undefined,
+          branchRadiologyPanelListId:
+            dto.branchRadiologyPanelListId ??
+            resolvedLists?.branchRadiologyPanelListId ??
+            undefined,
         },
       });
 
@@ -8676,7 +9953,12 @@ export class OrderService {
         for (const { id: itemId, incoming } of itemDiff.keep) {
           const i = incoming as OrderItemDto;
           const frozen = keptFrozenItemIds.has(itemId);
-          const catalogKey = i.branchLabTestId ?? i.branchLabPanelId ?? '';
+          const catalogKey =
+            i.branchLabTestId ??
+            i.branchLabPanelId ??
+            i.branchRadiologyTestId ??
+            i.branchRadiologyPanelId ??
+            '';
           await tx.orderItem.update({
             where: { id: itemId },
             data: {
@@ -8720,6 +10002,8 @@ export class OrderService {
                 orderId: id,
                 branchLabTestId: i.branchLabTestId ?? null,
                 branchLabPanelId: i.branchLabPanelId ?? null,
+                branchRadiologyTestId: i.branchRadiologyTestId ?? null,
+                branchRadiologyPanelId: i.branchRadiologyPanelId ?? null,
                 direct: i.direct ?? null,
                 // Partial panel selection for a newly-added line (empty = all;
                 // always empty on a test/direct line). Kept lines keep their
@@ -8730,7 +10014,11 @@ export class OrderService {
                 unitPrice: i.direct
                   ? (i.unitPrice ?? 0)
                   : (addPrices.get(
-                      i.branchLabTestId ?? i.branchLabPanelId ?? '',
+                      i.branchLabTestId ??
+                        i.branchLabPanelId ??
+                        i.branchRadiologyTestId ??
+                        i.branchRadiologyPanelId ??
+                        '',
                     ) ?? 0),
                 catalogSnapshot: this.snapshotJson(
                   addSnapshots.get(
@@ -8999,6 +10287,8 @@ export class OrderService {
       // Billing Status: items, discount, ledger and/or status may all have
       // changed in this patch, so always recompute off the final state.
       await recomputeBillStatusInTx(tx, tenantId, id);
+      // Keep a combined order's parent aggregate in sync when this is a child.
+      await this.syncParentAggregateInTx(tx, tenantId, id);
 
       // Re-point the phlebotomist slot reservation when the booking changed
       // (reschedule / phlebotomist swap / home-visit toggle / status flip). Skip
@@ -9097,6 +10387,33 @@ export class OrderService {
             id,
           );
         }
+      }
+      // Radiology worklist handoff on a confirmed order (parallel to accession,
+      // skipping specimen collection). `generateStudiesForOrderInTx` is per-item
+      // idempotent, so it creates studies for newly-added radiology items and
+      // skips those already covered; removed radiology items are tombstoned.
+      if (
+        effectiveStatus === OrderStatus.ORDER ||
+        effectiveStatus === OrderStatus.APPOINTMENT
+      ) {
+        if (
+          dto.items !== undefined &&
+          itemDiff &&
+          itemDiff.removeIds.length > 0
+        ) {
+          await this.radiologyStudies.tombstoneStudiesForRemovedItemsInTx(
+            tx,
+            tenantId,
+            itemDiff.removeIds,
+          );
+        }
+        await this.radiologyStudies.generateStudiesForOrderInTx(
+          tx,
+          tenantId,
+          branchId,
+          personId,
+          id,
+        );
       }
       // Create the home-visit Collection Schedule record if this update confirms a
       // home-visit order (e.g. DRAFT → ORDER/APPOINTMENT). Idempotent + guarded, so
@@ -9535,6 +10852,8 @@ export class OrderService {
         },
       });
       await recomputeBillStatusInTx(tx, tenantId, id);
+      // Keep a combined order's parent aggregate in sync when this is a child.
+      await this.syncParentAggregateInTx(tx, tenantId, id);
 
       // Cancel the linked appointment too (+ history) so a cancelled order no
       // longer occupies a phlebotomist slot.
@@ -9758,12 +11077,6 @@ export class OrderService {
       // Refunding below the net owed would leave an active order underpaid; that
       // is a cancellation, not a refund. When a paid test is removed the net
       // shrinks, exposing exactly that test's value as the refundable surplus.
-      const effectivePaidNow = computeEffectivePaid(
-        paidSum,
-        toNum(existing.cancellationCharge),
-        refundSum,
-        refundChargeSum,
-      );
       // A CANCELLED order owes nothing, so its whole retained amount is
       // refundable (the documented refund top-up on a cancelled order) — using
       // the un-zeroed ledger net here made every such top-up throw
@@ -9859,6 +11172,8 @@ export class OrderService {
           extraChanges: refundAuditChanges(dto),
         });
       }
+      // Keep a combined order's parent aggregate in sync when this is a child.
+      await this.syncParentAggregateInTx(tx, tenantId, id);
     });
     // Fire-and-forget: confirm the refund to the patient. Handled by ClinicalEventListener.
     void this.eventEmitter.emitAsync('order.refunded', {
@@ -9870,6 +11185,485 @@ export class OrderService {
       refundAmount: dto.amount,
     });
     return this.findById(id, tenantId);
+  }
+
+  // ── Combined order pay-all / refund-all ─────────────────────────────────────
+  //
+  // A combined (diagnostic + radiology) order is a PARENT with two CHILD
+  // sub-orders, each carrying its own ledger. These two endpoints settle/refund
+  // across all of a parent's sub-orders in ONE transaction so a mid-way failure
+  // never leaves some children written and others not. They reuse the same
+  // per-order math as the single receive-payment/refund paths
+  // (`computePendingBalance` / `computeRefundableBalance`) and recompute the
+  // parent aggregate once at the end.
+
+  /**
+   * Resolve the PARENT of a combined order from either the parent id or one of
+   * its child ids, returning the light parent fields the pay-all/refund-all gates
+   * need. Child sub-orders + their live ledgers are (re)loaded inside each write
+   * transaction, never here, so the authoritative balances can't go stale.
+   * @param id a parent or child order id
+   * @param tenantId tenant scope
+   * @returns the resolved parent id + `{ id, createdBy, branchId }`
+   * @throws OrderNotFoundException if `id` doesn't resolve
+   * @throws NotACombinedOrderException if the resolved order is not a PARENT
+   */
+  private async resolveCombinedParent(
+    id: string,
+    tenantId: string,
+  ): Promise<{
+    parentId: string;
+    parent: { id: string; createdBy: string | null; branchId: string | null };
+  }> {
+    const anchor = await this.prisma.order.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: { id: true, orderKind: true, parentOrderId: true },
+    });
+    if (!anchor) {
+      throw new OrderNotFoundException(id);
+    }
+    const parentId =
+      anchor.orderKind === OrderKind.CHILD && anchor.parentOrderId
+        ? anchor.parentOrderId
+        : anchor.id;
+    const parent = await this.prisma.order.findFirst({
+      where: { id: parentId, tenantId, deletedAt: null },
+      select: { id: true, orderKind: true, createdBy: true, branchId: true },
+    });
+    if (!parent || parent.orderKind !== OrderKind.PARENT) {
+      throw new NotACombinedOrderException(id);
+    }
+    return {
+      parentId,
+      parent: {
+        id: parent.id,
+        createdBy: parent.createdBy,
+        branchId: parent.branchId,
+      },
+    };
+  }
+
+  /**
+   * Recompute and persist a CHILD sub-order's `paymentStatus` / `refundStatus` /
+   * `billStatus` from its current ledger, WITHOUT syncing the parent — the
+   * combined pay-all/refund-all call the parent aggregate recompute once after all
+   * children are written. Mirrors the single-path per-order recompute.
+   * @param tx active tenant-scoped transaction client
+   * @param tenantId tenant scope
+   * @param orderId the child order to recompute
+   */
+  private async recomputeChildStatusInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+  ): Promise<void> {
+    const [agg, order] = await Promise.all([
+      tx.paymentDetails.aggregate({
+        where: { orderId, tenantId, deletedAt: null },
+        _sum: {
+          netAmount: true,
+          paidAmount: true,
+          refundAmount: true,
+          refundCharge: true,
+        },
+      }),
+      tx.order.findFirst({
+        where: { id: orderId, tenantId },
+        select: { cancellationCharge: true },
+      }),
+    ]);
+    const cancellationCharge = order?.cancellationCharge.toNumber() ?? 0;
+    const net = agg._sum.netAmount?.toNumber() ?? 0;
+    const paidSum = agg._sum.paidAmount?.toNumber() ?? 0;
+    const refundSum = agg._sum.refundAmount?.toNumber() ?? 0;
+    const refundChargeSum = agg._sum.refundCharge?.toNumber() ?? 0;
+    const effectivePaid = computeEffectivePaid(
+      paidSum,
+      cancellationCharge,
+      refundSum,
+      refundChargeSum,
+    );
+    await tx.order.update({
+      where: { id: orderId },
+      data: {
+        paymentStatus: derivePaymentStatus(net, effectivePaid),
+        refundStatus: deriveRefundStatus(
+          paidSum,
+          cancellationCharge,
+          refundSum,
+          refundChargeSum,
+        ),
+      },
+    });
+    await recomputeBillStatusInTx(tx, tenantId, orderId);
+  }
+
+  /**
+   * Enforce the collection-by-other-user gate for a combined pay-all, mirroring
+   * the single receive-payment path (`PaymentDetailsService.assertCanCollect` +
+   * the `REG_SETTLE_PAYMENT_OTHERS` permission). A non-creator may only collect
+   * when the branch setting allows it AND they hold the permission.
+   * @throws PaymentCollectionByOtherUserNotAllowedException when the setting is off
+   */
+  private async assertCanCollectCombined(
+    tenantId: string,
+    parent: { id: string; createdBy: string | null; branchId: string | null },
+    actor: {
+      personId: string;
+      branchId: string | null;
+      profileKey: string | null;
+    },
+  ): Promise<void> {
+    if (
+      !parent.createdBy ||
+      parent.createdBy === actor.personId ||
+      !parent.branchId
+    ) {
+      return;
+    }
+    const settings = await this.registrationSettingsService.getForBranch(
+      tenantId,
+      parent.branchId,
+    );
+    if (!settings.BillingMenu_AllowCollectionOfAmountByOtherUser) {
+      throw new PaymentCollectionByOtherUserNotAllowedException(
+        parent.id,
+        parent.createdBy,
+        actor.personId,
+      );
+    }
+    await this.permissionCheck?.assert(
+      {
+        tenantId,
+        personId: actor.personId,
+        branchId: actor.branchId,
+        profileKey: actor.profileKey,
+      },
+      PERMISSION_KEYS.REG_SETTLE_PAYMENT_OTHERS,
+    );
+  }
+
+  /**
+   * Receive a single combined payment across a parent order's CHILD sub-orders,
+   * written atomically. `id` may be the parent or either child. Supply exactly one
+   * of `dto.totalAmount` (auto-distributed by the creation-ratio — each
+   * sub-order's net — capped at its remaining balance, overflow spilling to the
+   * other) or `dto.allocations` (explicit per-sub-order amounts). Every allocation
+   * is validated server-side against the sub-order's actual pending balance; on
+   * any failure nothing is written. Cancelled sub-orders are skipped.
+   * @param id a parent or child order id
+   * @param tenantId tenant scope (from JWT)
+   * @param actor the collecting user (person id + active branch/profile)
+   * @param dto the combined payment body
+   * @returns the parent's sub-orders, fully composed, with their new balances
+   * @throws OrderNotFoundException / NotACombinedOrderException
+   * @throws CombinedPaymentInvalidException if the body is malformed / amount ≤ 0
+   * @throws SubOrderNotInParentException / SubOrderOverpaymentException
+   * @throws PaymentCollectionByOtherUserNotAllowedException per the collection gate
+   */
+  async payAll(
+    id: string,
+    tenantId: string,
+    actor: {
+      personId: string;
+      branchId: string | null;
+      profileKey: string | null;
+    },
+    dto: PayAllOrdersDto,
+  ): Promise<OrderWithRelations[]> {
+    const { parentId, parent } = await this.resolveCombinedParent(id, tenantId);
+    await this.assertCanCollectCombined(tenantId, parent, actor);
+
+    const hasTotal = dto.totalAmount != null;
+    const hasAllocations = (dto.allocations?.length ?? 0) > 0;
+    if (hasTotal === hasAllocations) {
+      throw new CombinedPaymentInvalidException(
+        'Supply exactly one of totalAmount or allocations',
+      );
+    }
+
+    // All reads + validation + writes run in one transaction so the authoritative
+    // balances can't go stale and a partial failure rolls everything back.
+    const applied = await this.prisma.withTenant(tenantId, async (tx) => {
+      const children = await tx.order.findMany({
+        where: { parentOrderId: parentId, tenantId, deletedAt: null },
+        select: {
+          id: true,
+          status: true,
+          branchId: true,
+          cancellationCharge: true,
+          payments: {
+            where: { deletedAt: null },
+            select: {
+              netAmount: true,
+              paidAmount: true,
+              refundAmount: true,
+              refundCharge: true,
+            },
+          },
+        },
+        orderBy: { section: 'asc' },
+      });
+      // Only active sub-orders can take a payment (a cancelled one is skipped).
+      const eligible = children.filter(
+        (c) => c.status !== OrderStatus.CANCELLED,
+      );
+      if (eligible.length === 0) {
+        throw new CombinedPaymentInvalidException(
+          'This order has no active sub-orders to collect a payment for',
+        );
+      }
+      const state = eligible.map((c) => {
+        const agg = sumLedgerRows(c.payments);
+        const pending = Math.max(
+          0,
+          computePendingBalance(agg, toNum(c.cancellationCharge)),
+        );
+        return { child: c, net: agg.netAmount, pending };
+      });
+
+      // Resolve the per-sub-order amounts.
+      let amounts: Array<{
+        child: (typeof state)[number]['child'];
+        amount: number;
+      }>;
+      if (hasTotal) {
+        const dist = distributeCappedByWeight(
+          dto.totalAmount as number,
+          state.map((s) => ({ weight: s.net, cap: s.pending })),
+        );
+        amounts = state.map((s, i) => ({
+          child: s.child,
+          amount: dist[i] ?? 0,
+        }));
+      } else {
+        const byId = new Map(state.map((s) => [s.child.id, s]));
+        amounts = (dto.allocations ?? []).map((a) => {
+          const s = byId.get(a.orderId);
+          if (!s) {
+            throw new SubOrderNotInParentException(parentId, a.orderId);
+          }
+          const amount = roundToTwoDecimalPlaces(a.paidAmount);
+          if (amount > roundToTwoDecimalPlaces(s.pending + 0.005)) {
+            throw new SubOrderOverpaymentException(
+              a.orderId,
+              s.pending,
+              amount,
+            );
+          }
+          return { child: s.child, amount };
+        });
+      }
+
+      const totalToCollect = roundToTwoDecimalPlaces(
+        amounts.reduce((sum, a) => sum + a.amount, 0),
+      );
+      if (totalToCollect <= 0) {
+        throw new CombinedPaymentInvalidException(
+          'The payment amount must be greater than 0',
+        );
+      }
+
+      const rows = amounts.filter((a) => a.amount > 0);
+      for (const a of rows) {
+        await tx.paymentDetails.create({
+          data: {
+            tenantId,
+            branchId: a.child.branchId,
+            orderId: a.child.id,
+            entryType: PaymentEntryType.PAYMENT,
+            paidAmount: a.amount,
+            paymentMode: dto.paymentMode,
+            reference: dto.reference ?? null,
+            notes: dto.notes ?? null,
+            paymentDate: dto.paymentDate
+              ? new Date(dto.paymentDate)
+              : new Date(),
+            collectedBy: actor.personId,
+          },
+        });
+        await this.recomputeChildStatusInTx(tx, tenantId, a.child.id);
+      }
+      // Re-aggregate the parent once, after every child row is written.
+      await recomputeParentAggregateInTx(tx, tenantId, parentId);
+      return rows.map((a) => ({
+        orderId: a.child.id,
+        branchId: a.child.branchId,
+        amount: a.amount,
+      }));
+    });
+
+    // Fire-and-forget: acknowledge each sub-order payment to the patient.
+    for (const a of applied) {
+      void this.eventEmitter.emitAsync('payment.received', {
+        tenantId,
+        branchId: a.branchId,
+        orderId: a.orderId,
+        amount: a.amount,
+        paymentMode: dto.paymentMode,
+      });
+    }
+    return this.findSubOrders(parentId, tenantId);
+  }
+
+  /**
+   * Refund across a parent order's CHILD sub-orders, written atomically. `id` may
+   * be the parent or either child. Each `dto.allocations[]` entry is validated per
+   * sub-order against that sub-order's refundable balance and its branch's
+   * `Allow Refund` / `Allow Partial Refund` / `Refund Charges Applicable`
+   * settings — exactly as the single refund path does; on any failure nothing is
+   * written. Entries with a 0 amount are skipped; at least one must be positive.
+   * @param id a parent or child order id
+   * @param tenantId tenant scope (from JWT)
+   * @param actorId the acting user's `Person.id` (from JWT)
+   * @param dto the combined refund body (per-sub-order amounts + charges)
+   * @returns the parent's sub-orders, fully composed, with their new balances
+   * @throws OrderNotFoundException / NotACombinedOrderException
+   * @throws CombinedPaymentInvalidException if no positive refund amount is given
+   * @throws SubOrderNotInParentException / NothingToRefundException
+   * @throws RefundNotAllowedException / PartialRefundNotAllowedException
+   * @throws RefundExceedsRefundableException if a refund exceeds the refundable balance
+   */
+  async refundAll(
+    id: string,
+    tenantId: string,
+    actorId: string | null,
+    dto: RefundAllOrdersDto,
+  ): Promise<OrderWithRelations[]> {
+    const { parentId } = await this.resolveCombinedParent(id, tenantId);
+
+    const applied = await this.prisma.withTenant(tenantId, async (tx) => {
+      const children = await tx.order.findMany({
+        where: { parentOrderId: parentId, tenantId, deletedAt: null },
+        select: {
+          id: true,
+          status: true,
+          branchId: true,
+          cancellationCharge: true,
+          patientId: true,
+          orderCode: true,
+          payments: {
+            where: { deletedAt: null },
+            select: {
+              netAmount: true,
+              paidAmount: true,
+              refundAmount: true,
+              refundCharge: true,
+            },
+          },
+        },
+        orderBy: { section: 'asc' },
+      });
+      const byId = new Map(children.map((c) => [c.id, c]));
+
+      // Validate every allocation first (nothing is written until all pass).
+      const planned: Array<{
+        child: (typeof children)[number];
+        amount: number;
+        refundCharge: number;
+      }> = [];
+      for (const a of dto.allocations) {
+        const child = byId.get(a.orderId);
+        if (!child) {
+          throw new SubOrderNotInParentException(parentId, a.orderId);
+        }
+        const amount = roundToTwoDecimalPlaces(a.amount);
+        if (amount <= 0) continue; // a 0 row just skips that sub-order
+        const settings = child.branchId
+          ? await this.registrationSettingsService.getForBranch(
+              tenantId,
+              child.branchId,
+            )
+          : null;
+        if (settings && !settings.CancellationAndRefund_AllowRefund) {
+          throw new RefundNotAllowedException(a.orderId);
+        }
+        const refundCharge = settings
+          ? settings.CancellationAndRefund_RefundChargesApplicable
+            ? roundToTwoDecimalPlaces(
+                Number(
+                  a.refundCharge ??
+                    settings.CancellationAndRefund_RefundChargesAmount ??
+                    0,
+                ),
+              )
+            : 0
+          : (a.refundCharge ?? 0);
+        const refundable = computeRefundableBalance(
+          sumLedgerRows(child.payments),
+          toNum(child.cancellationCharge),
+          child.status,
+        );
+        if (refundable <= 0) {
+          throw new NothingToRefundException(a.orderId);
+        }
+        const refundableToPatient = roundToTwoDecimalPlaces(
+          refundable - refundCharge,
+        );
+        if (
+          settings &&
+          !settings.CancellationAndRefund_AllowPartialRefund &&
+          amount !== refundableToPatient
+        ) {
+          throw new PartialRefundNotAllowedException(
+            refundableToPatient,
+            amount,
+          );
+        }
+        const totalOutflow = roundToTwoDecimalPlaces(amount + refundCharge);
+        if (totalOutflow > refundable) {
+          throw new RefundExceedsRefundableException(refundable, totalOutflow);
+        }
+        planned.push({ child, amount, refundCharge });
+      }
+      if (planned.length === 0) {
+        throw new CombinedPaymentInvalidException(
+          'Enter a refund amount for at least one sub-order',
+        );
+      }
+
+      for (const p of planned) {
+        await tx.paymentDetails.create({
+          data: {
+            tenantId,
+            branchId: p.child.branchId,
+            orderId: p.child.id,
+            entryType: PaymentEntryType.REFUND,
+            refundAmount: p.amount,
+            refundCharge: p.refundCharge,
+            paidAmount: 0,
+            paymentMode: dto.paymentMode,
+            reference: dto.reference ?? null,
+            paymentDate: dto.paymentDate
+              ? new Date(dto.paymentDate)
+              : new Date(),
+            collectedBy: actorId,
+          },
+        });
+        await this.recomputeChildStatusInTx(tx, tenantId, p.child.id);
+      }
+      await recomputeParentAggregateInTx(tx, tenantId, parentId);
+      return planned.map((p) => ({
+        orderId: p.child.id,
+        branchId: p.child.branchId,
+        patientId: p.child.patientId,
+        orderCode: p.child.orderCode,
+        amount: p.amount,
+      }));
+    });
+
+    // Fire-and-forget: confirm each sub-order refund to the patient.
+    for (const p of applied) {
+      void this.eventEmitter.emitAsync('order.refunded', {
+        tenantId,
+        branchId: p.branchId,
+        orderId: p.orderId,
+        patientId: p.patientId,
+        orderCode: p.orderCode,
+        refundAmount: p.amount,
+      });
+    }
+    return this.findSubOrders(parentId, tenantId);
   }
 
   /**
@@ -10183,21 +11977,29 @@ export class OrderService {
     }
     const testIds: string[] = [];
     const panelIds: string[] = [];
+    const radTestIds: string[] = [];
+    const radPanelIds: string[] = [];
     for (const item of items) {
       const sources = [
         Boolean(item.branchLabTestId),
         Boolean(item.branchLabPanelId),
+        Boolean(item.branchRadiologyTestId),
+        Boolean(item.branchRadiologyPanelId),
         Boolean(item.direct),
       ].filter(Boolean).length;
       if (sources !== 1) {
         throw new InvalidOrderItemException(
           sources === 0
-            ? 'none of branchLabTestId, branchLabPanelId or direct was provided'
-            : 'more than one of branchLabTestId, branchLabPanelId or direct was provided',
+            ? 'none of branchLabTestId, branchLabPanelId, branchRadiologyTestId, branchRadiologyPanelId or direct was provided'
+            : 'more than one of branchLabTestId, branchLabPanelId, branchRadiologyTestId, branchRadiologyPanelId or direct was provided',
         );
       }
       if (item.branchLabTestId) testIds.push(item.branchLabTestId);
       if (item.branchLabPanelId) panelIds.push(item.branchLabPanelId);
+      if (item.branchRadiologyTestId)
+        radTestIds.push(item.branchRadiologyTestId);
+      if (item.branchRadiologyPanelId)
+        radPanelIds.push(item.branchRadiologyPanelId);
 
       // A partial member selection is only meaningful for a panel line — a
       // test/direct line has no member tests to select from.
@@ -10248,6 +12050,8 @@ export class OrderService {
       // must be removed from the order (runs for every panel line, not only
       // partial ones).
       this.assertPanelsHaveEnabledMembers(tenantId, panelIds),
+      this.assertBranchRadiologyTests(tenantId, radTestIds),
+      this.assertBranchRadiologyPanels(tenantId, radPanelIds),
     ]);
     await Promise.all(
       items
@@ -10633,6 +12437,48 @@ export class OrderService {
     if (found.length !== unique.length) {
       const foundIds = new Set(found.map((r) => r.id));
       throw new OrderBranchLabPanelNotFoundException(
+        unique.filter((id) => !foundIds.has(id)),
+      );
+    }
+  }
+
+  /** @throws OrderBranchRadiologyTestNotFoundException if any id is missing/foreign. */
+  private async assertBranchRadiologyTests(
+    tenantId: string,
+    ids: string[],
+  ): Promise<void> {
+    const unique = [...new Set(ids)];
+    if (!unique.length) {
+      return;
+    }
+    const found = await this.prisma.branchRadiologyTest.findMany({
+      where: { id: { in: unique }, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    if (found.length !== unique.length) {
+      const foundIds = new Set(found.map((r) => r.id));
+      throw new OrderBranchRadiologyTestNotFoundException(
+        unique.filter((id) => !foundIds.has(id)),
+      );
+    }
+  }
+
+  /** @throws OrderBranchRadiologyPanelNotFoundException if any id is missing/foreign. */
+  private async assertBranchRadiologyPanels(
+    tenantId: string,
+    ids: string[],
+  ): Promise<void> {
+    const unique = [...new Set(ids)];
+    if (!unique.length) {
+      return;
+    }
+    const found = await this.prisma.branchRadiologyPanel.findMany({
+      where: { id: { in: unique }, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    if (found.length !== unique.length) {
+      const foundIds = new Set(found.map((r) => r.id));
+      throw new OrderBranchRadiologyPanelNotFoundException(
         unique.filter((id) => !foundIds.has(id)),
       );
     }
