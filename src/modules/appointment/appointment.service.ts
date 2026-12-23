@@ -88,7 +88,7 @@ export class AppointmentService {
       this.rethrowConflict(e);
       throw e;
     }
-    return this.findById(createdId, tenantId);
+    return this.findById(createdId, tenantId, null);
   }
 
   /**
@@ -328,17 +328,25 @@ export class AppointmentService {
   }
 
   /**
-   * Fetch one appointment (with its status history) scoped to the tenant.
+   * Fetch one appointment (with its status history) scoped to the tenant and the
+   * caller's active branch.
    * @param id appointment id
    * @param tenantId tenant scope
-   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant
+   * @param branchId active branch; null = tenant-wide (tenant-level profiles)
+   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant/other branch
    */
   async findById(
     id: string,
     tenantId: string,
+    branchId: string | null,
   ): Promise<AppointmentWithHistory> {
     const appointment = await this.prisma.appointment.findFirst({
-      where: { id, tenantId, deletedAt: null },
+      where: {
+        id,
+        tenantId,
+        deletedAt: null,
+        ...(branchId ? { branchId } : {}),
+      },
       include: APPOINTMENT_INCLUDE,
     });
     if (!appointment) {
@@ -351,13 +359,15 @@ export class AppointmentService {
    * Return an appointment's status-history log (newest first), tenant-scoped.
    * @param id appointment id
    * @param tenantId tenant scope
-   * @throws AppointmentNotFoundException if the appointment is missing
+   * @param branchId active branch; null = tenant-wide
+   * @throws AppointmentNotFoundException if missing or at another branch
    */
   async findHistory(
     id: string,
     tenantId: string,
+    branchId: string | null,
   ): Promise<AppointmentStatusHistory[]> {
-    await this.findById(id, tenantId);
+    await this.findById(id, tenantId, branchId);
     return this.prisma.appointmentStatusHistory.findMany({
       where: { appointmentId: id, tenantId, deletedAt: null },
       orderBy: { createdAt: 'desc' },
@@ -370,18 +380,20 @@ export class AppointmentService {
    * person from the JWT.
    * @param id appointment id
    * @param tenantId tenant scope
+   * @param branchId active branch; null = tenant-wide
    * @param personId acting person id (from JWT)
    * @param dto new status + optional notes
    * @returns the updated appointment with its history
-   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant
+   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant/other branch
    */
   async updateStatus(
     id: string,
     tenantId: string,
+    branchId: string | null,
     personId: string | null,
     dto: UpdateAppointmentStatusDto,
   ): Promise<AppointmentWithHistory> {
-    const existing = await this.findById(id, tenantId);
+    const existing = await this.findById(id, tenantId, branchId);
     // Linked order booking — cancelling frees the phlebotomist slot; reactivating
     // (out of CANCELLED) re-reserves it.
     const order = await this.prisma.order.findFirst({
@@ -434,17 +446,22 @@ export class AppointmentService {
         }
       }
     });
-    return this.findById(id, tenantId);
+    return this.findById(id, tenantId, branchId);
   }
 
   /**
    * Soft-delete an appointment (sets `deletedAt`; history rows are preserved).
    * @param id appointment id
    * @param tenantId tenant scope
-   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant
+   * @param branchId active branch; null = tenant-wide
+   * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant/other branch
    */
-  async remove(id: string, tenantId: string): Promise<Appointment> {
-    await this.findById(id, tenantId);
+  async remove(
+    id: string,
+    tenantId: string,
+    branchId: string | null,
+  ): Promise<Appointment> {
+    await this.findById(id, tenantId, branchId);
     return this.prisma.appointment.update({
       where: { id },
       data: { deletedAt: new Date() },

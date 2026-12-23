@@ -15,7 +15,11 @@ import {
 import { AuditAction, AuditModule, OrderStatus } from '@prisma/client';
 import type { Response } from 'express';
 import { OrderService } from './order.service';
-import { PermissionCheckService } from '../permissions/services/permission-check.service';
+import {
+  PermissionCheckService,
+  type PermissionContext,
+} from '../permissions/services/permission-check.service';
+import { BranchScopeDeniedException } from '../dashboard/exceptions/dashboard.exceptions';
 import { PermissionGuard } from '../permissions/guards/permission.guard';
 import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
 import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
@@ -180,13 +184,16 @@ export class OrderController {
     @CurrentUser('person_id') personId: string,
     @Query() query: ListOrdersDto,
   ) {
+    const ctx = {
+      tenantId,
+      personId,
+      branchId: profile.branchId,
+      profileKey: profile.profileKey,
+    };
+    if (query.branchId && query.branchId !== profile.branchId) {
+      await this.assertBranchListable(ctx, query.branchId, query.patientId);
+    }
     if (query.patientId && !query.isQuotation && !query.branchId) {
-      const ctx = {
-        tenantId,
-        personId,
-        branchId: profile.branchId,
-        profileKey: profile.profileKey,
-      };
       const canCrossBranch = await this.permissionCheck.has(
         ctx,
         PERMISSION_KEYS.REG_VIEW_CROSS_BRANCH_RESULTS,
@@ -201,6 +208,39 @@ export class OrderController {
       query,
       personId,
     );
+  }
+
+  /**
+   * Refuse a list for a branch the caller doesn't work in. Allowed: a tenant-level
+   * profile (no active branch), a caller with an active profile at that branch,
+   * and a single patient's history for a holder of `View cross-branch results`.
+   * @throws BranchScopeDeniedException otherwise
+   */
+  private async assertBranchListable(
+    ctx: PermissionContext,
+    branchId: string,
+    patientId?: string,
+  ): Promise<void> {
+    if (!ctx.branchId) return;
+    if (
+      await this.orderService.hasBranchProfile(
+        ctx.tenantId,
+        ctx.personId,
+        branchId,
+      )
+    ) {
+      return;
+    }
+    if (
+      patientId &&
+      (await this.permissionCheck.has(
+        ctx,
+        PERMISSION_KEYS.REG_VIEW_CROSS_BRANCH_RESULTS,
+      ))
+    ) {
+      return;
+    }
+    throw new BranchScopeDeniedException(branchId, ctx.branchId);
   }
 
   /**

@@ -29,6 +29,7 @@ import {
   RepeatIntervalUnit,
   SampleSource,
   SettlementStatus,
+  StaffStatus,
   TransactionType,
   TransferKind,
 } from '@prisma/client';
@@ -4477,6 +4478,12 @@ export class OrderService {
         // The user-facing Order ID: when set, it is what the lists show.
         { externalOrderId: { contains: search, mode: 'insensitive' } },
         { billId: { contains: search, mode: 'insensitive' } },
+        // The linked appointment's code (APT-#####): the Appointments list shows it.
+        {
+          appointment: {
+            is: { code: { contains: search, mode: 'insensitive' } },
+          },
+        },
         {
           patient: {
             is: {
@@ -5062,6 +5069,62 @@ export class OrderService {
       default:
         return { createdAt: 'desc' };
     }
+  }
+
+  /**
+   * Move the booked section(s) along with a date-only patch (Appointments ›
+   * Reschedule sends just `appointmentAt`). The order form reads the date back
+   * from the section and saves it again, so a section left at the old date would
+   * undo the reschedule on the next save. Only sections that already carry a date
+   * move, and only that column changes. A patch carrying a section is skipped: the
+   * section upsert writes its own date.
+   * @param tx active Prisma transaction client (already tenant-scoped)
+   * @param tenantId tenant scope
+   * @param orderId the order being patched
+   * @param dto the patch
+   */
+  private async moveScheduledSectionsInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+    dto: UpdateOrderDto,
+  ): Promise<void> {
+    if (!dto.appointmentAt || dto.diagnostics || dto.opd || dto.radiology) {
+      return;
+    }
+    const scheduled = {
+      where: { orderId, tenantId, appointmentAt: { not: null } },
+      data: { appointmentAt: new Date(dto.appointmentAt) },
+    };
+    await tx.orderDiagnostics.updateMany(scheduled);
+    await tx.orderOpd.updateMany(scheduled);
+    await tx.orderRadiology.updateMany(scheduled);
+  }
+
+  /**
+   * Whether a person holds an active profile at a branch, or a tenant-level one
+   * (`branchId = null`, e.g. business admin), which covers every branch.
+   * @param tenantId tenant scope (from JWT)
+   * @param personId the caller
+   * @param branchId the branch being asked for
+   */
+  async hasBranchProfile(
+    tenantId: string,
+    personId: string,
+    branchId: string,
+  ): Promise<boolean> {
+    const profile = await this.prisma.userBranchProfile.findFirst({
+      where: {
+        tenantId,
+        personId,
+        isActive: true,
+        branchStatus: StaffStatus.ACTIVE,
+        deletedAt: null,
+        OR: [{ branchId }, { branchId: null }],
+      },
+      select: { id: true },
+    });
+    return profile !== null;
   }
 
   /**
@@ -8410,6 +8473,7 @@ export class OrderService {
         }
       }
 
+      await this.moveScheduledSectionsInTx(tx, tenantId, id, dto);
       if (dto.diagnostics) {
         const data = this.diagnosticsData(
           dto.diagnostics,

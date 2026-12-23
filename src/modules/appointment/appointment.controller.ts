@@ -66,14 +66,22 @@ export class AppointmentController {
 
   /** Fetch one appointment with its status history. */
   @Get(':id')
-  findOne(@CurrentTenant() tenantId: string, @Param('id') id: string) {
-    return this.appointmentService.findById(id, tenantId);
+  findOne(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+  ) {
+    return this.appointmentService.findById(id, tenantId, profile.branchId);
   }
 
   /** Fetch an appointment's status-change history (newest first). */
   @Get(':id/history')
-  findHistory(@CurrentTenant() tenantId: string, @Param('id') id: string) {
-    return this.appointmentService.findHistory(id, tenantId);
+  findHistory(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+  ) {
+    return this.appointmentService.findHistory(id, tenantId, profile.branchId);
   }
 
   /**
@@ -123,7 +131,13 @@ export class AppointmentController {
         PERMISSION_KEYS.REG_UPDATE_APPOINTMENT,
       );
     }
-    return this.appointmentService.updateStatus(id, tenantId, personId, dto);
+    return this.appointmentService.updateStatus(
+      id,
+      tenantId,
+      profile.branchId,
+      personId,
+      dto,
+    );
   }
 
   /** Soft-delete an appointment (history rows are preserved). */
@@ -133,7 +147,11 @@ export class AppointmentController {
     action: AuditAction.DELETE,
     description: 'Deleted an appointment',
   })
-  remove(@CurrentTenant() tenantId: string, @Param('id') id: string) {
-    return this.appointmentService.remove(id, tenantId);
+  remove(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+  ) {
+    return this.appointmentService.remove(id, tenantId, profile.branchId);
   }
 }
