@@ -152,3 +152,79 @@ describe('OrderAuditTrailService', () => {
     });
   });
 });
+
+describe('OrderAuditTrailService.recordDiffInTx · skipIfNoChanges', () => {
+  const snap = (referredBy: string) =>
+    ({
+      orderCode: 'ORD-1',
+      fields: { referredBy },
+      items: [],
+    }) as unknown as import('./utils/order-audit-diff').OrderAuditSnapshot;
+  const input = (over: Record<string, unknown> = {}) => ({
+    tenantId: 't1',
+    actor,
+    orderId: 'o1',
+    event: 'PRICES_SYNCED' as const,
+    before: snap('Dr A'),
+    ...over,
+  });
+  function setup(after = snap('Dr A')) {
+    const { svc, audit } = make();
+    jest.spyOn(svc, 'snapshot').mockResolvedValue(after);
+    return { svc, audit };
+  }
+  const rows = (audit: ReturnType<typeof make>['audit']) =>
+    (
+      audit.recordInTx.mock.calls as Array<[unknown, Record<string, unknown>]>
+    ).map((c) => c[1]);
+
+  it('writes no row when nothing changed and the option is on', async () => {
+    const { svc, audit } = setup();
+    await svc.recordDiffInTx({} as never, input({ skipIfNoChanges: true }));
+    expect(audit.recordInTx).not.toHaveBeenCalled();
+  });
+
+  it('still writes a row when the option is on and an order field changed', async () => {
+    const { svc, audit } = setup(snap('Dr B'));
+    await svc.recordDiffInTx({} as never, input({ skipIfNoChanges: true }));
+    expect(audit.recordInTx).toHaveBeenCalledTimes(1);
+    expect(rows(audit)[0]).toMatchObject({ resourceId: 'o1' });
+  });
+
+  it('still writes a row when the option is on and there are extra changes (an off-list decision)', async () => {
+    const { svc, audit } = setup();
+    await svc.recordDiffInTx(
+      {} as never,
+      input({ skipIfNoChanges: true, extraChanges: [change] }),
+    );
+    expect(audit.recordInTx).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the old behaviour without the option: an empty diff is still recorded', async () => {
+    const { svc, audit } = setup();
+    await svc.recordDiffInTx({} as never, input());
+    expect(audit.recordInTx).toHaveBeenCalledTimes(1);
+  });
+
+  it('never drops a change when the diff itself fails (the option is ignored then)', async () => {
+    const { svc, audit } = setup();
+    const broken = {
+      orderCode: 'ORD-1',
+      get fields(): never {
+        throw new Error('boom');
+      },
+      items: [],
+    };
+    await svc.recordDiffInTx(
+      {} as never,
+      input({ skipIfNoChanges: true, before: broken }),
+    );
+    expect(audit.recordInTx).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not copy the option into the stored row', async () => {
+    const { svc, audit } = setup(snap('Dr B'));
+    await svc.recordDiffInTx({} as never, input({ skipIfNoChanges: true }));
+    expect(JSON.stringify(rows(audit)[0])).not.toContain('skipIfNoChanges');
+  });
+});

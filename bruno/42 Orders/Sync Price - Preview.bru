@@ -22,9 +22,18 @@ body:json {
   }
 }
 
+script:post-response {
+  // Keep the fingerprint of this preview so the Apply request can send it back as expectedContextKey.
+  const d = res.getBody() && res.getBody().data;
+  if (d && d.contextKey) bru.setEnvVar("priceSyncContextKey", d.contextKey);
+}
+
 tests {
   test("200 OK", function () {
     expect(res.getStatus()).to.equal(200);
+  });
+  test("has a contextKey", function () {
+    expect(res.getBody().data.contextKey).to.be.a("string");
   });
   test("lists the lines and totals", function () {
     const d = res.getBody().data;
@@ -47,6 +56,8 @@ docs {
 
   Response `data`:
   - `applicable`, `pricesSynced`, `targetLists { testListId, panelListId, testListName, panelListName }`.
+  - `contextKey`: a fingerprint of what this preview is based on (the referral context, the lists, each line's price and
+    discount, the order discount). It does not change with the user's choices. Send it back on Apply as `expectedContextKey`.
   - `lines[]`: `orderItemId`, `kind` (TEST / PANEL / DIRECT), `status` (`REPRICED` | `UNCHANGED` |
     `OFF_LIST` | `DIRECT`), `oldPrice`, `newPrice`, `oldDiscount`, `newDiscount`, `canDelete`,
     `deleteBlockReason` (`REPORT_APPROVED` | `RESULT_ENTERED` | `SAMPLE_ACCEPTED`),

@@ -428,7 +428,8 @@ docs {
     — the configured minimum **percentage** of the outstanding balance (a
     percentage of `0` ⇒ the full outstanding) — else 422
     `PREVIOUS_DUES_NOT_CLEARED`. It may never exceed the outstanding balance —
-    else 422 `PREVIOUS_DUES_OVERPAYMENT`.
+    else 422 `PREVIOUS_DUES_OVERPAYMENT`. The same refusal applies when another save cleared some of those dues at the
+    same moment (checked again under the lock): nothing of this order is saved, so an amount is never dropped silently.
   - **Cross-order settlement (oldest-first):** when the order becomes `ORDER`,
     `previousDuesCleared` is applied across the patient's outstanding orders from
     the oldest `orderDate` first — a settlement `PaymentDetails` row (a pure

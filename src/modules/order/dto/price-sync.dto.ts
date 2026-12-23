@@ -5,7 +5,9 @@ import {
   IsBoolean,
   IsEnum,
   IsOptional,
+  IsString,
   IsUUID,
+  MaxLength,
   ValidateNested,
 } from 'class-validator';
 
@@ -36,6 +38,15 @@ export class PriceSyncDecisionDto {
  * Never carries tenant / branch: those come from the request context.
  */
 export class ApplyPriceSyncDto {
+  /**
+   * The `contextKey` of the preview the user was shown. Optional (an older client may omit it): when present and the order no longer
+   * matches it, Apply is refused with 409 `ORDER_PRICE_SYNC_STALE`. Ignored by the preview.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  expectedContextKey?: string;
+
   /**
    * One Delete / Continue choice per off-list line. Apply requires a choice for every
    * off-list line; the preview treats a missing choice as Continue.

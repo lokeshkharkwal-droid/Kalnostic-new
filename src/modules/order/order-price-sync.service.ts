@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import {
   DiscountMode,
@@ -130,6 +131,8 @@ interface Plan {
   canonicalPaymentId: string | null;
   stored: SyncMoneySnapshot | null;
   cancellationCharge: number;
+  /** Fingerprint of what a preview of this plan shows (see {@link PriceSyncPreview.contextKey}). */
+  contextKey: string;
 }
 
 /** The lists the order's referral context resolves to. */
@@ -168,6 +171,40 @@ function listContextKey(o: {
     o.externalReferralId,
     o.ptCategoryId,
   ].join('|');
+}
+
+/**
+ * A fingerprint of everything a preview shows that does not depend on the user's choices: the referral context, the lists it
+ * resolves to, each line's current price, discount and proposed price, and the order discount. If any of it changes between the
+ * preview and the Apply, the user would be saving something other than what the dialog showed.
+ */
+function planContextKey(
+  context: string,
+  lists: { testListId: string | null; panelListId: string | null },
+  lines: PlanLine[],
+  orderDiscount: number,
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        context,
+        lists.testListId,
+        lists.panelListId,
+        orderDiscount,
+        lines.map((l) => [
+          l.id,
+          l.unitPrice,
+          l.discount,
+          l.discountMode,
+          l.discountValue,
+          l.status,
+          l.newPrice,
+          l.targetRowId,
+        ]),
+      ]),
+    )
+    .digest('hex')
+    .slice(0, 32);
 }
 
 /** What applying the user's choices would do. */
@@ -297,6 +334,15 @@ export class OrderPriceSyncService {
             plan.settlementIds,
           );
         }
+        // What the user was shown must be what is saved: if the order's referral context, its lists, a price or a discount
+        // changed since the preview (another user, a second tab), refuse and let them look again. An older client that sends no
+        // key keeps the previous behaviour.
+        if (
+          dto.expectedContextKey != null &&
+          dto.expectedContextKey !== plan.contextKey
+        ) {
+          throw new OrderPriceSyncStaleException(orderId);
+        }
         const outcome = this.outcome(plan, dto, true);
 
         // Money rules on the new numbers (throws the branch's own exceptions).
@@ -408,7 +454,9 @@ export class OrderPriceSyncService {
         await recomputeBillStatusInTx(tx, tenantId, orderId);
 
         // 5. One Order Audit Trail row, in this transaction (old -> new per field and
-        //    per line), plus one line per off-list decision.
+        //    per line), plus one line per off-list decision. An Apply that changed nothing (the order
+        //    was already synced, a double click, a second tab) leaves no row: the trail must not
+        //    say prices were synced when nothing moved.
         await this.orderAuditTrail.recordDiffInTx(tx, {
           tenantId,
           actor,
@@ -416,6 +464,7 @@ export class OrderPriceSyncService {
           event: 'PRICES_SYNCED',
           before,
           extraChanges: this.decisionChanges(plan, outcome),
+          skipIfNoChanges: true,
         });
       },
       { maxWait: 5000, timeout: 30000 },
@@ -859,6 +908,12 @@ export class OrderPriceSyncService {
       patientPaid: roundToTwoDecimalPlaces(Math.max(effectivePaid, 0)),
       paidTotal: roundToTwoDecimalPlaces(Math.max(effectivePaid, 0)),
       canonicalPaymentId: canonical?.id ?? null,
+      contextKey: planContextKey(
+        listContextKey(order),
+        { testListId, panelListId },
+        lines,
+        canonical ? toNum(canonical.orderDiscount) : 0,
+      ),
       stored: canonical
         ? {
             totalAmount: toNum(canonical.totalAmount),
@@ -1213,6 +1268,7 @@ export class OrderPriceSyncService {
             l.kind === 'PANEL' ? plan.lists.panelListId : plan.lists.testListId,
         }),
       ),
+      contextKey: plan.contextKey,
       targetLists: plan.lists,
       lines,
       offListCount: lines.filter((l) => l.status === 'OFF_LIST').length,

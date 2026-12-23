@@ -32,6 +32,18 @@ describe('ApplyPriceSyncDto through the request pipe', () => {
     expect(full.clearOrderDiscount).toBe(true);
   });
 
+  it('takes an optional expectedContextKey (the fingerprint of the preview on screen) and caps its length', async () => {
+    const dto = await run(ApplyPriceSyncDto, {
+      expectedContextKey: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    });
+    expect(dto.expectedContextKey).toBe('a1b2c3d4e5f60718293a4b5c6d7e8f90');
+    await expect(run(ApplyPriceSyncDto, {})).resolves.toMatchObject({});
+    await rejects(ApplyPriceSyncDto, { expectedContextKey: 'x'.repeat(129) });
+    await expect(
+      run(ApplyPriceSyncDto, { expectedContextKey: 'x'.repeat(128) }),
+    ).resolves.toBeDefined();
+  });
+
   it.each([
     ['decisions is not an array', { decisions: 'DELETE' }],
     ['decisions is an object', { decisions: { orderItemId: 'x' } }],

@@ -2224,7 +2224,10 @@ export class OrderService {
    * the order commit (or roll back) together.
    *
    * The caller has already validated (`assertBillingRules`) that `amount` never
-   * exceeds the outstanding balance, so any tiny rounding remainder is a no-op.
+   * exceeds the outstanding balance, so any tiny rounding remainder is a no-op. That check
+   * ran BEFORE the lock below: if another save cleared some of the same dues in between,
+   * the part of `amount` that finds nothing to pay is refused (422
+   * `PREVIOUS_DUES_OVERPAYMENT`, which rolls back the whole save), never dropped silently.
    *
    * Settlement is **branch-scoped**: the cleared amount pays down only the
    * patient's oldest outstanding orders **at `branchId`** (the branch collecting
@@ -2334,6 +2337,15 @@ export class OrderService {
       });
       await recomputeBillStatusInTx(tx, tenantId, o.id);
       remaining -= applied;
+    }
+    // The caller checked `amount` against what was owed BEFORE this lock. If another save cleared some of it in the meantime,
+    // part of this amount found nothing to pay. Never drop it silently (the money would be on no order): refuse, which rolls
+    // back the whole save so staff can look again. Only a rounding crumb is allowed to remain.
+    if (remaining > 0.009) {
+      throw new PreviousDuesOverpaymentException(
+        roundToTwoDecimalPlaces(amount - remaining),
+        amount,
+      );
     }
   }
 

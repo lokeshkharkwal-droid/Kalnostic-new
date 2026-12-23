@@ -20,7 +20,8 @@ body:json {
       { "orderItemId": "{{offListOrderItemId}}", "decision": "CONTINUE" }
     ],
     "clearLineDiscountItemIds": [],
-    "clearOrderDiscount": false
+    "clearOrderDiscount": false,
+    "expectedContextKey": "{{priceSyncContextKey}}"
   }
 }
 
@@ -37,8 +38,13 @@ docs {
   **Sync price - apply.** Re-prices the order's lines from its current referral context, deletes the
   tests the user chose to delete (only where the lab's status allows it), recomputes discounts and
   totals, and writes one Order Audit Trail row (`PRICES_SYNCED`, old -> new, one line per off-list
-  decision) - all in one transaction. Returns the order as it is afterwards.
+  decision) - all in one transaction. Returns the order as it is afterwards. An Apply that changes
+  nothing (the order is already synced, a double click, a second tab) answers 200 and writes **no**
+  audit row.
 
+  - `expectedContextKey` (optional): the `contextKey` of the preview the user was shown. If the order no longer matches it
+    (another user changed the panel, a price or the order discount since), nothing is saved and the answer is 409
+    `ORDER_PRICE_SYNC_STALE`: look at the preview again. A client that sends no key keeps the previous behaviour.
   - A line the new list carries is re-priced; it keeps pointing at the SAME list row, so TAT, template
     and every clinical setting stay untouched. `OrderItem.rateListId / priceReviewedListId / pricedAt /
     pricedBy` record where the price came from and who re-priced.

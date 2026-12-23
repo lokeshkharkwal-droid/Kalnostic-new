@@ -59,6 +59,12 @@ export interface PriceSyncPreview {
   applicable: boolean;
   /** True when every priced line is already reconciled with the order's list. */
   pricesSynced: boolean;
+  /**
+   * A fingerprint of what this preview is based on (the order's referral context, the lists it resolves to, every line's price and
+   * discount, and the order discount). The client sends it back as `expectedContextKey` on Apply; if the order changed in between,
+   * Apply is refused (409 `ORDER_PRICE_SYNC_STALE`) instead of saving something other than what the user was shown.
+   */
+  contextKey: string;
   /** The lists the order's referral context resolves to now. */
   targetLists: {
     testListId: string | null;
