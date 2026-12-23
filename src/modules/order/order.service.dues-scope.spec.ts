@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unsafe-member-access */
 import { OrderStatus } from '@prisma/client';
 import { OrderService } from './order.service';
+import { PreviousDuesOverpaymentException } from './exceptions/order.exceptions';
 
 // The bill-status rollup reads many tables; it has its own specs.
 jest.mock('./utils/bill-status', () => {
@@ -205,6 +206,8 @@ describe('previous dues: a panel order and an invoiced order are not the patient
         'p1',
         'b1',
       );
+    /** One old order that owes exactly 100, so clearing 100 finds something to pay. */
+    const OWES_100 = [{ id: 'o1', branchId: 'b1', payments: [payRow(100, 0)] }];
     const build = (orders: unknown[]) => {
       const tx = {
         $queryRaw: jest.fn().mockResolvedValue([]),
@@ -218,7 +221,7 @@ describe('previous dues: a panel order and an invoiced order are not the patient
     };
 
     it('locks only orders that are not a panel order and not invoiced', async () => {
-      const tx = build([]);
+      const tx = build(OWES_100);
       await settle(tx, 100);
       const call = tx.$queryRaw.mock.calls[0] as unknown[];
       const sqlText = (call[0] as string[]).join('?');
@@ -237,7 +240,7 @@ describe('previous dues: a panel order and an invoiced order are not the patient
     });
 
     it('reads only the same orders when it pays them down', async () => {
-      const tx = build([]);
+      const tx = build(OWES_100);
       await settle(tx, 100);
       expect(tx.order.findMany.mock.calls[0]?.[0]).toMatchObject({
         where: {
@@ -295,7 +298,7 @@ describe('previous dues: a panel order and an invoiced order are not the patient
     });
 
     it('locks by the same refund-aware balance', async () => {
-      const tx = build([]);
+      const tx = build(OWES_100);
       await settle(tx, 100);
       const sqlText = (
         (tx.$queryRaw.mock.calls[0] as unknown[])[0] as string[]
@@ -304,11 +307,37 @@ describe('previous dues: a panel order and an invoiced order are not the patient
       expect(sqlText).toContain('SUM(p.refund_charge)');
     });
 
-    it('writes nothing when the database returns no order for the patient (all panel or invoiced)', async () => {
+    it('refuses, and writes nothing, when the database returns no order for the patient (all panel or invoiced): the amount found nothing to pay', async () => {
       const tx = build([]);
-      await settle(tx, 500);
+      await expect(settle(tx, 500)).rejects.toBeInstanceOf(
+        PreviousDuesOverpaymentException,
+      );
       expect(tx.paymentDetails.create).not.toHaveBeenCalled();
       expect(tx.order.update).not.toHaveBeenCalled();
+    });
+
+    it('refuses an amount that is only partly payable (another save cleared the rest first), so the caller rolls the whole save back', async () => {
+      // 100 is still owed, 300 is being cleared: 200 would be dropped silently before the fix.
+      const tx = build(OWES_100);
+      await expect(settle(tx, 300)).rejects.toMatchObject({
+        errorCode: 'PREVIOUS_DUES_OVERPAYMENT',
+        context: { outstanding: 100, cleared: 300 },
+      });
+    });
+
+    it('a rounding crumb on top of what is owed is not refused', async () => {
+      const tx = build(OWES_100);
+      await expect(settle(tx, 100.004)).resolves.toBeUndefined();
+      expect(tx.paymentDetails.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('clearing exactly what is owed across several orders is accepted', async () => {
+      const tx = build([
+        { id: 'a', branchId: 'b1', payments: [payRow(400, 0)] },
+        { id: 'b', branchId: 'b1', payments: [payRow(600, 0)] },
+      ]);
+      await expect(settle(tx, 1000)).resolves.toBeUndefined();
+      expect(tx.paymentDetails.create).toHaveBeenCalledTimes(2);
     });
 
     it('does nothing at all for an amount of 0', async () => {

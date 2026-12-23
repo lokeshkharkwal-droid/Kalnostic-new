@@ -5,6 +5,12 @@ import { AppointmentPaymentRequiredException } from '../order/exceptions/order.e
 /**
  * "Allow Check-in for Paid Appointments Only" also guards a plain status change
  * (PATCH /appointments/:id/status), not just the Check-In form.
+ *
+ * Merge note: the status route now also refuses ANY first check-in from NEW / CONFIRMED / RESCHEDULED / CANCELLED
+ * (`APPOINTMENT_USE_CHECKIN_SCREEN`, see appointment.service.status-guard.spec.ts), because only the Check-In screen runs
+ * the payment checks and creates the lab samples. A request for CHECKED_IN therefore only reaches the paid-only rule below
+ * from a state that follows a check-in. The appointment here is IN_PROGRESS (a home-visit appointment can get there without a
+ * check-in), which is the case this rule still covers. Both rules stay in force.
  */
 describe('AppointmentService.updateStatus — paid-only check-in', () => {
   const setup = (
@@ -16,7 +22,7 @@ describe('AppointmentService.updateStatus — paid-only check-in', () => {
       appointment: {
         findFirst: jest
           .fn()
-          .mockResolvedValue({ id: 'a', branchId: 'b', status: 'CONFIRMED' }),
+          .mockResolvedValue({ id: 'a', branchId: 'b', status: 'IN_PROGRESS' }),
       },
       order: {
         findFirst: jest.fn().mockResolvedValue({

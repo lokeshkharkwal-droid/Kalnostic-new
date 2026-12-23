@@ -107,7 +107,7 @@ describe('AppointmentService.updateStatus: CHECKED_IN guard', () => {
     async (from) => {
       const { service, tx } = build(from);
       await expect(
-        service.updateStatus(APPT, TENANT, PERSON, {
+        service.updateStatus(APPT, TENANT, null, PERSON, {
           status: AppointmentStatus.CHECKED_IN,
         }),
       ).rejects.toBeInstanceOf(AppointmentUseCheckinScreenException);
@@ -119,7 +119,7 @@ describe('AppointmentService.updateStatus: CHECKED_IN guard', () => {
 
   it.each(ALLOWED)('allows CHECKED_IN from %s (Revert)', async (from) => {
     const { service, tx } = build(from);
-    await service.updateStatus(APPT, TENANT, PERSON, {
+    await service.updateStatus(APPT, TENANT, null, PERSON, {
       status: AppointmentStatus.CHECKED_IN,
     });
     expect(tx.appointment.update).toHaveBeenCalledTimes(1);
@@ -129,7 +129,7 @@ describe('AppointmentService.updateStatus: CHECKED_IN guard', () => {
   it('the refusal carries the screen message and the code the frontend can rely on', async () => {
     const { service } = build(AppointmentStatus.NEW);
     const err = (await service
-      .updateStatus(APPT, TENANT, PERSON, {
+      .updateStatus(APPT, TENANT, null, PERSON, {
         status: AppointmentStatus.CHECKED_IN,
       })
       .catch((e: unknown) => e)) as {
@@ -148,14 +148,14 @@ describe('AppointmentService.updateStatus: CHECKED_IN guard', () => {
     'does not restrict any other target: moving to %s from NEW works',
     async (to) => {
       const { service, tx } = build(AppointmentStatus.NEW);
-      await service.updateStatus(APPT, TENANT, PERSON, { status: to });
+      await service.updateStatus(APPT, TENANT, null, PERSON, { status: to });
       expect(tx.appointment.update).toHaveBeenCalledTimes(1);
     },
   );
 
   it('CHECKED_IN to CHECKED_IN is allowed (idempotent) and does not move the first check-in time', async () => {
     const { service, tx } = build(AppointmentStatus.CHECKED_IN);
-    await service.updateStatus(APPT, TENANT, PERSON, {
+    await service.updateStatus(APPT, TENANT, null, PERSON, {
       status: AppointmentStatus.CHECKED_IN,
     });
     const calls = tx.order.updateMany.mock.calls as unknown[][];
@@ -166,7 +166,7 @@ describe('AppointmentService.updateStatus: CHECKED_IN guard', () => {
 
 describe('AppointmentService.updateStatus: cancel guard', () => {
   const cancel = (service: AppointmentService) =>
-    service.updateStatus(APPT, TENANT, PERSON, {
+    service.updateStatus(APPT, TENANT, null, PERSON, {
       status: AppointmentStatus.CANCELLED,
     });
 
@@ -238,7 +238,7 @@ describe('AppointmentService.updateStatus: cancel guard', () => {
         hasOrder: true,
         paid: 400,
       });
-      await service.updateStatus(APPT, TENANT, PERSON, { status: to });
+      await service.updateStatus(APPT, TENANT, null, PERSON, { status: to });
       expect(tx.$queryRaw).not.toHaveBeenCalled();
       expect(tx.appointment.update).toHaveBeenCalled();
     },
