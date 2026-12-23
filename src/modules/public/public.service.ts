@@ -568,7 +568,11 @@ export class PublicService {
       actions: {
         isBillPrintable: qr.billPrintablePaymentStatuses.includes(status),
         isReportPrintable: hasPublishedReports,
-        isPayable: outstanding > 0 && isOnlinePaymentAvailable,
+        // An order billed to a Credit panel is paid through the panel's invoice, so the patient is not offered a payment.
+        isPayable:
+          outstanding > 0 &&
+          isOnlinePaymentAvailable &&
+          order.referralPanel?.clientType !== 'POSTPAID',
       },
     };
   }

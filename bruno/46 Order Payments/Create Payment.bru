@@ -77,6 +77,9 @@ docs {
   Wallet/Points/Previous-Dues fields (`deductFromWallet`, `deductFromPoints`,
   `hasClearedPreviousDues`) are accepted but NOT computed this phase (deferred).
 
+  `PAYMENT_BLOCKED_CREDIT_PANEL_ORDER` (409) when the order is billed to a Credit (postpaid) panel and the
+  payment adds money: the panel pays through its invoice, so no ordinary payment is taken on the order (a Cash or
+  Prepaid panel, a walk-in order and a payment of 0 are not refused).
   `PAYMENT_BLOCKED_ORDER_INVOICED` (409) when the order is on a live invoice: money for it
   is recorded on the invoice (its receipts are shared out to the orders). Cancel the invoice first.
 

@@ -3,6 +3,7 @@ import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import {
   isB2bAllowedLabReportRequest,
   isB2bAllowedPath,
+  isB2bAllowedPaymentRequest,
 } from './b2b.constants';
 import {
   BUSINESS_ANY_PERMISSIONS_KEY,
@@ -93,7 +94,11 @@ describe('B2B-reachable write routes — audit', () => {
   const reachable = rows.filter((r) => {
     const path = r.route.split(' ')[1]!.replace(/:[^/]+/g, 'x1');
     const method = r.route.split(' ')[0]!;
-    return isB2bAllowedPath(path) && isB2bAllowedLabReportRequest(method, path);
+    return (
+      isB2bAllowedPath(path) &&
+      isB2bAllowedLabReportRequest(method, path) &&
+      isB2bAllowedPaymentRequest(method, path)
+    );
   });
 
   /**
@@ -125,7 +130,6 @@ describe('B2B-reachable write routes — audit', () => {
     'POST /orders/:id/collect-group', // KNOWN GAP: lab/registration action
     'PATCH /orders/:id/cancel', // permission asserted inside the handler
     'DELETE /orders/:id', // drafts only
-    'POST /payments/', // permission asserted in the service
     'POST /pdf-report-templates/global/:id/generate',
     'POST /pdf-report-templates/render-by-type/:type',
     'POST /pdf-report-templates/:id/generate',

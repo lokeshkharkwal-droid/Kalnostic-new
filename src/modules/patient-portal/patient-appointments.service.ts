@@ -1,5 +1,10 @@
 import { Injectable } from '@nestjs/common';
-import { OpdVisitType, Prisma, PatientStatus } from '@prisma/client';
+import {
+  AppointmentStatus,
+  OpdVisitType,
+  Prisma,
+  PatientStatus,
+} from '@prisma/client';
 import type { PaginatedResult } from '../../common/dto/response.dto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AppointmentSettingsService } from '../appointment-settings/appointment-settings.service';
@@ -378,7 +383,11 @@ export class PatientAppointmentsService {
       visit: this.visitOf(row),
       paidAmount: row.paidAmount,
       netAmount: row.netAmount,
-      balanceAmount: row.balanceAmount,
+      // A cancelled appointment owes nothing (its order keeps status APPOINTMENT and the old balance).
+      balanceAmount:
+        row.appointment?.status === AppointmentStatus.CANCELLED
+          ? 0
+          : row.balanceAmount,
       reason: null,
       cancellationCutoffHours: row.branchId
         ? (cutoffByBranch.get(row.branchId) ?? null)

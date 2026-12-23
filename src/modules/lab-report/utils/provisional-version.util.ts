@@ -1,22 +1,15 @@
-import {
-  PROVISIONAL_BANNER_TEXT,
-  PROVISIONAL_DISCLAIMER_TEXT,
-  escapeHtml,
-} from '../../pdf-report-template/services/pdf-document.util';
-import { observedValueHtml } from './print-value.util';
+import { escapeHtml } from '../../pdf-report-template/services/pdf-document.util';
 
 /**
  * Provisional Report versions (CR-04). A released version is an immutable numbered copy of what
  * the report printed AT THE MOMENT it was released. These helpers are pure: they build that copy
- * from a print context, put it back on a print context, and produce the rows that mark a print as
- * provisional. Nothing here touches the database.
+ * from a print context and put it back on a print context. Nothing here touches the database.
+ * They add no "provisional" look to the print: the template shows that from the provisional tags
+ * (`{is_provisional}`, `{provisional_released_at}`, ...), see `LabReportService.applyProvisionalToContext`.
  */
 
 /** The text printed for a parameter of a released test that has no result yet (decision B8 Q4). */
 export const RESULT_AWAITED_TEXT = 'Result awaited';
-
-/** Red used by every provisional mark (status row, box, banner). */
-export const PROVISIONAL_RED = '#c00000';
 
 /** One printed results row, in the shape `buildPrintContext` produces. */
 export type PrintRow = Record<string, unknown>;
@@ -206,143 +199,6 @@ export interface ProvisionalMarkInput {
 /** "PROVISIONAL — Update #2 · Released 05 Dec 2026 10:30 by Dr A" */
 export function provisionalStatusLine(m: ProvisionalMarkInput): string {
   return `PROVISIONAL — Update #${m.versionNo} · Released ${m.releasedAtText} by ${m.releasedByName}`;
-}
-
-/**
- * The first rows of a provisional test's results (precedent: the "Result pending" row): the red
- * "PROVISIONAL, NOT FINAL" box with the status line, "Next update expected" when given, and the
- * Provisional Note. The box sits in the test's own block, so a mixed document (final and
- * provisional tests together) still shows which test is provisional.
- *
- * @param m the version being printed
- * @returns rows to put in front of the test's results
- */
-export function provisionalMarkingRows(m: ProvisionalMarkInput): PrintRow[] {
-  const empty = {
-    observed2: '',
-    unit: '',
-    methodology: '',
-    method_name: '',
-    reference_display: '',
-    group_name: '',
-    result_note: '',
-    overall_result: '',
-  };
-  const rows: PrintRow[] = [
-    {
-      ...empty,
-      parameter_name: 'PROVISIONAL, NOT FINAL',
-      observed1: `<span style="display:block;border:2px solid ${PROVISIONAL_RED};color:${PROVISIONAL_RED};font-weight:bold;padding:3px 6px;text-align:left">${escapeHtml(provisionalStatusLine(m))}</span>`,
-    },
-  ];
-  const next = (m.nextUpdateText ?? '').trim();
-  if (next) {
-    rows.push({
-      ...empty,
-      parameter_name: 'Next update expected',
-      observed1: observedValueHtml(next),
-    });
-  }
-  rows.push({
-    ...empty,
-    parameter_name: 'Provisional note',
-    observed1: observedValueHtml(m.note),
-  });
-  return rows;
-}
-
-/** Diagonal light-grey "PROVISIONAL" tile, one tile is about one page high, so it repeats once per page. */
-const PROVISIONAL_WATERMARK_URI = `url('data:image/svg+xml;utf8,${encodeURIComponent(
-  `<svg xmlns='http://www.w3.org/2000/svg' width='560' height='700'><text x='280' y='210' text-anchor='middle' font-family='Helvetica,Arial,sans-serif' font-size='84' font-weight='bold' fill='#000000' fill-opacity='0.07' transform='rotate(-30 280 210)'>PROVISIONAL</text></svg>`,
-)
-  .replace(/'/g, '%27')
-  .replace(/\(/g, '%28')
-  .replace(/\)/g, '%29')}')`;
-
-/**
- * Put the page-level provisional marking (doc §10) around ONE provisional test's block, for an
- * all-reports document that prints each test in its own block (the Latte all-reports template). The
- * banner is a table header and the disclaimer a table footer, so both repeat on every page the block
- * runs over; the watermark is a tiled background of the block. Tests that are not provisional are not
- * wrapped, so their pages stay clean even in the same document. Sizes are explicit because the wrapper
- * sits inside a cell whose font size a template may set to 0.
- *
- * Provisional members of the same panel that sit next to each other share one page block: the first
- * carries the banner, the last carries the disclaimer, and each keeps its own watermark, so the page
- * does not show a stack of banners and disclaimers (see `provisionalBlockMarking`).
- *
- * @param blockHtml the test's rendered block (its `body_html`)
- * @param marking which of the banner and the disclaimer this block carries (both by default)
- * @returns the block inside the marking, or the same HTML when it is empty
- */
-export function wrapProvisionalBlock(
-  blockHtml: string,
-  marking: ProvisionalBlockMarking = { banner: true, disclaimer: true },
-): string {
-  if (!blockHtml.trim()) return blockHtml;
-  const text = `padding:0;font-family:Helvetica,Arial,sans-serif;font-size:8pt;line-height:1.25`;
-  const banner = marking.banner
-    ? `<thead><tr><td style="${text}"><div style="border:2px solid ${PROVISIONAL_RED};color:${PROVISIONAL_RED};font-weight:bold;text-align:center;padding:3px 6px;margin:0 0 4px 0;font-size:9pt;line-height:1.25">${escapeHtml(PROVISIONAL_BANNER_TEXT)}</div></td></tr></thead>`
-    : '';
-  const disclaimer = marking.disclaimer
-    ? `<tfoot><tr><td style="${text}"><div style="color:${PROVISIONAL_RED};font-size:8pt;text-align:center;margin-top:4px">${escapeHtml(PROVISIONAL_DISCLAIMER_TEXT)}</div></td></tr></tfoot>`
-    : '';
-  return (
-    `<table style="width:100%;border-collapse:collapse;table-layout:fixed" cellpadding="0" cellspacing="0">` +
-    banner +
-    `<tbody><tr><td style="padding:0;background:${PROVISIONAL_WATERMARK_URI} repeat-y center top;-webkit-print-color-adjust:exact;print-color-adjust:exact">${blockHtml}</td></tr></tbody>` +
-    disclaimer +
-    `</table>`
-  );
-}
-
-/** Which of the banner and the disclaimer one provisional test block carries. */
-export interface ProvisionalBlockMarking {
-  banner: boolean;
-  disclaimer: boolean;
-}
-
-/**
- * Decide, for every report of an all-reports document, which marks its provisional block carries. A
- * template (the Latte all-reports one) keeps consecutive members of the same lab panel on one page, so
- * when provisional members follow each other inside one panel only the first gets the banner and only
- * the last gets the disclaimer. Reports the template will not print (no Reported On date) are skipped
- * when looking for neighbours, because the template does the same.
- *
- * @param items one entry per report, in print order; `panelKey` is '' for a test outside a panel
- * @returns one marking per report (the value of a report that is not provisional is not used)
- */
-export function provisionalBlockMarking(
-  items: ReadonlyArray<{
-    printable: boolean;
-    provisional: boolean;
-    panelKey: string;
-  }>,
-): ProvisionalBlockMarking[] {
-  const out: ProvisionalBlockMarking[] = items.map(() => ({
-    banner: true,
-    disclaimer: true,
-  }));
-  const printed = items
-    .map((item, index) => ({ item, index }))
-    .filter((p) => p.item.printable);
-  const sameGroup = (
-    a: (typeof items)[number] | undefined,
-    b: (typeof items)[number] | undefined,
-  ): boolean =>
-    !!a &&
-    !!b &&
-    a.provisional &&
-    b.provisional &&
-    a.panelKey !== '' &&
-    a.panelKey === b.panelKey;
-  printed.forEach((cur, k) => {
-    out[cur.index] = {
-      banner: !sameGroup(printed[k - 1]?.item, cur.item),
-      disclaimer: !sameGroup(cur.item, printed[k + 1]?.item),
-    };
-  });
-  return out;
 }
 
 /**

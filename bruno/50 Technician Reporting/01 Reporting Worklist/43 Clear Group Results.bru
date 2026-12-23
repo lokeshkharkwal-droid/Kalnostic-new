@@ -37,6 +37,8 @@ docs {
 
   Returns the report (the same shape as `GET /lab-reports/:id`).
 
-  404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409 `LAB_REPORT_RESULTS_NOT_EDITABLE`.
+  An UNCHECKED group is locked (the Check box, change of 2026-12-21): Clear Results on it is refused with 409 `LAB_REPORT_GROUP_NOT_CHECKED`, nothing written. Check the group first.
+
+  404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409 `LAB_REPORT_RESULTS_NOT_EDITABLE`. 409 `LAB_REPORT_GROUP_NOT_CHECKED`.
   422 `LAB_REPORT_GROUP_NOT_FOUND` when the test has no group with that name.
 }

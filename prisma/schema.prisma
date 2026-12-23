@@ -7177,6 +7177,13 @@ model Order {
   branchLabTestListId  String? @map("branch_lab_test_list_id")
   branchLabPanelListId String? @map("branch_lab_panel_list_id")
 
+  /// The Patient Category the order was priced with (logical ref to `PtCategory`,
+  /// branch-level). Stored so that re-resolving the pricing lists later (Update
+  /// Order, "Sync price" after a Referral Panel change) uses the same category the
+  /// order was created with. NULL = none chosen, or an order created before this
+  /// column existed (those re-resolve without a category, as before).
+  ptCategoryId String? @map("pt_category_id")
+
   // Sections & children
   items       OrderItem[]
   diagnostics OrderDiagnostics?
@@ -7687,6 +7694,19 @@ model OrderItem {
   /// (not Int) so a fractional percentage (e.g. 12.5%) is preserved; the
   /// computed `discount` amount above is now rounded to 2 decimal places.
   discountValue Float? @map("discount_value")
+
+  /// Price provenance, written only by "Sync price" (Update Order after a Referral
+  /// Panel change). All NULL on every other line, which is read as "priced when the
+  /// order was saved, from the list in `catalogSnapshot` / the row's own list".
+  /// `rateListId`: the pricing list the CURRENT `unitPrice` came from (a line kept
+  /// "at previous price" keeps its old list here). `priceReviewedListId`: the
+  /// order's test/panel list at the moment this line was last reviewed by a sync
+  /// (re-priced or kept) - a line whose reviewed list differs from the order's
+  /// current list is "not synced yet". `pricedAt` / `pricedBy`: when and by whom.
+  rateListId          String?   @map("rate_list_id")
+  priceReviewedListId String?   @map("price_reviewed_list_id")
+  pricedAt            DateTime? @map("priced_at")
+  pricedBy            String?   @map("priced_by")
 
   /// Sample collection tracking. `collectedAt` NULL = not collected yet; once set
   /// the sample is considered collected (`collectedBy` records the acting person).

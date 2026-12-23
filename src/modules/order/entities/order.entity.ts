@@ -294,6 +294,9 @@ export const ORDER_INCLUDE = {
       accountsPersonName: true,
       accountsPersonEmail: true,
       accountsPersonMobile: true,
+      // Cash / Prepaid / Postpaid: a Credit (postpaid) panel's order lets the patient's
+      // payment be refunded (Billings > Refund).
+      clientType: true,
     },
   },
   internalReferral: {
@@ -314,6 +317,8 @@ export const ORDER_INCLUDE = {
       branchLabTest: {
         select: {
           id: true,
+          // The pricing list the line's row belongs to (drives `priceSyncPending`).
+          listId: true,
           testName: true,
           testCode: true,
           priceMsrp: true,
@@ -339,6 +344,7 @@ export const ORDER_INCLUDE = {
       branchLabPanel: {
         select: {
           id: true,
+          listId: true,
           panelName: true,
           panelCode: true,
           priceMsrp: true,
@@ -463,6 +469,16 @@ export type OrderWithRelations = Prisma.OrderGetPayload<{
    */
   removeBlockedItemIds: string[];
   /**
+   * True when some priced line was last reconciled against a different pricing list
+   * than the order's current one - the Referral Panel changed and "Sync price" has not
+   * been run yet. The edit form shows a "Prices not synced with the new panel" notice.
+   * Derived from stored data (`OrderItem.rateListId` / `priceReviewedListId` / the line's
+   * own list, against `Order.branchLabTestListId` / `branchLabPanelListId`).
+   */
+  priceSyncPending: boolean;
+  /** The Patient Category the order was priced with (name resolved now), or null. */
+  ptCategory: { id: string; categoryName: string } | null;
+  /**
    * Authoritative billing rollups (minor units) — the SAME derivation the
    * Billings list exposes (`findAll` → `billingRollups` → `computeBillingTotals`):
    * a PERCENT order-discount is recomputed against the current item total so
@@ -559,7 +575,15 @@ export const ORDER_LIST_INCLUDE = {
     select: { id: true, firstName: true, lastName: true, mobileNumber: true },
   },
   referralPanel: {
-    select: { id: true, name: true, code: true, directorMobile: true },
+    // `clientType` (Cash / Prepaid / Postpaid): on a Credit (postpaid) panel's order the
+    // patient's payment is refundable (Billings > Refund).
+    select: {
+      id: true,
+      name: true,
+      code: true,
+      directorMobile: true,
+      clientType: true,
+    },
   },
   internalReferral: {
     select: { id: true, fullName: true, mobileNumber: true },

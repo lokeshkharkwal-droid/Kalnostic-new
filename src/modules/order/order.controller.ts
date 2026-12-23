@@ -5,6 +5,8 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
@@ -15,6 +17,8 @@ import {
 import { AuditAction, AuditModule, OrderStatus } from '@prisma/client';
 import type { Response } from 'express';
 import { OrderService } from './order.service';
+import { OrderPriceSyncService } from './order-price-sync.service';
+import { ApplyPriceSyncDto } from './dto/price-sync.dto';
 import {
   PermissionCheckService,
   type PermissionContext,
@@ -56,6 +60,7 @@ export class OrderController {
   constructor(
     private readonly orderService: OrderService,
     private readonly permissionCheck: PermissionCheckService,
+    private readonly priceSync: OrderPriceSyncService,
   ) {}
 
   /**
@@ -273,6 +278,7 @@ export class OrderController {
       query.patientId,
       profile.branchId,
       canCrossBranch,
+      query.excludeOrderId,
     );
   }
 
@@ -1011,6 +1017,54 @@ export class OrderController {
       profile.branchId,
       dto,
       personId,
+    );
+  }
+
+  /**
+   * Sync price - dry run. After an order's Referral Panel changed, shows what re-pricing
+   * it from the new panel's list would do: which lines are re-priced, which tests are not
+   * in the new list (and whether Delete is allowed for each), the new discounts and totals,
+   * any warning (Prepaid panel, patient payment on a Credit panel) and anything that would
+   * block Apply. Nothing is saved; a missing Delete / Continue choice counts as Continue.
+   * Needs the same permission as creating an order, which a B2B panel role does not hold.
+   */
+  @Post(':id/price-sync/preview')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(PERMISSION_KEYS.REG_ALLOW_CREATE_ORDER)
+  previewPriceSync(
+    @CurrentTenant() tenantId: string,
+    @Param('id') id: string,
+    @Body() dto: ApplyPriceSyncDto,
+  ) {
+    return this.priceSync.preview(tenantId, id, dto);
+  }
+
+  /**
+   * Sync price - apply. Re-prices the order's lines from its current referral context,
+   * deletes the tests the user chose to delete (only where the lab's status allows it),
+   * recomputes discounts and totals, and records one Order Audit Trail row, all in one
+   * transaction. Every off-list test needs a Delete / Continue choice.
+   */
+  // Audited by the service: an Order Audit Trail row (PRICES_SYNCED, old -> new) written in
+  // the same transaction, instead of a generic @Audit row.
+  @Post(':id/price-sync')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(PERMISSION_KEYS.REG_ALLOW_CREATE_ORDER)
+  applyPriceSync(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
+    @Param('id') id: string,
+    @Body() dto: ApplyPriceSyncDto,
+  ) {
+    return this.priceSync.apply(
+      tenantId,
+      profile.branchId,
+      personId,
+      auditActor,
+      id,
+      dto,
     );
   }
 

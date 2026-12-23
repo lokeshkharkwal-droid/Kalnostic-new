@@ -118,6 +118,15 @@ function branchWhere(
  * folder — `LabTest.masterDataId` is just an organisational grouping and is
  * unrelated to `LabTest.departmentId`), for the dashboard's donut/bar widgets.
  */
+/**
+ * An order whose APPOINTMENT was cancelled owes nothing, but keeps its own status (the Appointments screen cancels only the
+ * appointment, so the order stays APPOINTMENT). The live money cards leave such an order out, exactly as they leave out an
+ * order whose own status is CANCELLED. Orders with no appointment are kept (an `is` filter on an empty relation matches none).
+ */
+const NOT_A_CANCELLED_APPOINTMENT = {
+  NOT: { appointment: { is: { status: 'CANCELLED' as const } } },
+};
+
 @Injectable()
 export class DashboardService {
   constructor(
@@ -1030,10 +1039,13 @@ export class DashboardService {
       ...(createdBy ? { createdBy } : {}),
     };
 
+    // The live sums also leave out an order whose appointment was cancelled; the Canceled bucket below keeps the plain
+    // scope (a cancelled order's own appointment is cancelled too, and it must still be counted there).
+    const liveScope = { ...orderScope, ...NOT_A_CANCELLED_APPOINTMENT };
     const [paymentSums, cashPaid, onlinePaid, canceledGross, byOrder] =
       await Promise.all([
         this.prisma.paymentDetails.aggregate({
-          where: { deletedAt: null, order: orderScope },
+          where: { deletedAt: null, order: liveScope },
           _sum: {
             totalAmount: true,
             orderDiscount: true,
@@ -1042,14 +1054,14 @@ export class DashboardService {
           },
         }),
         this.prisma.paymentDetails.aggregate({
-          where: { deletedAt: null, paymentMode: 'CASH', order: orderScope },
+          where: { deletedAt: null, paymentMode: 'CASH', order: liveScope },
           _sum: { paidAmount: true },
         }),
         this.prisma.paymentDetails.aggregate({
           where: {
             deletedAt: null,
             paymentMode: { not: 'CASH' },
-            order: orderScope,
+            order: liveScope,
           },
           _sum: { paidAmount: true },
         }),
@@ -1067,7 +1079,7 @@ export class DashboardService {
         // (same staleness bug originally found and fixed on Outstandings).
         this.prisma.paymentDetails.groupBy({
           by: ['orderId'],
-          where: { deletedAt: null, order: orderScope },
+          where: { deletedAt: null, order: liveScope },
           _sum: {
             netAmount: true,
             paidAmount: true,
@@ -1476,6 +1488,8 @@ export class DashboardService {
           ...branchWhere(branchId),
           deletedAt: null,
           status: { not: 'CANCELLED' },
+          // A cancelled appointment keeps the order status APPOINTMENT, so it is left out by its appointment status.
+          NOT: { appointment: { is: { status: 'CANCELLED' } } },
           ...extraOrderWhere,
         },
       },
@@ -1793,21 +1807,33 @@ export class DashboardService {
       this.prisma.paymentDetails.aggregate({
         where: {
           deletedAt: null,
-          order: { ...baseScope, paymentStatus: 'NOT_PAID' },
+          order: {
+            ...baseScope,
+            ...NOT_A_CANCELLED_APPOINTMENT,
+            paymentStatus: 'NOT_PAID',
+          },
         },
         _sum: { netAmount: true },
       }),
       this.prisma.paymentDetails.aggregate({
         where: {
           deletedAt: null,
-          order: { ...baseScope, paymentStatus: 'PARTIALLY_PAID' },
+          order: {
+            ...baseScope,
+            ...NOT_A_CANCELLED_APPOINTMENT,
+            paymentStatus: 'PARTIALLY_PAID',
+          },
         },
         _sum: { netAmount: true },
       }),
       this.prisma.paymentDetails.aggregate({
         where: {
           deletedAt: null,
-          order: { ...baseScope, paymentStatus: 'PAID' },
+          order: {
+            ...baseScope,
+            ...NOT_A_CANCELLED_APPOINTMENT,
+            paymentStatus: 'PAID',
+          },
         },
         _sum: { netAmount: true },
       }),
@@ -1875,7 +1901,13 @@ export class DashboardService {
       deletedAt: null,
       status: { not: 'CANCELLED' as const },
       appointmentId: { not: null },
-      appointment: { is: { appointmentType: 'DIAGNOSTIC' as const } },
+      // the appointment is a diagnostic one AND not cancelled
+      appointment: {
+        is: {
+          appointmentType: 'DIAGNOSTIC' as const,
+          status: { not: 'CANCELLED' as const },
+        },
+      },
       diagnostics: { is: { isHomeVisit } },
     };
 

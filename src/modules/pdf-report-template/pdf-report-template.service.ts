@@ -10,10 +10,7 @@ import {
   extractImageTokens,
   PreparedPdfHtml,
 } from './services/template-render.service';
-import {
-  resolvePageMarginsMm,
-  withProvisionalMarking,
-} from './services/pdf-document.util';
+import { resolvePageMarginsMm } from './services/pdf-document.util';
 import { LatteReportRenderService } from './services/latte-render.service';
 import { isLatteBody } from './services/latte-renderer.util';
 import { CreatePdfReportTemplateDto } from './dto/create-pdf-report-template.dto';
@@ -328,14 +325,11 @@ export class PdfReportTemplateService {
     context: GeneratePdfDto,
     latteData?: Record<string, unknown>,
     renderOptions?: PdfRenderOptions,
-    provisionalBanner = false,
   ): Promise<Buffer> {
     const template = await this.findById(id, tenantId);
-    const storedMeta = this.readMeta(template.meta);
-    // A document with no final test (CR-04): page-wide banner, watermark and disclaimer.
-    const meta = provisionalBanner
-      ? withProvisionalMarking(storedMeta)
-      : storedMeta;
+    // The provisional look (banner, watermark, disclaimer) is the template's own job: it reads `{is_provisional}`
+    // and the other provisional tags. The backend adds nothing of its own (CR-04, change of 2026-12-21).
+    const meta = this.readMeta(template.meta);
     const prepared = isLatteBody(meta.body_html)
       ? this.latteRenderService.render(
           meta,
@@ -448,16 +442,10 @@ export class PdfReportTemplateService {
     tenantId: string,
     context: Record<string, unknown>,
     flatContext?: GeneratePdfDto,
-    provisionalBanner = false,
   ): Promise<Buffer> {
     const template = await this.findById(id, tenantId);
-    const storedMeta = this.readMeta(template.meta);
-    // CR-04: page-wide marking only for a flat template. A Latte all-reports template prints each test in
-    // its own block, and each provisional block already carries its banner, watermark and disclaimer.
-    const meta =
-      provisionalBanner && !isLatteBody(storedMeta.body_html)
-        ? withProvisionalMarking(storedMeta)
-        : storedMeta;
+    // As in `generatePdf`: the template marks a provisional test itself (per test, with `{is_provisional}`).
+    const meta = this.readMeta(template.meta);
     const prepared = isLatteBody(meta.body_html)
       ? this.latteRenderService.render(
           meta,

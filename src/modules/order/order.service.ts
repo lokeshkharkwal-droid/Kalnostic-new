@@ -26,6 +26,7 @@ import {
   Prisma,
   RecipientType,
   QuotationStatus,
+  ReferralClientType,
   RepeatIntervalUnit,
   SampleSource,
   SettlementStatus,
@@ -109,6 +110,22 @@ import { CreateOrderNoteDto } from './dto/create-order-note.dto';
 import type { OrderNoteCategoryValue } from './dto/create-order-note.dto';
 import { ListOrderNotesDto } from './dto/list-order-notes.dto';
 import { OrderItemDto } from './dto/order-item.dto';
+import { ReferralListAssignmentService } from '../referral-list/referral-list-assignment.service';
+import {
+  changedReferralFields,
+  REFERRAL_FIELD_LABEL,
+  type ReferralField,
+  SETTLEMENT_PARTY_OF_FIELD,
+  settlementsHoldingOrderPayments,
+} from './utils/settlement-lock.util';
+import { isLineSynced } from './utils/price-sync.util';
+import { patientOwedForRefund } from './utils/refund-rules.util';
+import {
+  PATIENT_DUE_ORDER_SCOPE,
+  ledgerDue,
+  patientDueScopeSql,
+} from './utils/patient-dues-scope.util';
+import { CreditPanelPaymentBlockedException } from '../../common/exceptions/credit-panel-payment-blocked.exception';
 import { OrderPaymentDto } from './dto/order-payment.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
 import { RefundOrderDto } from './dto/refund-order.dto';
@@ -359,6 +376,8 @@ import {
   EmergencyPricingChangedException,
   OrderInventoryStockException,
   OrderInventoryConsumeFailedException,
+  OrderPtCategoryNotFoundException,
+  OrderReferralSettlementLockedException,
 } from './exceptions/order.exceptions';
 import type { RegistrationSetting } from '@prisma/client';
 // Reused so an inline order-payment overpayment raises the SAME
@@ -613,6 +632,9 @@ export class OrderService {
     // reason as above: positional unit specs construct OrderService without it,
     // and then no trail row is written.
     private readonly orderAuditTrail?: OrderAuditTrailService,
+    // Resolves the pricing lists of an order's referral context. Optional for the same
+    // reason: positional unit specs omit it, and then no list is resolved on update.
+    private readonly referralLists?: ReferralListAssignmentService,
   ) {}
 
   /**
@@ -777,6 +799,14 @@ export class OrderService {
     // A quotation is an estimate, not a bill: it takes no money (collected on the
     // order after conversion instead).
     assertQuoteTakesNoNewMoney(dto.status, payPaid);
+    // An order billed to a Credit panel takes no ordinary payment: the panel pays through its invoice.
+    if (payPaid > 0 && dto.status === OrderStatus.ORDER) {
+      await this.assertNoCreditPanelPayment(
+        tenantId,
+        dto.referralPanelId,
+        null,
+      );
+    }
     // Generate Bill = No: the order records no money (the FE also disables the
     // whole Payment Details section). Reject any positive paid amount as defence
     // in depth.
@@ -835,9 +865,10 @@ export class OrderService {
     // B2B orders bypass ONLY the branch Previous-Dues + Partial-Billing rules:
     // when a referral panel is attached the order follows that panel's own credit/
     // wallet terms (enforced separately below via `referralCredit`), so the retail
-    // previous-dues / partial-billing gates must not block it. Discounts, TDS, the
-    // appointment paid-only gate, and everything else stay enforced. The frontend
-    // applies the same narrow bypass on the Create screen.
+    // previous-dues / partial-billing gates must not block it. Discounts, TDS and
+    // everything else stay enforced. (The appointment "Check-in for paid only" gate
+    // also skips a panel order, in update().) The frontend applies the same narrow
+    // bypass on the Create screen.
     const isB2bOrder = Boolean(dto.referralPanelId);
     // Fetch the branch's Registration settings once (only when finalizing a real
     // order at a branch) and share it across every rule below.
@@ -1031,6 +1062,7 @@ export class OrderService {
             externalReferralId: dto.externalReferralId ?? null,
             branchLabTestListId: dto.branchLabTestListId ?? null,
             branchLabPanelListId: dto.branchLabPanelListId ?? null,
+            ptCategoryId: dto.ptCategoryId ?? null,
           },
         });
         // Order-level barcode — a separate entity from sample barcodes (own
@@ -1662,7 +1694,9 @@ export class OrderService {
    * Sum a patient's outstanding previous dues — the positive
    * `netAmount − paidAmount` balance across their active, non-cancelled orders
    * (`ORDER`/`APPOINTMENT`). Overpaid orders never offset others (each order is
-   * floored at 0).
+   * floored at 0). Only orders the patient is answerable for count: an order billed
+   * to a referral panel, or one on an active invoice, is left out
+   * ({@link PATIENT_DUE_ORDER_SCOPE}).
    *
    * Scoping: pass `branchId` to total only the dues owed **at that branch** — this
    * is what every *money* path uses (the Create Order "Clear Previous Dues" cap,
@@ -1690,22 +1724,26 @@ export class OrderService {
         // is a draft booking whose payment is not yet collected, so its balance
         // must never count as a due (and never as its OWN due on check-in).
         status: OrderStatus.ORDER,
+        // Only orders the patient is answerable for: not a panel's order, not an invoiced order.
+        ...PATIENT_DUE_ORDER_SCOPE,
         ...(excludeOrderId ? { id: { not: excludeOrderId } } : {}),
         ...(branchId ? { branchId } : {}),
       },
       select: {
         payments: {
           where: { deletedAt: null },
-          select: { netAmount: true, paidAmount: true },
+          select: {
+            netAmount: true,
+            paidAmount: true,
+            refundAmount: true,
+            refundCharge: true,
+          },
         },
       },
     });
     let outstanding = 0;
-    for (const o of orders) {
-      const net = o.payments.reduce((s, p) => s + toNum(p.netAmount), 0);
-      const paid = o.payments.reduce((s, p) => s + toNum(p.paidAmount), 0);
-      outstanding += Math.max(net - paid, 0);
-    }
+    // What each order owes counts money already refunded as unpaid (`ledgerDue`).
+    for (const o of orders) outstanding += ledgerDue(o.payments);
     return roundToTwoDecimalPlaces(outstanding);
   }
 
@@ -1724,6 +1762,8 @@ export class OrderService {
    * @param patientId the patient to total
    * @param currentBranchId the caller's active branch (dues collectable here)
    * @param includeAllBranches whether the caller may see other branches' dues
+   * @param excludeOrderId an order to leave out (the one open on the Update Order screen),
+   *   so its own balance is not shown as "previous dues"
    * @returns {@link PatientDuesResult} (amounts in the payment-ledger units)
    * @throws OrderPatientNotFoundException if the patient is not in the tenant
    */
@@ -1732,6 +1772,7 @@ export class OrderService {
     patientId: string,
     currentBranchId: string | null,
     includeAllBranches: boolean,
+    excludeOrderId?: string,
   ): Promise<PatientDuesResult> {
     await this.assertPatient(tenantId, patientId);
 
@@ -1745,6 +1786,10 @@ export class OrderService {
         patientId,
         deletedAt: null,
         status: OrderStatus.ORDER,
+        // Only orders the patient is answerable for: not a panel's order, not an invoiced order.
+        ...PATIENT_DUE_ORDER_SCOPE,
+        // The order being edited is not one of the patient's "previous" dues.
+        ...(excludeOrderId ? { id: { not: excludeOrderId } } : {}),
       },
       select: {
         branchId: true,
@@ -1752,7 +1797,12 @@ export class OrderService {
         createdAt: true,
         payments: {
           where: { deletedAt: null },
-          select: { netAmount: true, paidAmount: true },
+          select: {
+            netAmount: true,
+            paidAmount: true,
+            refundAmount: true,
+            refundCharge: true,
+          },
         },
       },
     });
@@ -1766,9 +1816,7 @@ export class OrderService {
     let businessWide = 0;
     let currentBranchDue = 0;
     for (const o of orders) {
-      const net = o.payments.reduce((s, p) => s + toNum(p.netAmount), 0);
-      const paid = o.payments.reduce((s, p) => s + toNum(p.paidAmount), 0);
-      const due = Math.max(net - paid, 0);
+      const due = ledgerDue(o.payments);
       if (due <= 0) continue;
       businessWide += due;
       if (o.branchId === currentBranchId) currentBranchDue += due;
@@ -2066,7 +2114,7 @@ export class OrderService {
    * @throws LineItemDiscountNotAllowedException / LineItemDiscountOutOfRangeException
    * @throws TdsNotApplicableException / TdsOutOfRangeException
    */
-  private assertDiscountAndTdsRules(params: {
+  assertDiscountAndTdsRules(params: {
     status: OrderStatus | undefined;
     branchId: string | null;
     settings: RegistrationSetting | null;
@@ -2196,7 +2244,10 @@ export class OrderService {
    * the order commit (or roll back) together.
    *
    * The caller has already validated (`assertBillingRules`) that `amount` never
-   * exceeds the outstanding balance, so any tiny rounding remainder is a no-op.
+   * exceeds the outstanding balance, so any tiny rounding remainder is a no-op. That check
+   * ran BEFORE the lock below: if another save cleared some of the same dues in between,
+   * the part of `amount` that finds nothing to pay is refused (422
+   * `PREVIOUS_DUES_OVERPAYMENT`, which rolls back the whole save), never dropped silently.
    *
    * Settlement is **branch-scoped**: the cleared amount pays down only the
    * patient's oldest outstanding orders **at `branchId`** (the branch collecting
@@ -2227,6 +2278,13 @@ export class OrderService {
     branchId: string,
   ): Promise<void> {
     if (amount <= 0) return;
+    // Lock the orders this payment can land on (those still owing something) BEFORE reading their balances,
+    // always in the same order so two settlements never wait on each other in a circle. Two orders cleared
+    // at the same moment would otherwise both read the same balance and both pay it: more than is owed.
+    // Only orders with a balance are locked: they are exactly the ones written below, so this adds no wait
+    // on orders that are merely the patient's other paid orders.
+    // The same orders as the dues total: a panel's order and an invoiced order are never paid from the patient's dues.
+    await tx.$queryRaw`SELECT o.id FROM orders o WHERE o.tenant_id = ${tenantId} AND o.patient_id = ${patientId} AND o.branch_id = ${branchId} AND o.id <> ${newOrderId} AND o.status::text = 'ORDER' AND o.deleted_at IS NULL ${patientDueScopeSql(tenantId)} AND COALESCE((SELECT SUM(p.net_amount) - GREATEST(SUM(p.paid_amount) - SUM(p.refund_amount) - SUM(p.refund_charge), 0) FROM payment_details p WHERE p.order_id = o.id AND p.deleted_at IS NULL), 0) > 0 ORDER BY o.order_date ASC, o.created_at ASC, o.id ASC FOR UPDATE OF o`;
     const orders = await tx.order.findMany({
       where: {
         tenantId,
@@ -2240,6 +2298,8 @@ export class OrderService {
         // Only finalized ORDER-status orders carry dues to settle — appointments
         // are draft bookings and are never paid down via previous-dues clearing.
         status: OrderStatus.ORDER,
+        // A panel's order and an invoiced order are never paid from the patient's dues.
+        ...PATIENT_DUE_ORDER_SCOPE,
       },
       orderBy: [{ orderDate: 'asc' }, { createdAt: 'asc' }],
       select: {
@@ -2247,7 +2307,12 @@ export class OrderService {
         branchId: true,
         payments: {
           where: { deletedAt: null },
-          select: { netAmount: true, paidAmount: true },
+          select: {
+            netAmount: true,
+            paidAmount: true,
+            refundAmount: true,
+            refundCharge: true,
+          },
         },
       },
     });
@@ -2256,7 +2321,13 @@ export class OrderService {
     for (const o of orders) {
       if (remaining <= 0) break;
       const net = o.payments.reduce((s, p) => s + toNum(p.netAmount), 0);
-      const paid = o.payments.reduce((s, p) => s + toNum(p.paidAmount), 0);
+      // What is still paid after refunds (the same rule as the dues total), so a refunded payment is owed again.
+      const paid = Math.max(
+        0,
+        o.payments.reduce((s, p) => s + toNum(p.paidAmount), 0) -
+          o.payments.reduce((s, p) => s + toNum(p.refundAmount), 0) -
+          o.payments.reduce((s, p) => s + toNum(p.refundCharge), 0),
+      );
       const balance = net - paid;
       if (balance <= 0) continue;
       const applied = Math.min(balance, remaining);
@@ -2286,6 +2357,15 @@ export class OrderService {
       });
       await recomputeBillStatusInTx(tx, tenantId, o.id);
       remaining -= applied;
+    }
+    // The caller checked `amount` against what was owed BEFORE this lock. If another save cleared some of it in the meantime,
+    // part of this amount found nothing to pay. Never drop it silently (the money would be on no order): refuse, which rolls
+    // back the whole save so staff can look again. Only a rounding crumb is allowed to remain.
+    if (remaining > 0.009) {
+      throw new PreviousDuesOverpaymentException(
+        roundToTwoDecimalPlaces(amount - remaining),
+        amount,
+      );
     }
   }
 
@@ -2385,6 +2465,34 @@ export class OrderService {
     // test is added/removed.
     const { grossAmount, discountAmount, netAmount, paidAmount } =
       this.billingRollups(order.payments, order.items);
+    // "Prices not synced" notice: some priced line was last reconciled against a
+    // different list than the order's current one (a Referral Panel change left it on
+    // the old list until Sync price is run). Derived from stored data, no flag.
+    const priceSyncPending = order.items.some((i) => {
+      const kind = i.branchLabTestId
+        ? 'TEST'
+        : i.branchLabPanelId
+          ? 'PANEL'
+          : 'DIRECT';
+      return !isLineSynced({
+        kind,
+        priceReviewedListId: i.priceReviewedListId,
+        rateListId: i.rateListId,
+        rowListId: i.branchLabTest?.listId ?? i.branchLabPanel?.listId ?? null,
+        orderListId:
+          kind === 'PANEL'
+            ? order.branchLabPanelListId
+            : order.branchLabTestListId,
+      });
+    });
+    // The Patient Category the order was priced with (a logical ref, no relation): its
+    // name, so the edit form can show it and re-resolve the lists with the same category.
+    const ptCategory = order.ptCategoryId
+      ? await this.prisma.ptCategory.findFirst({
+          where: { id: order.ptCategoryId, tenantId, deletedAt: null },
+          select: { id: true, categoryName: true },
+        })
+      : null;
     return {
       ...order,
       grossAmount,
@@ -2395,6 +2503,8 @@ export class OrderService {
       invoiceCode: invoiceCodes.get(id) ?? null,
       cancelBlockedReason: cancelBlocked.get(id) ?? null,
       removeBlockedItemIds,
+      priceSyncPending,
+      ptCategory,
     };
   }
 
@@ -5469,8 +5579,23 @@ export class OrderService {
     // Outstanding counts the invoice TDS share as paid (it settles the order);
     // Collection counts only money actually received, but must not show that share as
     // still due.
-    const paid =
+    let paid =
       report === 'collection' ? receipts : receipts + wallet + invoiceTdsShare;
+    if (report === 'outstanding' && order.status !== OrderStatus.CANCELLED) {
+      // Money already refunded (and any retained refund charge) is no longer paid, so the order owes it again:
+      // the same effective-paid rule the order's stored balance and status use. Without this, an order whose
+      // payment was refunded (for example a patient's payment returned when the order moved to a Credit panel)
+      // looks less owed than it is, and the invoice made for it comes out short. A cancelled order owes nothing
+      // and keeps its old figure.
+      let refundChargeSum = 0;
+      for (const p of order.payments) refundChargeSum += toNum(p.refundCharge);
+      paid = computeEffectivePaid(
+        paid,
+        toNum(order.cancellationCharge),
+        refundAmount,
+        refundChargeSum,
+      );
+    }
     const settledWithoutCash = report === 'collection' ? invoiceTdsShare : 0;
     return {
       gross: totals.gross,
@@ -6621,8 +6746,21 @@ export class OrderService {
       };
     }
     if (report === 'outstanding') {
-      // A cancelled order owes nothing (as in patient dues), whatever `statuses` asks.
-      scoped = { AND: [scoped, { status: { not: OrderStatus.CANCELLED } }] };
+      // A cancelled APPOINTMENT keeps the order status APPOINTMENT (the Appointments
+      // screen cancels only the appointment), so it is left out by its appointment status.
+      scoped = {
+        AND: [
+          scoped,
+          { NOT: { appointment: { is: { status: 'CANCELLED' } } } },
+        ],
+      };
+      // Outstanding view: a cancelled order owes nothing (as in patient dues). The order amount is not zeroed when it is
+      // cancelled, so its old balance would still read as due, and a cancellation charge only ever comes out of money
+      // already paid, so there is no unpaid charge to chase. Left out whatever `statuses` the caller sends (the Finance
+      // screen used to ask for CANCELLED on purpose). Also what the dashboard Outstandings figure already does.
+      scoped = {
+        AND: [scoped, { status: { not: OrderStatus.CANCELLED } }],
+      };
     }
     if (report === 'cancel') {
       // Cancel view: only cancelled orders (enforced regardless of `statuses`).
@@ -6925,7 +7063,7 @@ export class OrderService {
    * @param action which operation is being attempted (drives the message)
    * @throws OrderAlreadyInvoicedException (409) when an active invoice link exists
    */
-  private async assertNotInvoiced(
+  async assertNotInvoiced(
     tenantId: string,
     orderId: string,
     action: 'update' | 'cancel' | 'refund',
@@ -7650,6 +7788,43 @@ export class OrderService {
   }
 
   /**
+   * Refuse a change of a referral field (panel, referred-by doctor, internal or external
+   * referral) while a settlement made for THAT field's party holds a payment of the order.
+   * The payout goes to the party saved on the settlement, so the order must keep naming it;
+   * a settlement for another party type does not lock the field. A field the patch does not
+   * mention, or saves with the value the order already has, is not a change.
+   * @param client the Prisma client, or the open transaction when called inside one
+   * @param tenantId tenant scope
+   * @param id the order
+   * @param dto the incoming patch
+   * @param current the order as stored
+   * @throws OrderReferralSettlementLockedException (409) the first locked field
+   */
+  private async assertReferralChangesNotSettled(
+    client: Pick<Prisma.TransactionClient, 'settlementSourcePayment'>,
+    tenantId: string,
+    id: string,
+    dto: UpdateOrderDto,
+    current: Record<ReferralField, string | null>,
+  ): Promise<void> {
+    for (const field of changedReferralFields(dto, current)) {
+      const holding = await settlementsHoldingOrderPayments(
+        client,
+        tenantId,
+        id,
+        SETTLEMENT_PARTY_OF_FIELD[field],
+      );
+      if (holding.length > 0) {
+        throw new OrderReferralSettlementLockedException(
+          id,
+          REFERRAL_FIELD_LABEL[field],
+          holding,
+        );
+      }
+    }
+  }
+
+  /**
    * Update an order. Scalars (incl. `status`) are patched; a provided section
    * object is upserted. When `items` is provided the set is **diff-applied** by
    * stable `OrderItem.id`: removed items are soft-deleted (and their accession
@@ -7711,7 +7886,7 @@ export class OrderService {
         dto.orderDate ?? current.orderDate,
       );
     }
-    await this.assertReferrals(tenantId, dto);
+    await this.assertReferrals(tenantId, dto, current.ptCategoryId ?? null);
     if (dto.diagnostics) {
       await this.assertDiagnostics(tenantId, dto.diagnostics);
     }
@@ -7722,6 +7897,21 @@ export class OrderService {
       await this.assertRadiology(tenantId, dto.radiology);
     }
     this.assertAppointmentSection(dto.status, dto);
+
+    // A payment already reserved in a settlement belongs to the party the settlement was
+    // made for (panel, referred-by doctor, internal or external referral). Changing the
+    // matching referral field would leave that payout pointing at a party the order no
+    // longer names. Only the field of the SAME party type is locked: a doctor settlement
+    // does not stop a panel change. Reject the settlement first.
+    // Fast refusal before any other work. Repeated inside the write transaction below, under
+    // the order lock, because a settlement created at the same moment is not visible here.
+    await this.assertReferralChangesNotSettled(
+      this.prisma,
+      tenantId,
+      id,
+      dto,
+      current,
+    );
 
     const now = new Date();
     // Existing order: branch (sections/items inherit it), current status, any
@@ -7768,6 +7958,13 @@ export class OrderService {
         ? dto.referralPanelId
         : (existing?.referralPanelId ?? null);
     const isB2bOrder = Boolean(effectiveReferralPanelId);
+
+    // Taking the panel OFF an order: from here on the branch's payment rules apply to it (a
+    // panel order is exempt). On a PLACED order that is the one re-save where the "Clear
+    // Previous Dues" amount is booked, exactly once, like the moment an order is first placed.
+    const panelRemoved = Boolean(
+      existing?.referralPanelId && !effectiveReferralPanelId,
+    );
 
     // A Check-In (Appointments → Create Order → Confirm) commits the appointment
     // into the active, billable workflow even though the order keeps
@@ -7963,6 +8160,20 @@ export class OrderService {
     if (dto.payments !== undefined) {
       assertQuoteTakesNoNewMoney(effectiveStatus, payPaid, storedPaidTotal);
     }
+    // NEW money on an order billed to a Credit panel is refused (the panel pays through its invoice). Money already on
+    // the order is untouched: a re-sent unchanged ledger, or a walk-in order with a payment being moved onto the panel,
+    // adds nothing (`payPaid - storedPaidTotal` is 0) and is allowed.
+    if (
+      dto.payments !== undefined &&
+      roundToTwoDecimalPlaces(payPaid - storedPaidTotal) > 0 &&
+      (effectiveStatus === OrderStatus.ORDER || isActiveOrder)
+    ) {
+      await this.assertNoCreditPanelPayment(
+        tenantId,
+        effectiveReferralPanelId,
+        id,
+      );
+    }
     // Generate Bill = No (either set by this patch or already stored): the order
     // may not carry a positive paid amount. Only bites when the ledger is part of
     // this patch — a non-payment edit leaves the stored totals untouched.
@@ -8139,10 +8350,15 @@ export class OrderService {
       // partially-paid appointment; its mutually-exclusive counterpart (or
       // neither flag) permits it. Enforced ONLY on the Check-In action
       // (`dto.checkIn`) — plain appointment creation is never blocked by payment
-      // (see create()). Enforced for B2B orders too. Uses the effective ledger
-      // (incoming rows, else the stored ones) so the status reflects reality.
+      // (see create()). NOT enforced for a panel order (`isB2bOrder`, the panel of the
+      // request or, if it sends none, the stored one): a panel pays through its own
+      // terms (a Credit panel by invoice, and it can take no counter payment at all),
+      // like the previous-dues and partial-billing rules below. A walk-in appointment
+      // still has to be fully paid. Uses the effective ledger (incoming rows, else the
+      // stored ones) so the status reflects reality.
       if (
         dto.checkIn === true &&
+        !isB2bOrder &&
         settings.Appointment_AllowCheckInForPaidAppointmentsOnly
       ) {
         const net = roundToTwoDecimalPlaces(
@@ -8236,6 +8452,44 @@ export class OrderService {
     // Tenant timezone for re-classifying the order date (see classifyOrderDate).
     const { timezone } = await this.tenantService.getLocale(tenantId);
 
+    // The referral (or Patient Category) decides which pricing lists the order follows. The form sends the
+    // lists it resolved; when a caller names a referral / category but sends NO lists, resolve them here, so
+    // the stored lists always match the referral that is written with them (they drive "Prices not synced").
+    // "Named", not "changed": two saves racing each other must not leave one save's panel with the other's
+    // lists. Resolved BEFORE the transaction: the resolver uses its own connection (RLS-blind inside).
+    const referralContextChanged =
+      dto.referralPanelId !== undefined ||
+      dto.referredByDoctorId !== undefined ||
+      dto.internalReferralId !== undefined ||
+      dto.externalReferralId !== undefined ||
+      dto.ptCategoryId !== undefined;
+    const resolvedLists =
+      this.referralLists &&
+      branchId &&
+      referralContextChanged &&
+      dto.branchLabTestListId === undefined &&
+      dto.branchLabPanelListId === undefined
+        ? await this.referralLists.resolve(tenantId, branchId, {
+            referralPanelId: effectiveReferralPanelId ?? undefined,
+            referredByDoctorId:
+              (dto.referredByDoctorId !== undefined
+                ? dto.referredByDoctorId
+                : current.referredByDoctorId) ?? undefined,
+            internalReferralId:
+              (dto.internalReferralId !== undefined
+                ? dto.internalReferralId
+                : current.internalReferralId) ?? undefined,
+            externalReferralId:
+              (dto.externalReferralId !== undefined
+                ? dto.externalReferralId
+                : current.externalReferralId) ?? undefined,
+            ptCategoryId:
+              (dto.ptCategoryId !== undefined
+                ? dto.ptCategoryId
+                : current.ptCategoryId) ?? undefined,
+          })
+        : null;
+
     await this.prisma.withTenant(tenantId, async (tx) => {
       // Re-check the removal rule under a row lock: lock the removed lines' reports (the same
       // lock a technician's Approve / Release / Validate takes), then read their status. A
@@ -8255,6 +8509,20 @@ export class OrderService {
       const auditBefore = this.orderAuditTrail
         ? await this.lockedAuditSnapshot(tx, tenantId, id)
         : null;
+      // Settlement lock, authoritative copy: take the order row lock (a no-op when the audit
+      // snapshot above already holds it) and look again. Creating a settlement links its
+      // payments to this order row, which waits on this lock; so a settlement that was
+      // being created while the early check ran has committed by now and is seen here.
+      if (changedReferralFields(dto, current).length > 0) {
+        await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${tenantId} FOR UPDATE`;
+        await this.assertReferralChangesNotSettled(
+          tx,
+          tenantId,
+          id,
+          dto,
+          current,
+        );
+      }
       // Collects the ids of newly-created order items so the sample reconciler
       // knows which items to add samples for when the order is already accessioned.
       const addedItemIds: string[] = [];
@@ -8361,8 +8629,15 @@ export class OrderService {
           b2bClient: dto.b2bClient,
           internalReferralId: dto.internalReferralId,
           externalReferralId: dto.externalReferralId,
-          branchLabTestListId: dto.branchLabTestListId,
-          branchLabPanelListId: dto.branchLabPanelListId,
+          branchLabTestListId:
+            dto.branchLabTestListId ??
+            resolvedLists?.branchLabTestListId ??
+            undefined,
+          branchLabPanelListId:
+            dto.branchLabPanelListId ??
+            resolvedLists?.branchLabPanelListId ??
+            undefined,
+          ptCategoryId: dto.ptCategoryId,
         },
       });
 
@@ -8834,14 +9109,16 @@ export class OrderService {
         id,
       );
 
-      // Cross-order settlement — applied only on the TRANSITION into the active
-      // workflow: a draft finalized to ORDER, or an appointment checked in
-      // (`dto.checkIn`, sent once on Confirm). Never on re-saving an already-active
-      // order, so the cleared amount is settled exactly once.
+      // Cross-order settlement — applied only on a TRANSITION, so the cleared amount is
+      // settled exactly once: a draft finalized to ORDER, an appointment checked in
+      // (`dto.checkIn`, sent once on Confirm), or the panel taken off a placed order (the
+      // moment the branch's previous-dues rule starts to apply to it, and demands the
+      // amount). Never on any other re-save of an already-active order.
       if (
         ((existing?.status !== OrderStatus.ORDER &&
           effectiveStatus === OrderStatus.ORDER) ||
-          dto.checkIn === true) &&
+          dto.checkIn === true ||
+          (panelRemoved && isActiveOrder)) &&
         branchId &&
         existing?.patientId &&
         effectiveBillGenerated &&
@@ -9360,12 +9637,55 @@ export class OrderService {
   }
 
   /**
+   * Whether the order's referral panel is a Credit (postpaid) panel - the panel's own
+   * client type is the source of truth, the same field Create Order uses to label the
+   * order. False for an order with no panel or a Cash / Prepaid panel.
+   * @param tenantId tenant scope
+   * @param referralPanelId the order's panel, or null
+   */
+  private async isCreditPanelOrder(
+    tenantId: string,
+    referralPanelId: string | null,
+  ): Promise<boolean> {
+    if (!referralPanelId) return false;
+    // A panel that was deleted after the order was made is still the order's panel, and a Credit panel stays a
+    // Credit panel for the order (the payment check and the refund rule must agree), so deleted rows are read too.
+    const panel = await this.prisma.referralPanel.findFirst({
+      where: { id: referralPanelId, tenantId },
+      select: { clientType: true },
+    });
+    return panel?.clientType === ReferralClientType.POSTPAID;
+  }
+
+  /**
+   * Refuse to take new money on an order billed to a Credit (postpaid) panel: the panel's payment is recorded on its
+   * invoice, not as an ordinary payment on the order. Called BEFORE any transaction starts (a lookup made inside
+   * `withTenant` on this service's own connection would see no rows under enforced row-level security).
+   * @param tenantId tenant scope
+   * @param referralPanelId the order's (effective) panel, or null/undefined for a walk-in
+   * @param orderId the order being paid, null for an order that does not exist yet (Create Order)
+   * @throws CreditPanelPaymentBlockedException when the panel is a Credit panel
+   */
+  private async assertNoCreditPanelPayment(
+    tenantId: string,
+    referralPanelId: string | null | undefined,
+    orderId: string | null,
+  ): Promise<void> {
+    if (await this.isCreditPanelOrder(tenantId, referralPanelId ?? null)) {
+      throw new CreditPanelPaymentBlockedException(orderId, 'order');
+    }
+  }
+
+  /**
    * Refund part of an order's paid amount **without** cancelling it (the standalone
    * "Refund Without Cancellation" action). Writes a REFUND ledger row and recomputes
    * `paymentStatus` off the new effective paid amount. Supports partial/multiple
    * refunds and also tops up refunds on an already-cancelled order. The refund plus
    * any `refundCharge` is capped at the order's current refundable balance
-   * (`paid − cancellationCharge − refunds already made`).
+   * (`paid − cancellationCharge − refunds already made`, beyond what the patient still
+   * owes). On a Credit panel's order the panel owes the amount, so the patient's whole
+   * payment is refundable (the user enters the amount, since the ledger does not record
+   * who paid); afterwards the panel's receivable is the full order amount again.
    * @param id order id
    * @param tenantId tenant scope
    * @param actorId acting person id (recorded as `updatedBy`), may be null
@@ -9409,6 +9729,10 @@ export class OrderService {
           )
         : 0
       : (dto.refundCharge ?? 0);
+    const creditPanelPayer = await this.isCreditPanelOrder(
+      tenantId,
+      existing.referralPanelId,
+    );
     await this.prisma.withTenant(tenantId, async (tx) => {
       // Order Audit Trail: lock the order row and take its state before the refund,
       // so two refunds of one order are recorded one after the other.
@@ -9444,7 +9768,13 @@ export class OrderService {
       // refundable (the documented refund top-up on a cancelled order) — using
       // the un-zeroed ledger net here made every such top-up throw
       // NothingToRefund.
-      const owed = existing.status === OrderStatus.CANCELLED ? 0 : netSum;
+      // On a Credit panel's order the panel owes the amount, not the patient: what the
+      // patient paid is refundable (see `patientOwedForRefund`).
+      const owed = patientOwedForRefund({
+        cancelled: existing.status === OrderStatus.CANCELLED,
+        creditPanelPayer,
+        net: netSum,
+      });
       const refundable = roundToTwoDecimalPlaces(
         Math.max(0, effectivePaidNow - owed),
       );
@@ -10167,7 +10497,20 @@ export class OrderService {
   private async assertReferrals(
     tenantId: string,
     dto: CreateOrderDto | UpdateOrderDto,
+    storedPtCategoryId?: string | null,
   ): Promise<void> {
+    // The Patient Category the pricing lists were resolved with. Checked when it is NEW (Create, or an
+    // Update that changes it): an order whose category was deleted later can still be saved with the
+    // value it already has.
+    if (dto.ptCategoryId && dto.ptCategoryId !== storedPtCategoryId) {
+      const category = await this.prisma.ptCategory.findFirst({
+        where: { id: dto.ptCategoryId, tenantId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!category) {
+        throw new OrderPtCategoryNotFoundException(dto.ptCategoryId);
+      }
+    }
     if (dto.referredByDoctorId) {
       await this.assertReferralDoctor(tenantId, dto.referredByDoctorId);
     }

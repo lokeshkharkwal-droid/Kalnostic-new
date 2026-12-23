@@ -277,6 +277,40 @@ describe('PatientAppointmentsService.listAcrossBusinesses', () => {
   });
 
   describe('a row', () => {
+    it('shows a cancelled appointment with a zero balance (it owes nothing) and keeps the balance of a live one', async () => {
+      const { service } = build({
+        [ALPHA]: {
+          name: 'Alpha Lab',
+          rows: [
+            orderRow({
+              id: 'live',
+              balanceAmount: 300,
+              appointment: {
+                status: AppointmentStatus.CONFIRMED,
+                code: 'APT-1',
+                externalAppointmentId: null,
+              },
+            }),
+            orderRow({
+              id: 'gone',
+              balanceAmount: 300,
+              appointment: {
+                status: AppointmentStatus.CANCELLED,
+                code: 'APT-2',
+                externalAppointmentId: null,
+              },
+            }),
+          ],
+        },
+      });
+      const rows = (await service.listAcrossBusinesses(PERSON, {}, NOW)).data;
+      const byId = new Map(rows.map((r) => [r.orderId, r]));
+      expect(byId.get('live')?.balanceAmount).toBe(300);
+      expect(byId.get('gone')?.balanceAmount).toBe(0);
+      expect(byId.get('gone')?.netAmount).toBe(500);
+      expect(byId.get('gone')?.paidAmount).toBe(200);
+    });
+
     it('names the business, its clock, the cancellation cut-off and the amounts', async () => {
       const { service } = build({
         [ALPHA]: {
