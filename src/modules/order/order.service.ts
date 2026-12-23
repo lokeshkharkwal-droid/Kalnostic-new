@@ -11083,6 +11083,12 @@ export class OrderService {
       // NothingToRefund.
       // On a Credit panel's order the panel owes the amount, not the patient: what the
       // patient paid is refundable (see `patientOwedForRefund`).
+      const effectivePaidNow = computeEffectivePaid(
+        paidSum,
+        toNum(existing.cancellationCharge),
+        refundSum,
+        refundChargeSum,
+      );
       const owed = patientOwedForRefund({
         cancelled: existing.status === OrderStatus.CANCELLED,
         creditPanelPayer,

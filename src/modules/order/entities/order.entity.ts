@@ -114,7 +114,8 @@ export function deriveRefundStatus(
 
 // Moved to common/utils so the Accession filters can reuse the exact same rule;
 // re-exported here so existing imports keep working.
-export { deriveReportStatus } from '../../../common/utils/derive-report-status.util';
+import { deriveReportStatus } from '../../../common/utils/derive-report-status.util';
+export { deriveReportStatus };
 export type { OrderReportStatus } from '../../../common/utils/derive-report-status.util';
 
 /**
