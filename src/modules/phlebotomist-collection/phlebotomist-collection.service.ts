@@ -38,6 +38,7 @@ import {
 } from './constants/collection-transitions.constant';
 import { CollectionNotFoundException } from './exceptions/phlebotomist-collection.exceptions';
 import { findItemRemovedSampleIds } from '../accession/utils/item-removed.util';
+import { assertAppointmentCancelAllowedInTx } from '../order/utils/appointment-cancel-guard.util';
 
 /**
  * Phlebotomist / home sample-collection lifecycle. Tenant-scoped (RLS) +
@@ -348,6 +349,22 @@ export class PhlebotomistCollectionService {
     const reservation = this.reservationOf(collection);
 
     await this.prisma.withTenant(tenantId, async (tx) => {
+      // A cancel here also cancels the linked appointment (below) but not its order: any money on that order would stay
+      // with no refund and drop out of Outstanding, and an invoiced order is immutable. Such a visit is cancelled from
+      // Billings, which cancels the order, the appointment and this collection together and books the refund. The guard
+      // takes the ORDER row lock before this collection row is touched (the order Billings cancel locks first as well),
+      // so the two paths queue instead of deadlocking.
+      if (
+        target === CollectionStatus.CANCELLED &&
+        collection.status !== CollectionStatus.CANCELLED &&
+        order?.appointmentId &&
+        order.appointment &&
+        order.appointment.status !== AppointmentStatus.CANCELLED
+      ) {
+        await assertAppointmentCancelAllowedInTx(tx, tenantId, {
+          orderId: order.id,
+        });
+      }
       await tx.homeVisitCollection.update({
         where: { id: collection.id },
         data: {

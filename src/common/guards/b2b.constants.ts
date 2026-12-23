@@ -53,6 +53,23 @@ const B2B_LAB_REPORT_WRITE_ALLOW_LIST: readonly RegExp[] = [
 const READ_ONLY_METHODS: readonly string[] = ['GET', 'HEAD', 'OPTIONS'];
 
 /**
+ * Whether a B2B session may send this request under `/payments`. The panel may VIEW the payments of its own orders (the
+ * reads are scoped to the panel in the service); it may never record, edit, revert or delete one: its money goes through a
+ * finance invoice, and a referral-panel user is not a cashier. Reads (GET/HEAD/OPTIONS) go on; any other method, or a
+ * missing one, is refused. Paths outside `/payments` are not touched (`/finance/payments` is a different area).
+ * @param method the HTTP method (case-insensitive); a missing method is treated as a write
+ * @param path the request path with the global api prefix and query string already stripped
+ * @returns true when the request may go on
+ */
+export function isB2bAllowedPaymentRequest(
+  method: string | undefined,
+  path: string,
+): boolean {
+  if (path !== '/payments' && !path.startsWith('/payments/')) return true;
+  return READ_ONLY_METHODS.includes((method ?? '').toUpperCase());
+}
+
+/**
  * Whether a B2B session may send this request to the lab-report area. Reads are always
  * allowed (the path allow-list already ran); any other method is allowed only for the
  * print and share routes in {@link B2B_LAB_REPORT_WRITE_ALLOW_LIST}. Default deny.

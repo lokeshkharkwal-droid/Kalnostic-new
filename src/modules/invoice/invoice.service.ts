@@ -176,6 +176,12 @@ export class InvoiceService {
       .withTenant(
         tenantId,
         async (tx) => {
+          // Lock the source orders FIRST, in the same order the booking of cleared dues locks them (oldest first), and only
+          // then read what each owes. Without it a payment written by another save (cleared dues, a collection) between the
+          // read and the insert of the link was missed: the invoice came out for the old balance and the same money was
+          // collected twice. A save that holds an order waits here; one that comes later waits for this transaction.
+          await tx.$queryRaw`SELECT id FROM orders WHERE tenant_id = ${tenantId} AND id IN (${Prisma.join(orderIds)}) ORDER BY order_date ASC, created_at ASC, id ASC FOR UPDATE`;
+
           // Double-invoice guard: reject any order already carrying an ACTIVE invoice
           // link (a cancelled invoice soft-deletes its links, freeing the order).
           const alreadyLinked = await tx.invoiceSourceOrder.findMany({

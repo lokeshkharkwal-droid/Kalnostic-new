@@ -187,7 +187,18 @@ export async function recomputeBillStatusInTx(
       discountAmount: Math.round(discount),
       netAmount: Math.round(net),
       paidAmount: Math.round(grossPaid),
-      balanceAmount: Math.round(Math.max(0, net - grossPaid)),
+      // What the order still owes. Money already refunded counts as owed again (a payment that was paid and then
+      // returned is no longer paid), exactly as the stored status and the list row read it. A cancelled order keeps
+      // its old figure.
+      balanceAmount: Math.round(
+        Math.max(
+          0,
+          net -
+            (order.status === OrderStatus.CANCELLED
+              ? grossPaid
+              : effectivePaid),
+        ),
+      ),
       refundedAmount: Math.round(refunded),
     },
   });

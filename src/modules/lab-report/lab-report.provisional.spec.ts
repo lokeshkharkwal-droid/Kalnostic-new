@@ -516,11 +516,46 @@ describe('print context around provisional versions', () => {
     expect(ctx.variables.report_status).toBe('PROVISIONAL');
     expect(ctx.variables.report_status_label).toBe('Provisionally Approved');
     expect(ctx.variables.is_provisional).toBe('Yes');
-    expect(ctx.variables.provisional_banner).toBe('Yes');
     const rows = ctx.sections.results;
-    expect(rows[0]?.parameter_name).toBe('PROVISIONAL, NOT FINAL');
     expect(rows.map((r) => r.observed1)).toContain('12');
     expect(rows.map((r) => r.observed1)).not.toContain('99');
+  });
+
+  it('adds no provisional mark of its own: the results are exactly the released rows, and the template shows the look from the tags', async () => {
+    const { apply } = printService({ findFirst: VERSION });
+    const ctx = await apply(REPORT);
+    // No red box / note / next-update rows in front of the results (change of 2026-12-21).
+    expect(ctx.sections.results).toHaveLength(1);
+    expect(ctx.sections.results[0]?.parameter_name).toBe('Hb');
+    // The page-wide banner flag is gone; the tags a template can use are there.
+    expect(ctx.variables.provisional_banner).toBeUndefined();
+    expect(ctx.variables.provisional_update_no).toBe('2');
+    expect(ctx.variables.provisional_note).toBe('Culture growing');
+    expect(String(ctx.variables.provisional_status_line)).toContain(
+      'Update #2',
+    );
+  });
+
+  it('{provisional_released_at} is the release time of the printed version, in the branch format', async () => {
+    const { apply } = printService({ findFirst: VERSION });
+    const ctx = await apply(REPORT);
+    // 2026-12-05 05:00 UTC; the formatted text is the same one the status line carries.
+    expect(String(ctx.variables.provisional_released_at)).not.toBe('');
+    expect(String(ctx.variables.provisional_status_line)).toContain(
+      `Released ${String(ctx.variables.provisional_released_at)} by`,
+    );
+  });
+
+  it('{provisional_released_at} is empty on a report that is not printed as a provisional copy', async () => {
+    const { apply } = printService({ findFirst: null });
+    const ctx = await apply({
+      id: 'r1',
+      status: LabReportStatus.APPROVED,
+      lastReleasedVersionId: null,
+      provisionalCount: 0,
+    });
+    expect(ctx.variables.provisional_released_at ?? '').toBe('');
+    expect(ctx.variables.is_provisional ?? '').toBe('');
   });
 
   it('leaves out files attached to the working copy', async () => {
@@ -575,7 +610,8 @@ describe('print context around provisional versions', () => {
     expect(ctx.variables.report_status).toBe('PROVISIONAL');
     expect(ctx.variables.report_status_label).toBe('Provisionally Approved');
     expect(ctx.variables.is_provisional).toBe('Yes');
-    // Still no page-wide banner or signatures: it is the same safe "pending" paper as before.
+    // The release time is still there for the template, even though the rows are the "pending" paper.
+    expect(String(ctx.variables.provisional_released_at)).not.toBe('');
     expect(ctx.variables.provisional_banner).toBeUndefined();
   });
 
@@ -662,10 +698,12 @@ describe('template tags for status and provisional (single-test Latte context)',
             report_status: string;
             report_status_label: string;
             is_provisional: boolean;
+            provisional_released_at: string;
           }>;
           report_status: string;
           report_status_label: string;
           is_provisional: string;
+          provisional_released_at: string;
         };
       }
     ).buildTestLatteContext({ variables, sections: { results: [] } });
@@ -675,8 +713,12 @@ describe('template tags for status and provisional (single-test Latte context)',
       report_status: 'PROVISIONAL',
       report_status_label: 'Provisionally Approved',
       is_provisional: 'Yes',
+      provisional_released_at: '05 Dec 2026 10:30',
     });
     expect(ctx.tests[0]?.is_provisional).toBe(true);
+    // the release time, as `$test->provisional_released_at` and as the flat `{provisional_released_at}`
+    expect(ctx.tests[0]?.provisional_released_at).toBe('05 Dec 2026 10:30');
+    expect(ctx.provisional_released_at).toBe('05 Dec 2026 10:30');
     expect(ctx.tests[0]?.report_status).toBe('PROVISIONAL');
     expect(ctx.tests[0]?.report_status_label).toBe('Provisionally Approved');
     // the flat tokens are there too
@@ -691,6 +733,7 @@ describe('template tags for status and provisional (single-test Latte context)',
       report_status_label: 'Approved',
       is_provisional: '',
     });
+    expect(ctx.tests[0]?.provisional_released_at).toBe('');
     expect(ctx.tests[0]?.is_provisional).toBe(false);
     expect(ctx.tests[0]?.report_status).toBe('APPROVED');
     expect(ctx.tests[0]?.report_status_label).toBe('Approved');

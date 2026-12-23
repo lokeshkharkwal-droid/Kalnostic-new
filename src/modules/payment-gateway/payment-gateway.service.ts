@@ -15,6 +15,7 @@ import { BranchService } from '../branch/branch.service';
 import { OrderService } from '../order/order.service';
 import { OrderWithRelations } from '../order/entities/order.entity';
 import { PaymentBlockedOrderInvoicedException } from '../payment-details/exceptions/payment-details.exceptions';
+import { CreditPanelPaymentBlockedException } from '../../common/exceptions/credit-panel-payment-blocked.exception';
 import { PaymentDetailsService } from '../payment-details/payment-details.service';
 import { PaymentGatewayProviderRegistry } from './payment-gateway-provider.registry';
 import { GatewayCallbackResult } from './providers/payment-gateway-provider.interface';
@@ -436,6 +437,11 @@ export class PaymentGatewayService {
   private assertNotInvoiced(order: OrderWithRelations): void {
     if (order.hasInvoice) {
       throw new PaymentBlockedOrderInvoicedException(order.id, 'online');
+    }
+    // An order billed to a Credit panel is paid through the panel's invoice, so no online payment may be STARTED for
+    // it. A payment the gateway has already confirmed is still recorded by the callback (the money is received).
+    if (order.referralPanel?.clientType === 'POSTPAID') {
+      throw new CreditPanelPaymentBlockedException(order.id, 'online');
     }
   }
 

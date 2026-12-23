@@ -122,25 +122,28 @@ export class UpdateOrderDto {
   @IsDateString()
   appointmentAt?: string;
 
+  // Referral fields: omitted = leave unchanged, a UUID = set it, `null` = CLEAR it
+  // (the Update Order screen sends `null` when the user removes a referral;
+  // `@IsOptional` lets `null` through validation, and Prisma writes NULL).
   @IsOptional()
   @IsUUID()
-  referredByDoctorId?: string;
+  referredByDoctorId?: string | null;
 
   @IsOptional()
   @IsUUID()
-  referralPanelId?: string;
+  referralPanelId?: string | null;
 
   @IsOptional()
   @IsEnum(B2bClientType)
-  b2bClient?: B2bClientType;
+  b2bClient?: B2bClientType | null;
 
   @IsOptional()
   @IsUUID()
-  internalReferralId?: string;
+  internalReferralId?: string | null;
 
   @IsOptional()
   @IsUUID()
-  externalReferralId?: string;
+  externalReferralId?: string | null;
 
   /** Pricing lists resolved for this order (§B5); items snapshot their listPrice. */
   @IsOptional()
@@ -150,6 +153,15 @@ export class UpdateOrderDto {
   @IsOptional()
   @IsUUID()
   branchLabPanelListId?: string;
+
+  /**
+   * The Patient Category the lists were resolved with (omitted = unchanged, a UUID =
+   * set it, `null` = none). Stored so a later "Sync price" re-resolves the lists with
+   * the same category the order was priced with.
+   */
+  @IsOptional()
+  @IsUUID()
+  ptCategoryId?: string | null;
 
   @IsOptional()
   @IsArray()

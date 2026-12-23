@@ -5,15 +5,12 @@ import {
   markAwaitedResults,
   parseVersionSnapshot,
   provisionalAllowedFor,
-  provisionalBlockMarking,
-  provisionalMarkingRows,
   provisionalStatusLine,
   reportPreparedAt,
   resolveEntrySwitch,
   supersedesRow,
   supersedesText,
   withoutSignatures,
-  wrapProvisionalBlock,
 } from './provisional-version.util';
 
 const MARK = {
@@ -123,36 +120,6 @@ describe('provisional marking', () => {
       'PROVISIONAL — Update #2 · Released 05 Dec 2026 10:30 by Dr A Kumar',
     );
   });
-
-  it('puts the red box, "Next update expected" and the note first', () => {
-    const rows = provisionalMarkingRows(MARK);
-    expect(rows.map((r) => r.parameter_name)).toEqual([
-      'PROVISIONAL, NOT FINAL',
-      'Next update expected',
-      'Provisional note',
-    ]);
-    expect(String(rows[0]?.observed1)).toContain('Update #2');
-    expect(String(rows[0]?.observed1)).toContain('border:2px solid');
-    expect(rows[2]?.observed1).toBe('Culture still growing');
-  });
-
-  it('leaves out "Next update expected" when none was given', () => {
-    const rows = provisionalMarkingRows({ ...MARK, nextUpdateText: '  ' });
-    expect(rows.map((r) => r.parameter_name)).toEqual([
-      'PROVISIONAL, NOT FINAL',
-      'Provisional note',
-    ]);
-  });
-
-  it('escapes the user-typed text', () => {
-    const rows = provisionalMarkingRows({
-      ...MARK,
-      note: '<script>x</script>',
-      releasedByName: '<b>Dr</b>',
-    });
-    expect(JSON.stringify(rows)).not.toContain('<script>');
-    expect(String(rows[0]?.observed1)).not.toContain('<b>Dr</b>');
-  });
 });
 
 describe('supersedes line on a final report', () => {
@@ -261,131 +228,6 @@ describe('resolveEntrySwitch', () => {
   it('no entry stays no entry', () => {
     expect(resolveEntrySwitch(null, master)).toBeNull();
     expect(resolveEntrySwitch(undefined, master)).toBeNull();
-  });
-});
-
-describe('wrapProvisionalBlock', () => {
-  const BLOCK = '<div class="report">LFT rows</div>';
-
-  it('puts the banner in a table header and the disclaimer in a table footer, so both repeat on every page of the block', () => {
-    const html = wrapProvisionalBlock(BLOCK);
-    expect(html).toMatch(/<thead>.*PROVISIONAL REPORT — NOT FINAL.*<\/thead>/s);
-    expect(html).toMatch(/<tfoot>.*This is a provisional report.*<\/tfoot>/s);
-    expect(html).toContain(BLOCK);
-    // the block itself sits in the body between them
-    expect(html.indexOf('</thead>')).toBeLessThan(html.indexOf(BLOCK));
-    expect(html.indexOf(BLOCK)).toBeLessThan(html.indexOf('<tfoot>'));
-  });
-
-  it('draws the PROVISIONAL watermark as a tiled background of the block', () => {
-    const html = wrapProvisionalBlock(BLOCK);
-    expect(html).toContain('repeat-y');
-    expect(html).toContain('print-color-adjust:exact');
-    // the SVG is URL-encoded inside the style, so its "PROVISIONAL</text>" appears encoded
-    expect(html).toContain('PROVISIONAL%3C%2Ftext%3E');
-  });
-
-  it('sets its own font size, because the cell around a test block can have font size 0', () => {
-    const html = wrapProvisionalBlock(BLOCK);
-    expect(html).toContain('font-size:9pt');
-    expect(html).toContain('font-size:8pt');
-  });
-
-  it('leaves an empty block alone', () => {
-    expect(wrapProvisionalBlock('')).toBe('');
-    expect(wrapProvisionalBlock('  ')).toBe('  ');
-  });
-
-  it('can leave out the banner or the disclaimer, and keeps the watermark either way', () => {
-    const noBanner = wrapProvisionalBlock(BLOCK, {
-      banner: false,
-      disclaimer: true,
-    });
-    expect(noBanner).not.toContain('<thead>');
-    expect(noBanner).not.toContain('PROVISIONAL REPORT');
-    expect(noBanner).toContain('This is a provisional report');
-    expect(noBanner).toContain('repeat-y');
-    const noDisclaimer = wrapProvisionalBlock(BLOCK, {
-      banner: true,
-      disclaimer: false,
-    });
-    expect(noDisclaimer).toContain('PROVISIONAL REPORT');
-    expect(noDisclaimer).not.toContain('<tfoot>');
-    expect(noDisclaimer).not.toContain('This is a provisional report');
-    expect(noDisclaimer).toContain('repeat-y');
-  });
-});
-
-describe('provisionalBlockMarking', () => {
-  const P = (panelKey = '', printable = true) => ({
-    printable,
-    provisional: true,
-    panelKey,
-  });
-  const F = (panelKey = '', printable = true) => ({
-    printable,
-    provisional: false,
-    panelKey,
-  });
-  const BOTH = { banner: true, disclaimer: true };
-
-  it('a standalone provisional test carries both marks', () => {
-    expect(provisionalBlockMarking([P()])).toEqual([BOTH]);
-    expect(provisionalBlockMarking([F(), P(), F()])[1]).toEqual(BOTH);
-  });
-
-  it('two provisional members of one panel: banner on the first, disclaimer on the last', () => {
-    const m = provisionalBlockMarking([P('LP|Lipid'), P('LP|Lipid')]);
-    expect(m[0]).toEqual({ banner: true, disclaimer: false });
-    expect(m[1]).toEqual({ banner: false, disclaimer: true });
-  });
-
-  it('three provisional members: the middle one carries neither', () => {
-    const m = provisionalBlockMarking([
-      P('LP|Lipid'),
-      P('LP|Lipid'),
-      P('LP|Lipid'),
-    ]);
-    expect(m[1]).toEqual({ banner: false, disclaimer: false });
-  });
-
-  it('provisional then final in one panel: the provisional block keeps both marks', () => {
-    const m = provisionalBlockMarking([P('LP|Lipid'), F('LP|Lipid')]);
-    expect(m[0]).toEqual(BOTH);
-  });
-
-  it('provisional members of different panels each carry both marks', () => {
-    const m = provisionalBlockMarking([P('A|Panel A'), P('B|Panel B')]);
-    expect(m).toEqual([BOTH, BOTH]);
-  });
-
-  it('final, provisional, final in one panel: the provisional block keeps both marks', () => {
-    const m = provisionalBlockMarking([
-      F('LP|Lipid'),
-      P('LP|Lipid'),
-      F('LP|Lipid'),
-    ]);
-    expect(m[1]).toEqual(BOTH);
-  });
-
-  it('a report the template does not print does not break the neighbours (it is skipped, like the template does)', () => {
-    const m = provisionalBlockMarking([
-      P('LP|Lipid'),
-      P('LP|Lipid', false),
-      P('LP|Lipid'),
-    ]);
-    expect(m[0]).toEqual({ banner: true, disclaimer: false });
-    expect(m[2]).toEqual({ banner: false, disclaimer: true });
-  });
-
-  it('a printed test between two members splits them into two groups', () => {
-    const m = provisionalBlockMarking([P('LP|Lipid'), F(), P('LP|Lipid')]);
-    expect(m[0]).toEqual(BOTH);
-    expect(m[2]).toEqual(BOTH);
-  });
-
-  it('a provisional test that is not in a panel never shares marks, even next to another one', () => {
-    expect(provisionalBlockMarking([P(), P()])).toEqual([BOTH, BOTH]);
   });
 });
 

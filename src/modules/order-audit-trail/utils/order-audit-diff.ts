@@ -967,6 +967,7 @@ const EVENT_VERB: Record<OrderAuditEvent, string> = {
   PAYMENT_DELETED: 'Deleted a payment on order',
   COLLECTION_RESCHEDULED: 'Rescheduled the sample collection of order',
   PATIENT_UPDATED: 'Updated the patient details on order',
+  PRICES_SYNCED: 'Synced prices on order',
 };
 
 /** Most field names listed in a description before "+N more". */

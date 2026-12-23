@@ -50,7 +50,33 @@ docs {
     `COMPLETED` | `CANCELLED` | `RESCHEDULED`.
   - `notes` — optional (≤500 chars); stored on this history entry.
 
-  Transitions are not server-restricted this phase (any target status is
-  accepted). 404 `APPOINTMENT_NOT_FOUND` if the appointment is
+  Transitions are not server-restricted, with ONE exception: `CHECKED_IN` is
+  accepted only when the appointment is already `CHECKED_IN`, `IN_PROGRESS` or
+  `COMPLETED` (this is what the Revert button sends, In Progress back to
+  Checked-In). From `NEW`, `CONFIRMED`, `RESCHEDULED` or `CANCELLED` it is refused
+  with 409 `APPOINTMENT_USE_CHECKIN_SCREEN` ("Use Check-In on the Appointments
+  screen"), because a real check-in runs the payment checks and creates the lab
+  samples, which only the Check-In action (an order update with `checkIn`) does.
+  ## Cancelling (`status: CANCELLED`)
+
+  This route cancels only the appointment: the order stays and any money on it
+  stays with no refund (and a cancelled appointment drops out of Outstanding). So
+  a cancel is refused, changing nothing, when the appointment's order:
+
+  - is on an active invoice: 409 `APPOINTMENT_CANCEL_INVOICED` ("This appointment
+    is on an invoice. Cancel the invoice first (revert any receipt in Finance),
+    then cancel the appointment."). Checked first.
+  - still holds money (paid, less the cancellation charge, less refunds and refund
+    charges, is above 0): 409 `APPOINTMENT_CANCEL_HOLDS_MONEY` ("This appointment
+    holds a payment. Cancel it from Billings so the refund is handled."). Billings
+    -> Cancel Order (`PATCH /orders/:id/cancel`) cancels the order AND the
+    appointment together and books the refund.
+
+  The check runs inside the transaction after the order row is locked, so a payment
+  or invoice committed a moment earlier is always seen. It does not apply to a
+  repeat cancel of an already cancelled appointment, to an order that is already
+  CANCELLED, or to any other target status.
+
+  404 `APPOINTMENT_NOT_FOUND` if the appointment is
   missing / soft-deleted / other-tenant.
 }

@@ -27,7 +27,13 @@ function build(opts: { invoiced: boolean }) {
         key in target ? (target[key] as unknown) : new Prisma.Decimal(0),
     },
   );
-  const tx = { paymentDetails: { update: jest.fn().mockResolvedValue(row) } };
+  // the in-transaction re-check locks the order row and looks the invoice link up through the same `tx`
+  const tx = {
+    paymentDetails: { update: jest.fn().mockResolvedValue(row) },
+    $queryRaw: jest.fn().mockResolvedValue([]),
+    invoiceSourceOrder,
+    order: { findFirst: jest.fn().mockResolvedValue({ referralPanel: null }) },
+  };
   const prisma = {
     invoiceSourceOrder,
     withTenant,

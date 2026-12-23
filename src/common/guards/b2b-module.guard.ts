@@ -9,6 +9,7 @@ import {
   B2B_ROLE_KEY,
   isB2bAllowedLabReportRequest,
   isB2bAllowedPath,
+  isB2bAllowedPaymentRequest,
 } from './b2b.constants';
 
 /** Strip the global `/api/v1` prefix (if present) so allow-list prefixes match. */
@@ -47,6 +48,12 @@ export class B2bModuleGuard implements CanActivate {
     if (!isB2bAllowedLabReportRequest(req.method, path)) {
       throw new ForbiddenException(
         'This action is not available for referral-panel users.',
+      );
+    }
+    // The panel may view the payments of its orders but never record or change one.
+    if (!isB2bAllowedPaymentRequest(req.method, path)) {
+      throw new ForbiddenException(
+        'Recording or changing a payment is not available for referral-panel users.',
       );
     }
     return true;

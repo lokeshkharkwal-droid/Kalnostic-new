@@ -12,6 +12,7 @@ import {
   LabReportVersionEndState,
   MessagingChannel,
   OrderStatus,
+  ParameterType,
   PersonMappingType,
   Prisma,
   RecipientType,
@@ -155,6 +156,7 @@ import {
   LabReportPrintItemRemovedException,
   LabReportPrintNotApprovedForPanelException,
   LabReportSampleMissingException,
+  LabReportGroupNotCheckedException,
   LabReportGroupNotFoundException,
   LabReportGroupRenamedException,
   LabReportNoValueInPrintedGroupException,
@@ -276,6 +278,7 @@ import {
   normaliseGroupNames,
   selectPrintedGroups,
   staleGroupSelections,
+  valueChangesInUncheckedGroups,
 } from './utils/group-selection.util';
 import {
   buildVersionSnapshot,
@@ -286,13 +289,9 @@ import {
   resolveEntrySwitch,
   type ProvisionalEntrySource,
   withoutSignatures,
-  provisionalMarkingRows,
   provisionalStatusLine,
   supersedesRow,
-  provisionalBlockMarking,
   supersedesText,
-  type ProvisionalBlockMarking,
-  wrapProvisionalBlock,
 } from './utils/provisional-version.util';
 import {
   PRINTABLE_REPORT_STATUSES,
@@ -5167,6 +5166,8 @@ export class LabReportService {
       // the list is omitted (an older client) or has not changed.
       let groupTickLine: string | null = null;
       let ticksNow: string[] = fresh?.unprintedGroups ?? [];
+      // The groups that were unchecked when this save began (the Check box lock looks at these, see below).
+      const ticksBefore: string[] = [...ticksNow];
       if (
         dto.unprintedGroups !== undefined ||
         dto.untickGroups !== undefined ||
@@ -5240,6 +5241,37 @@ export class LabReportService {
         .map((p) => p.value.resultParamId);
       if (staleParamIds.length > 0) {
         throw new LabReportValueChangedException(id, staleParamIds);
+      }
+
+      // The Check box (change of 2026-12-21): an unchecked group is locked, so a save that would change one of its values is
+      // refused before anything is written (the whole save is rolled back). Only a group that was unchecked BEFORE this save, stays
+      // unchecked, and is not checked by this save itself is locked: checking a group and editing it in one Save works, so does
+      // typing in a group and unchecking it in the same Save (the typed values are kept, locked and not printed), and so does
+      // "checked, edited, unchecked again" sent as both `tickGroups` and `untickGroups` (a screen that unlocked the group to edit
+      // it and locked it again before saving). A screen that merely went stale sends no check, so its edit is still refused.
+      // A value an analyzer sent is not a save and is kept.
+      const checkedBySave = new Set(normaliseGroupNames(dto.tickGroups));
+      const stillUnchecked = ticksBefore.filter(
+        (g) =>
+          !checkedBySave.has(groupKey(g)) &&
+          ticksNow.some((n) => groupKey(n) === groupKey(g)),
+      );
+      const lockedGroups = valueChangesInUncheckedGroups(
+        dto.values,
+        new Map(storedValues.map((s) => [s.resultParamId, s])),
+        new Map(
+          resultParams.map((p) => [
+            p.id,
+            {
+              groupName: p.groupName,
+              calculated: p.parameterType === ParameterType.CALCULATED,
+            },
+          ]),
+        ),
+        stillUnchecked,
+      );
+      if (lockedGroups.length > 0) {
+        throw new LabReportGroupNotCheckedException(id, lockedGroups);
       }
 
       for (const { value, stored, mode } of plan) {
@@ -5620,11 +5652,15 @@ export class LabReportService {
       await this.lockReportForWrite(tx, tenantId, id);
       const fresh = await tx.labReport.findFirst({
         where: { id, tenantId, deletedAt: null },
-        select: { status: true },
+        select: { status: true, unprintedGroups: true },
       });
       const statusNow = fresh?.status ?? report.status;
       if (!this.resultsEditableIn(statusNow, false)) {
         throw new LabReportResultsNotEditableException(id, statusNow);
+      }
+      // An unchecked group is locked (the Check box, change of 2026-12-21): it is cleared only after it is checked again.
+      if ((fresh?.unprintedGroups ?? []).some((g) => groupKey(g) === group)) {
+        throw new LabReportGroupNotCheckedException(id, [group]);
       }
       const now = new Date();
       const ids = params.map((p) => p.id);
@@ -6734,6 +6770,8 @@ export class LabReportService {
         // present and empty otherwise, so the plain tag never prints as literal text on a final report and
         // `{{#if is_provisional}}` stays false.
         is_provisional: '',
+        // `{provisional_released_at}`: when the provisional copy being printed was released; empty on a final report.
+        provisional_released_at: '',
         useful_for: section('useful_for', report.contentSections.usefulFor),
         interpretation: section(
           'interpretation',
@@ -6843,9 +6881,11 @@ export class LabReportService {
   /**
    * CR-04: shape a report's print context around its Provisional versions.
    *  - A report with a live released version (or a history reprint of a chosen one) prints THAT
-   *    version, never the working copy: the stored header and content text, the stored result rows,
-   *    with the provisional marking rows in front (status line in a red box, "Next update expected",
-   *    the note). Files attached to the working copy are left out, they are not part of a version.
+   *    version, never the working copy: the stored header and content text and the stored result rows.
+   *    The backend adds no provisional look (banner, watermark, disclaimer, marking rows): the template
+   *    shows it from the tags `{is_provisional}`, `{provisional_released_at}`, `{provisional_status_line}`,
+   *    `{provisional_update_no}`, `{provisional_note}` and `{provisional_next_update}`. Files attached to
+   *    the working copy are left out, they are not part of a version.
    *  - A final report that replaced provisional versions gets the line "This final report supersedes
    *    provisional report(s) issued on ...".
    * Anything else is returned unchanged.
@@ -6912,6 +6952,7 @@ export class LabReportService {
             report_status: LabReportStatus.PROVISIONAL,
             report_status_label: reportStatusLabel(LabReportStatus.PROVISIONAL),
             is_provisional: 'Yes',
+            provisional_released_at: fmt(version.releasedAt),
           },
           sections: {
             ...context.sections,
@@ -6933,10 +6974,12 @@ export class LabReportService {
           ...snap.variables,
           report_status: LabReportStatus.PROVISIONAL,
           report_status_label: reportStatusLabel(LabReportStatus.PROVISIONAL),
-          // `provisional_banner` asks the PDF for the page-wide red banner, watermark and disclaimer
-          // (only used when the whole document is provisional, see `provisionalBannerFor`).
+          // The backend adds no provisional mark of its own (no banner, watermark, disclaimer or extra rows): the
+          // template shows them from these tags (change of 2026-12-21).
           is_provisional: 'Yes',
-          provisional_banner: 'Yes',
+          // When the version being printed was released, in the branch's date and time format (always the
+          // release time, also after Update Results corrected the version).
+          provisional_released_at: mark.releasedAtText,
           provisional_update_no: String(version.versionNo),
           provisional_status_line: provisionalStatusLine(mark),
           provisional_note: version.note,
@@ -6946,7 +6989,7 @@ export class LabReportService {
         },
         sections: {
           ...context.sections,
-          results: [...provisionalMarkingRows(mark), ...snap.results],
+          results: snap.results,
         },
       };
     }
@@ -7046,9 +7089,6 @@ export class LabReportService {
       tenantId,
       context,
       this.buildTestLatteContext(context),
-      undefined,
-      // a single provisional report is a document with no final test: page-wide banner + watermark
-      toText(context.variables?.provisional_banner) === 'Yes',
     );
   }
 
@@ -7217,11 +7257,6 @@ export class LabReportService {
   ): Promise<{
     latteContext: Record<string, unknown>;
     flatContext: GeneratePdfDto;
-    /**
-     * The document has a provisional test and no final one: a flat all-reports template (which cannot mark one
-     * test's block) gets the page-wide banner, watermark and disclaimer (CR-04, B8).
-     */
-    markWholeDocument: boolean;
   }> {
     const activeBranchId = this.requireBranch(branchId);
     // The order-owner branch prints every report on the order (any branch);
@@ -7399,8 +7434,7 @@ export class LabReportService {
         ),
       ),
     );
-    // "Reported On" per report and which reports the all-reports template will print (it skips a test
-    // without that date). Needed up front to know which provisional blocks share a panel page.
+    // "Reported On" per report (the all-reports template skips a test without that date).
     const preparedOnById = reportRows.map((r) =>
       reportPreparedAt({
         approvedAt: r.approvedAt,
@@ -7408,19 +7442,6 @@ export class LabReportService {
         liveVersionReleasedAt: r.lastReleasedVersionId
           ? liveVersionReleasedAt.get(r.lastReleasedVersionId)
           : null,
-      }),
-    );
-    const blockMarking = provisionalBlockMarking(
-      reportRows.map((r, idx) => {
-        const v = contexts[idx]?.variables;
-        const isPanel = toText(v?.is_lab_panel) !== '';
-        return {
-          printable: !!preparedOnById[idx],
-          provisional: toText(v?.provisional_banner) === 'Yes',
-          panelKey: isPanel
-            ? `${toText(v?.lab_panel_code)}|${toText(v?.lab_panel_name)}`
-            : '',
-        };
       }),
     );
     const reports = await Promise.all(
@@ -7434,13 +7455,16 @@ export class LabReportService {
             tenantId,
             r.branchId ?? branchId,
             c,
-            blockMarking[idx],
           ),
           // This test is printed as a Provisional copy (`{if $report->is_provisional}`), and its status
           // (`$report->report_status`, e.g. PROVISIONAL / APPROVED), so a template can group or style by it.
-          is_provisional: toText(c?.variables?.provisional_banner) === 'Yes',
+          is_provisional: toText(c?.variables?.is_provisional) !== '',
           report_status: toText(c?.variables?.report_status),
           report_status_label: toText(c?.variables?.report_status_label),
+          // When this provisional copy was released (`$report->provisional_released_at`); empty on a final test.
+          provisional_released_at: toText(
+            c?.variables?.provisional_released_at,
+          ),
           // Does this test belong to a lab panel (`$report->is_lab_panel`, a real
           // boolean for `{if}`), and which one.
           is_lab_panel: toText(c?.variables?.is_lab_panel) !== '',
@@ -7494,8 +7518,9 @@ export class LabReportService {
         lab_panel_name: '',
         lab_panel_code: '',
         // Test-scoped as well: the first report being provisional says nothing about the order. Use
-        // `{is_provisional}` / `{report_status}` inside `{{#each reports}}`.
+        // `{is_provisional}` / `{report_status}` / `{provisional_released_at}` inside `{{#each reports}}`.
         is_provisional: '',
+        provisional_released_at: '',
       },
       images: firstCtx?.images ?? {},
       sections: {
@@ -7511,6 +7536,7 @@ export class LabReportService {
             report_status_label: toText(v.report_status_label),
             // "Yes" when this test prints as a provisional copy, else empty (`{{#if is_provisional}}`).
             is_provisional: rep.is_provisional ? 'Yes' : '',
+            provisional_released_at: rep.provisional_released_at,
             sample_collected_date: rep.sample_collected_date,
             sample_received_date: rep.sample_received_date,
             report_prepared_on: rep.report_prepared_on,
@@ -7554,18 +7580,6 @@ export class LabReportService {
         ...allReportsLatteRootAliases(headerFields),
       },
       flatContext,
-      // Page-wide marking for a template that cannot mark one test's block (a flat all-reports template):
-      // only when the document has a provisional test and no final (approved or published) test. A Latte
-      // all-reports template marks each provisional test's own block instead (see `buildReportBodyHtml`).
-      markWholeDocument:
-        contexts.some(
-          (c) => toText(c?.variables?.provisional_banner) === 'Yes',
-        ) &&
-        !reportRows.some(
-          (r) =>
-            r.status === LabReportStatus.APPROVED ||
-            r.status === LabReportStatus.PUBLISHED,
-        ),
     };
   }
 
@@ -7591,15 +7605,7 @@ export class LabReportService {
     tenantId: string,
     branchId: string | null,
     context: GeneratePdfDto | undefined,
-    marking?: ProvisionalBlockMarking,
   ): Promise<string> {
-    // CR-04: a provisional test carries its own banner, watermark and disclaimer INSIDE its block, so the
-    // other tests of the same document (final, not ready) print exactly as they always do. `marking`
-    // drops the banner or the disclaimer where neighbouring provisional members of one panel share them.
-    const mark = (html: string): string =>
-      toText(context?.variables?.provisional_banner) === 'Yes'
-        ? wrapProvisionalBlock(html, marking)
-        : html;
     try {
       const templateId = await this.resolvePrintTemplateId(
         tenantId,
@@ -7611,16 +7617,14 @@ export class LabReportService {
       // the template body's syntax (flat vs Latte). A Latte body keeps its
       // ezHealthTrack conditionals (hide-empty-sections, method-column reflow,
       // per-group sub-headers) working against the `$tests`/`$test` shape.
-      return mark(
-        await this.pdfReportTemplateService.renderReportBodyFragment(
-          templateId,
-          tenantId,
-          context ?? {},
-          this.buildTestLatteContext(context),
-        ),
+      return await this.pdfReportTemplateService.renderReportBodyFragment(
+        templateId,
+        tenantId,
+        context ?? {},
+        this.buildTestLatteContext(context),
       );
     } catch {
-      return mark(this.buildTestBodyHtml(context));
+      return this.buildTestBodyHtml(context);
     }
   }
 
@@ -7673,6 +7677,8 @@ export class LabReportService {
       report_status: toText(v.report_status),
       report_status_label: toText(v.report_status_label),
       is_provisional: toText(v.is_provisional) !== '',
+      // When this provisional copy was released (`{$test->provisional_released_at}`); empty on a final report.
+      provisional_released_at: toText(v.provisional_released_at),
       // A real boolean so `{if $test->is_lab_panel}` branches; name/code are text.
       is_lab_panel: toText(v.is_lab_panel) !== '',
       lab_panel_name: toText(v.lab_panel_name),
@@ -7825,15 +7831,14 @@ export class LabReportService {
         tenantId,
       );
       if (type === 'lab_all_report' || type === 'patient_lab_all_report') {
-        const { latteContext, flatContext, markWholeDocument } =
-          await this.buildAllReportsContext(
-            orderId,
-            tenantId,
-            branchId,
-            orderItemIds,
-            scope,
-            publishedOnly,
-          );
+        const { latteContext, flatContext } = await this.buildAllReportsContext(
+          orderId,
+          tenantId,
+          branchId,
+          orderItemIds,
+          scope,
+          publishedOnly,
+        );
         // `generateLattePdf` picks the engine by the template body's syntax: a
         // Latte all-report template (`{foreach $report_tests->tests}`) uses
         // `latteContext`; a flat one (`{{#each reports}}`/`{tag}`) falls back to
@@ -7843,7 +7848,6 @@ export class LabReportService {
           tenantId,
           latteContext,
           flatContext,
-          markWholeDocument,
         );
       }
     }

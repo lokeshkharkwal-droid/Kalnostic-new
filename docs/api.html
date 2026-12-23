@@ -3350,7 +3350,11 @@ accession state machine — guarded, never destructive) and the linked appointme
   <p>Advance status (validated against the collection state machine — <code>422 ILLEGAL_COLLECTION_TRANSITION</code>).
   Appends a history row and cascades: <code>SAMPLE_COLLECTED</code> collects the order items + accession samples,
   <code>ACCEPTED_BY_LAB</code> accepts them, and CONFIRMED/COMPLETED/CANCELLED drive the linked appointment
-  (CANCELLED also releases the phlebotomist slot).</p>
+  (CANCELLED also releases the phlebotomist slot). A <code>CANCELLED</code> on a visit whose appointment's order is on an
+  active invoice (<code>409 APPOINTMENT_CANCEL_INVOICED</code>) or still holds money
+  (<code>409 APPOINTMENT_CANCEL_HOLDS_MONEY</code>) is refused with nothing changed: cancel it from Billings
+  (<code>PATCH /api/v1/orders/:id/cancel</code>), which books the refund. The same rule applies to
+  <code>PATCH /api/v1/appointments/:id/status</code> with <code>CANCELLED</code>.</p>
   <pre>{ "status": "SAMPLE_COLLECTED", "notes": "...", "gpsLocation": "12.97,77.59", "sampleCondition": "Good" }</pre>
 </div>
 <div class="ep" id="phleb-collections-reschedule">
@@ -3548,7 +3552,10 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <p><b>Group tick box</b> (CR-04 v4.0). <code>unprintedGroups</code> (optional list of group names) is the whole choice of the groups the technician <i>unticked</i>: they
   keep their values but are left off every printed copy, provisional and final; a ticked group with no value prints nothing either; a parameter with no group always prints.
   <code>untickGroups</code> / <code>tickGroups</code> (optional lists of names, same limits) are the groups this screen unticked / ticked again since it loaded: they are applied to the choice stored at the moment of the save, under the report lock, so a colleague's change is not reverted (the web screen sends only these; <code>unprintedGroups</code> still replaces the whole choice for older clients). An empty list ticks every group again; omitted = unchanged; at most 200 names of at most 255 characters; a value that is not a list is <span class="pill">400</span> and changes nothing. The report returns <code>unprintedGroups</code> and <code>staleUnprintedGroups</code> (the unticked names that match no group of the test any more because the group was renamed or removed in Master Data: they hide nothing, so Submit, Validate and Update Results refuse with <span class="pill">409 LAB_REPORT_STALE_GROUP_SELECTION</span> until they are dropped; Update Results also refuses a reading whose group was renamed since the release: <span class="pill">409 LAB_REPORT_GROUP_RENAMED_SINCE_RELEASE</span>). Save and Submit need a value in a group that prints
-  (a file still counts): <span class="pill">422 LAB_REPORT_NO_VALUE_IN_PRINTED_GROUP</span>. Re-run and return reset the ticks; Edit Report, Reject and Error Reported keep them.</p>
+  (a file still counts): <span class="pill">422 LAB_REPORT_NO_VALUE_IN_PRINTED_GROUP</span>. Re-run and return reset the ticks; Edit Report, Reject and Error Reported keep them.
+  <b>The tick box is the "Check" box (change of 2026-12-21):</b> a ticked (checked) group can be entered and prints; an unticked (unchecked) group is <i>locked</i>: its values are kept, not printed, and cannot be changed until it is checked again.
+  A save that would change a value of a group that was unticked before the save and stays unticked, or Clear Results on an unticked group, is refused with <span class="pill">409 LAB_REPORT_GROUP_NOT_CHECKED</span> and nothing is written. A row sent unchanged is not a change; a calculated value the system works out is not a typed change; checking a group and editing it in one save works, and so does typing in a group and unticking it in the same save.
+  A value an <b>analyzer</b> sends is not a save: it is stored in an unticked group too (kept, not printed), and the screen shows "Analyzer sent N values" on the group.</p>
   <p><b>Stale screen guard.</b> <code>definitionFingerprint</code> (optional, max 64) is the value <code>GET /lab-reports/:id</code>
   returned when the screen loaded: a hash of the test's live parameters (id, parameter code, parameter type, result type, formula,
   decimal places). If the definition changed since, the save is <span class="pill">409 LAB_REPORT_DEFINITION_CHANGED</span> and
@@ -3662,9 +3669,9 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <code>version: { id, versionNo }</code>. Errors: <span class="pill">409 INVALID_LAB_REPORT_TRANSITION</span>,
   <span class="pill">409 PROVISIONAL_RELEASE_CONFLICT</span> (the report was saved or submitted again while the copy was built),
   <span class="pill">422 LAB_REPORT_NOTES_REQUIRED</span>, <span class="pill">422 PROVISIONAL_REPORT_NOT_ALLOWED</span>, <span class="pill">403 REFERRAL_PANEL_ACCESS_DENIED</span> (a B2B Referring Panel session is always refused). The release permission defaults to ON only for roles whose baseline already holds it and that hold "Access to result done" (a report is released from Result Done only, so "Access to validation pending" does not matter).</p>
-  <p><b>What happens next.</b> Registration and B2B print only the last released version (marked: red "PROVISIONAL, NOT FINAL" box with
-  the status line, "Next update expected", the note; page-wide banner, watermark and disclaimer when the document has no final test), never
-  the working copy; patients never see it (the public and patient-portal pages show Provisional as Result Done / not published). Edit Report
+  <p><b>What happens next.</b> Registration and B2B print only the last released version, never
+  the working copy. <b>The backend adds no provisional look of its own</b> (no banner, watermark, disclaimer or extra rows; changed 2026-12-21): the print
+  template shows it from the tags below, so a template that does not use them prints a provisional copy like a final one; patients never see it (the public and patient-portal pages show Provisional as Result Done / not published). Edit Report
   sends it back to Saved but keeps the released copy live. Approve (from Result Done or Provisional) marks the live copy
   <code>SUPERSEDED_BY_FINAL</code> and the final print says "This final report supersedes provisional report(s) issued on …". Reject
   (Validation Pending or Provisional) marks it <code>REJECTED</code>; Re-Run marks it <code>WITHDRAWN_RERUN</code>. A live released copy
@@ -3673,9 +3680,12 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   <code>VALIDATION_PENDING</code>, <code>RESULT_DONE</code>, <code>PROVISIONAL</code>, <code>APPROVED</code>, <code>PUBLISHED</code>, <code>ERROR_REPORTED</code>, <code>RESULT_REJECTED</code>), so a template can compare it.
   <code>{report_status_label}</code> prints the same status in the screen's wording (<code>Pending</code>, <code>Partial Pending</code>, <code>Saved</code>, <code>Validation Pending</code>, <code>Result Done</code>,
   <code>Provisionally Approved</code>, <code>Approved</code>, <code>Published</code>, <code>Error Reported</code>, <code>Result Rejected</code>). <code>{is_provisional}</code> is always present: <code>Yes</code> when the test prints as a provisional copy, empty otherwise
-  (so <code>{{#if is_provisional}}…{{/if}}</code> works and a plain <code>{is_provisional}</code> never prints literally). In a Lab All Reports template use them per test: <code>{report_status}</code>, <code>{report_status_label}</code> and
-  <code>{is_provisional}</code> inside <code>{{#each reports}}</code>, or <code>$report->report_status</code> / <code>$report->report_status_label</code> / <code>$report->is_provisional</code> (Latte); in a single-test Latte template
-  <code>$test->report_status</code> / <code>$test->report_status_label</code> / <code>$test->is_provisional</code> (a real boolean), or the flat tokens.</p>
+  (so <code>{{#if is_provisional}}…{{/if}}</code> works and a plain <code>{is_provisional}</code> never prints literally).
+  <code>{provisional_released_at}</code> is the date and time the printed provisional version was released (in the branch date and time format; always the
+  release time, also after Update Results corrected the version), empty on a final report. A provisional copy also carries <code>{provisional_update_no}</code>,
+  <code>{provisional_status_line}</code>, <code>{provisional_note}</code> and <code>{provisional_next_update}</code>. In a Lab All Reports template use them per test: <code>{report_status}</code>, <code>{report_status_label}</code> and
+  <code>{is_provisional}</code> / <code>{provisional_released_at}</code> inside <code>{{#each reports}}</code>, or <code>$report->report_status</code> / <code>$report->report_status_label</code> / <code>$report->is_provisional</code> / <code>$report->provisional_released_at</code> (Latte); in a single-test Latte template
+  <code>$test->report_status</code> / <code>$test->report_status_label</code> / <code>$test->is_provisional</code> (a real boolean) / <code>$test->provisional_released_at</code>, or the flat tokens (on a single-test template the header band can use them too; in a Lab All Reports template the page header is shared by every test, so the per-test tags belong in the test block).</p>
 </div>
 
 <div class="ep" id="lr-clear-group-results">
@@ -3936,6 +3946,23 @@ screen; the frontend applies it to every tab of that screen. Allowed for B2B ref
   behaviour). An invalid date → <span class="pill">400 VALIDATION_ERROR</span>.</p>
 </div>
 
+<h2 id="order-price-sync">Order Update: Referral Panel change &amp; Sync price <span style="font-size:13px;color:var(--muted)">(Registration &rsaquo; Update Order)</span></h2>
+<p>Changing an order's Referral Panel (<code>PATCH /orders/:id</code>) does <strong>not</strong> re-price it: kept lines stay at their stored
+prices and the order shows <code>priceSyncPending = true</code> ("Prices not synced with the new panel"). Re-pricing is a separate, explicit
+action. Referral fields on <code>PATCH /orders/:id</code> take <code>null</code> to <strong>clear</strong> (omitted = unchanged); send it for <code>referralPanelId</code>,
+<code>referredByDoctorId</code>, <code>internalReferralId</code> or <code>externalReferralId</code> to remove that referral. <code>ptCategoryId</code> is stored on the order so the lists are re-resolved with the
+same Patient Category. A referral change is refused (409 <code>ORDER_REFERRAL_SETTLEMENT_LOCKED</code>) while a payment of the order is in a settlement (not a rejected one) made for that field's party: panel &harr; B2B, referred-by doctor &harr; REFERRED_BY, internal &harr; INTERNAL_REFERRAL_USER, external &harr; EXTERNAL_REFERRAL_USER. The other referral fields stay editable. When a referral field or <code>ptCategoryId</code> changes and the patch sends no <code>branchLabTestListId</code> / <code>branchLabPanelListId</code>, the server resolves and stores the lists of the new context (lists the caller sends win), which keeps <code>priceSyncPending</code> correct. Taking the panel off a placed order (<code>referralPanelId: null</code>) books a <code>previousDuesCleared</code> amount as a payment on the patient's old unpaid orders at the branch, oldest first, once (422 <code>PREVIOUS_DUES_OVERPAYMENT</code> above what is owed, <code>PREVIOUS_DUES_NOT_CLEARED</code> below what the branch requires); no other re-save books it. <code>GET /orders/patient-dues</code> takes an optional <code>excludeOrderId</code> (the order being edited) to leave that order out of the figures.</p>
+<p><strong>Patient dues and payments on panel orders.</strong> <code>GET /orders/patient-dues</code>, the Create Order previous-dues gate and the booking of <code>previousDuesCleared</code> count only the orders the patient is answerable for: an order billed to a referral panel (any type) or on an active invoice is left out and is never paid by cleared dues; money already refunded counts as owed again. An order billed to a Credit (postpaid) panel takes no new ordinary payment (<code>POST /payments</code>, <code>POST /orders</code> / <code>PATCH /orders/:id</code> with new money, starting an online payment): 409 <code>PAYMENT_BLOCKED_CREDIT_PANEL_ORDER</code>; the panel pays through its invoice. The outstanding figure behind the Outstanding report and the amount of a panel invoice adds refunded money back, and so does the stored balance. A referral-panel (B2B) login may only read <code>/payments</code>: POST, PATCH, DELETE and revert are refused with 403 before they reach the service.</p>
+<table>
+  <tr><th>Endpoint</th><th>Auth</th><th>Notes</th></tr>
+  <tr><td>POST /orders/:id/price-sync/preview</td><td>Business JWT, <code>registration:create_order_patient_details__allow_create_order</code></td><td>Dry run, nothing saved. Body (all optional): <code>decisions[] {orderItemId, decision: CONTINUE|DELETE}</code>, <code>clearLineDiscountItemIds[]</code>, <code>clearOrderDiscount</code>. Returns <code>lines[]</code> (<code>REPRICED</code> / <code>UNCHANGED</code> / <code>OFF_LIST</code> / <code>DIRECT</code>, old/new price and discount, <code>canDelete</code>, <code>deleteBlockReason</code> <code>REPORT_APPROVED</code> | <code>RESULT_ENTERED</code> | <code>SAMPLE_ACCEPTED</code>), <code>totals {current, afterSync}</code>, <code>payer</code>, <code>warnings[]</code> (<code>PREPAID_PANEL</code>, <code>PATIENT_PAID_ON_CREDIT_PANEL</code>) and <code>blockers[]</code></td></tr>
+  <tr><td>POST /orders/:id/price-sync</td><td>same</td><td>Applies it in one transaction (order + reports row-locked first): re-prices the lines the new list carries (the line keeps its row, so TAT / template / clinical settings are untouched; <code>rateListId</code>, <code>priceReviewedListId</code>, <code>pricedAt</code>, <code>pricedBy</code> recorded), deletes the chosen tests through the ordinary sample clean-up, recomputes discounts (percentages keep their percentage) and the money snapshot, writes one Order Audit Trail row (<code>PRICES_SYNCED</code>). Optional body field <code>expectedContextKey</code> (the <code>contextKey</code> of the preview on screen): if the order changed since, nothing is saved and the answer is 409 <code>ORDER_PRICE_SYNC_STALE</code>. Every off-list test needs a choice (422 <code>ORDER_PRICE_SYNC_DECISION_REQUIRED</code>); Delete is refused for a result entered, an approved report or an accepted sample (422 <code>ORDER_PRICE_SYNC_DELETE_NOT_ALLOWED</code>). 409 for a draft / quote / cancelled order (<code>ORDER_PRICE_SYNC_NOT_APPLICABLE</code>), an invoiced order (<code>ORDER_ALREADY_INVOICED</code>) or a settled payment. A B2B panel session is refused.</td></tr>
+</table>
+<p>A test is matched to the new list by its Master Data source id (never by name or code), in the target list, the active default variant; the
+lists come from the order's own referral context resolved on the server, never from the request. The new migration
+<code>20261221120000_add_order_price_sync_fields</code> only adds nullable columns (<code>orders.pt_category_id</code>,
+<code>order_items.rate_list_id / price_reviewed_list_id / priced_at / priced_by</code>); old orders are not backfilled.</p>
+
 <h2 id="order-audit-trail">Order Audit Trail <span style="font-size:13px;color:var(--muted)">(Registration › Billings → Actions → Audit Trail)</span></h2>
 <p>Every change to an order is recorded in the shared <code>audit_logs</code> table (no separate audit store):
 one row per action with <code>resource_id</code> = the order id, <code>metadata.trail = 'ORDER'</code> and the
@@ -3945,6 +3972,7 @@ are <strong>kept forever</strong>: the daily <code>AUDIT_RETENTION_DAYS</code> p
 <code>POST /orders</code> (<code>ORDER_CREATED</code>), <code>PATCH /orders/:id</code> from any screen
 (<code>ORDER_UPDATED</code>: referral, order details, lab tests / panels added or removed by <code>OrderItem.id</code>,
 line price / discount / outsource center / panel tests, diagnostics, OPD, radiology, billing rollups),
+<code>POST /orders/:id/price-sync</code> (<code>PRICES_SYNCED</code>: one row, old &rarr; new per field and line, plus one line per Delete / Continue decision; an Apply that changes nothing writes no row),
 <code>PATCH /orders/:id/cancel</code>, <code>POST /orders/:id/refund</code>, <code>POST /orders/:id/notes</code>,
 <code>POST|PATCH|DELETE /payments</code> + <code>POST /payments/:id/revert</code> (module <code>PAYMENT_DETAILS</code>),
 <code>PATCH /phlebotomist-collections/:id/reschedule</code> (module <code>PHLEBOTOMIST</code>) and

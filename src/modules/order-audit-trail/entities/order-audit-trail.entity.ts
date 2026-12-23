@@ -19,7 +19,8 @@ export type OrderAuditEvent =
   | 'PAYMENT_REVERTED'
   | 'PAYMENT_DELETED'
   | 'COLLECTION_RESCHEDULED'
-  | 'PATIENT_UPDATED';
+  | 'PATIENT_UPDATED'
+  | 'PRICES_SYNCED';
 
 /** Part of the order a change belongs to (shown as the "Section" column). */
 export type OrderAuditSection =

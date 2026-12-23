@@ -193,6 +193,15 @@ export class CreateOrderDto {
   @IsUUID()
   branchLabPanelListId?: string;
 
+  /**
+   * The Patient Category the lists above were resolved with (optional). Stored so a
+   * later "Sync price" after a Referral Panel change re-resolves the lists with the
+   * same category the order was created with.
+   */
+  @IsOptional()
+  @IsUUID()
+  ptCategoryId?: string;
+
   /** Selected catalogue entries (branch lab tests / panels / direct entries). */
   @IsOptional()
   @IsArray()

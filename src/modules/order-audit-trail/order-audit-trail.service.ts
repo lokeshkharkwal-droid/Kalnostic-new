@@ -52,6 +52,12 @@ export interface OrderAuditDiffInput extends Omit<
   before: OrderAuditSnapshot | null;
   /** Changes that are not order columns (a payment's mode, a note's text …), listed first. */
   extraChanges?: OrderAuditChange[];
+  /**
+   * Write no row when the diff is empty (nothing on the order changed and there are no extra changes). For an action that can be
+   * repeated with no effect, such as Sync price on an order that is already synced. Ignored when the diff itself failed, so a broken
+   * diff can never drop a real change.
+   */
+  skipIfNoChanges?: boolean;
 }
 
 const DEFAULT_ACTION: Partial<Record<OrderAuditEvent, AuditAction>> = {
@@ -142,18 +148,22 @@ export class OrderAuditTrailService {
     const after = await this.snapshot(tx, input.tenantId, input.orderId);
     if (!after) return;
     let changes: OrderAuditChange[] = input.extraChanges ?? [];
+    let diffFailed = false;
     try {
       changes = sortChanges([
         ...(input.extraChanges ?? []),
         ...diffOrderSnapshots(input.before, after),
       ]);
     } catch (err) {
+      diffFailed = true;
       this.logger.error(
         `Order audit diff failed for order ${input.orderId}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+    if (input.skipIfNoChanges && !diffFailed && changes.length === 0) return;
+    const { skipIfNoChanges: _skip, ...record } = input;
     await this.recordInTx(tx, {
-      ...input,
+      ...record,
       orderCode: after.orderCode,
       changes,
     });
