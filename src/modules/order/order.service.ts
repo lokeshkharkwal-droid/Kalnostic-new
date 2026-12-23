@@ -697,7 +697,6 @@ export class OrderService {
     private readonly prisma: PrismaService,
     private readonly appointmentService: AppointmentService,
     private readonly orderSamples: OrderSampleService,
-    private readonly radiologyStudies: RadiologyStudyService,
     private readonly barcodeService: BarcodeService,
     private readonly slotReservation: SlotReservationService,
     private readonly homeVisitCollections: PhlebotomistCollectionService,
@@ -723,6 +722,11 @@ export class OrderService {
     // Resolves the pricing lists of an order's referral context. Optional for the same
     // reason: positional unit specs omit it, and then no list is resolved on update.
     private readonly referralLists?: ReferralListAssignmentService,
+    // Radiology study generation (combined / radiology orders). Optional and placed
+    // at the end so the many existing order unit specs keep their positional
+    // constructor alignment; the real app always injects it (global provider), so
+    // study generation runs in production and is simply skipped when absent (specs).
+    private readonly radiologyStudies?: RadiologyStudyService,
     // Business RBAC permission checks (new radiology flow). Optional for the same
     // positional-spec reason; when absent (unit specs) the permission assertions
     // are simply skipped — the real app always injects it (global provider).
@@ -1515,7 +1519,7 @@ export class OrderService {
           (dto.status === OrderStatus.ORDER ||
             dto.status === OrderStatus.APPOINTMENT)
         ) {
-          await this.radiologyStudies.generateStudiesForOrderInTx(
+          await this.radiologyStudies?.generateStudiesForOrderInTx(
             tx,
             tenantId,
             branchId,
@@ -2111,7 +2115,7 @@ export class OrderService {
         );
       }
       if (!isDiag && isFinalized) {
-        await this.radiologyStudies.generateStudiesForOrderInTx(
+        await this.radiologyStudies?.generateStudiesForOrderInTx(
           tx,
           tenantId,
           branchId,
@@ -10401,13 +10405,13 @@ export class OrderService {
           itemDiff &&
           itemDiff.removeIds.length > 0
         ) {
-          await this.radiologyStudies.tombstoneStudiesForRemovedItemsInTx(
+          await this.radiologyStudies?.tombstoneStudiesForRemovedItemsInTx(
             tx,
             tenantId,
             itemDiff.removeIds,
           );
         }
-        await this.radiologyStudies.generateStudiesForOrderInTx(
+        await this.radiologyStudies?.generateStudiesForOrderInTx(
           tx,
           tenantId,
           branchId,
