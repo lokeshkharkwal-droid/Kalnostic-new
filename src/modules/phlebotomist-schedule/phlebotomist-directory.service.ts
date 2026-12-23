@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import {
   AppointmentStatus,
+  CollectionStatus,
   OrderStatus,
   Prisma,
   StaffStatus,
@@ -260,8 +261,13 @@ export class PhlebotomistDirectoryService {
    * Counts **all committed home-visit orders** — both `APPOINTMENT` (scheduled)
    * and `ORDER` (immediate) — for the phlebotomist, excluding uncommitted
    * (`DRAFT`/`QUOTE`) and `CANCELLED` orders. `OrderService.cancel()` sets
-   * `order.status = CANCELLED` (and cancels any linked appointment) together, so
-   * the order-status filter alone drops cancelled bookings.
+   * `order.status = CANCELLED` (and cancels any linked appointment) together.
+   * A booking can also be cancelled on its own — the appointment
+   * (`PATCH /appointments/:id/status`) or the home-visit collection
+   * (`PATCH /phlebotomist-collections/:id/status`) — which releases the slot's
+   * capacity counter without touching the order, so those are excluded too;
+   * otherwise the calendar would keep showing a freed slot as booked (and, once
+   * re-booked, over capacity).
    */
   async visitTimesInRange(
     tenantId: string,
@@ -280,6 +286,14 @@ export class PhlebotomistDirectoryService {
         order: {
           deletedAt: null,
           status: { in: [OrderStatus.APPOINTMENT, OrderStatus.ORDER] },
+          NOT: [
+            { appointment: { is: { status: AppointmentStatus.CANCELLED } } },
+            {
+              homeVisitCollection: {
+                is: { status: CollectionStatus.CANCELLED },
+              },
+            },
+          ],
         },
         OR: [
           { collectionAt: { gte: start, lt: end } },

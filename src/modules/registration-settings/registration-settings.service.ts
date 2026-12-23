@@ -110,7 +110,7 @@ export class RegistrationSettingsService {
       where: { tenantId_branchId: { tenantId, branchId } },
     });
 
-    const patch = this.applyAppointmentPaymentExclusivity(dto);
+    const patch = this.applyAppointmentPaymentExclusivity(this.sentFields(dto));
     const effective = { ...(existing ?? {}), ...patch };
     this.validateThresholdRanges(effective);
     this.validateDiscountModeExclusivity(effective);
@@ -136,7 +136,7 @@ export class RegistrationSettingsService {
       where: { tenantId, branchId: null, deletedAt: null },
     });
 
-    const patch = this.applyAppointmentPaymentExclusivity(dto);
+    const patch = this.applyAppointmentPaymentExclusivity(this.sentFields(dto));
     const effective = { ...(existing ?? {}), ...patch };
     this.validateThresholdRanges(effective);
     this.validateDiscountModeExclusivity(effective);
@@ -221,6 +221,19 @@ export class RegistrationSettingsService {
       select: { Patients_UseBranchAddressForPatient: true },
     });
     return row?.Patients_UseBranchAddressForPatient ?? false;
+  }
+
+  /**
+   * Only the settings the caller sent. A validated DTO instance also carries every
+   * other setting as `undefined`; spread over the saved row those would hide the saved
+   * values, and a partial save would skip the min/max and discount-mode checks.
+   */
+  private sentFields(
+    dto: SaveRegistrationSettingsDto,
+  ): SaveRegistrationSettingsDto {
+    return Object.fromEntries(
+      Object.entries(dto).filter(([, value]) => value !== undefined),
+    );
   }
 
   /**

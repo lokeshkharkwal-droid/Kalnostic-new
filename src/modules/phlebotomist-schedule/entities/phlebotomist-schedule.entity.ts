@@ -3,12 +3,13 @@ import { PhleboServiceType, Prisma } from '@prisma/client';
 /**
  * Relations eager-loaded when fetching a schedule's full config (used to hydrate
  * the Configure form). Only active child rows are included, deterministically
- * ordered. Zones include their `ServiceZone` for name/label rendering.
+ * ordered. Zones include their `ServiceZone` for name/label rendering; links to
+ * a soft-deleted zone are left out (the form could neither show nor save one).
  */
 export const PHLEBOTOMIST_SCHEDULE_DETAIL_INCLUDE = {
   days: { where: { deletedAt: null }, orderBy: { dayOfWeek: 'asc' } },
   zones: {
-    where: { deletedAt: null },
+    where: { deletedAt: null, zone: { deletedAt: null } },
     include: { zone: true },
   },
   holidays: { where: { deletedAt: null }, orderBy: { holidayDate: 'asc' } },

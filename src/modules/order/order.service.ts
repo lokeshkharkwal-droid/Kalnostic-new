@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { publicOrderQrCode } from '../lab-report/utils/print-barcode.util';
+import { escapeLike } from '../patient-portal/utils/query-input.util';
 import {
   AppointmentStatus,
   AppointmentType,
@@ -28,6 +29,7 @@ import {
   RepeatIntervalUnit,
   SampleSource,
   SettlementStatus,
+  StaffStatus,
   TransactionType,
   TransferKind,
 } from '@prisma/client';
@@ -203,6 +205,24 @@ export interface ReportActorScope {
   /** The caller's `Person.id`, always taken from the JWT. */
   personId: string;
 }
+
+/**
+ * Which receipts a Collection report counts. Every set field narrows it; a
+ * Collection view with none of them counts every receipt (no filter object at all).
+ */
+interface ReceiptFilter {
+  /** Only receipts this person collected (Registration › Reports: the caller). */
+  collectorId?: string;
+  /** Only receipts taken in this payment mode. */
+  paymentMode?: PaymentMode;
+  /** Only receipts paid on or after / on or before this day (`YYYY-MM-DD`, inclusive). */
+  dayFrom?: string;
+  dayTo?: string;
+  /** Tenant zone — gives a receipt recorded without a payment date its local day. */
+  timezone: string | null;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** The five physical receipt modes the Collection report counts (WALLET excluded). */
 const COLLECTION_PHYSICAL_MODES: ReadonlySet<PaymentMode> =
@@ -4435,10 +4455,12 @@ export class OrderService {
       });
     }
 
-    // Quote ID takes precedence over the generic search. A bare `search`
-    // matches the order code OR any of the patient's name / mobile / UMID.
+    // Quote ID takes precedence over the generic search. A bare `search` matches
+    // the order code, the user-facing Order ID or the bill id, OR any of the
+    // patient's name (parts or full) / mobile / UMID. It is matched literally: a
+    // typed `%` or `_` is not a wildcard.
     const quoteId = query.quoteId?.trim();
-    const search = query.search?.trim();
+    const search = escapeLike(query.search?.trim() ?? '');
     if (quoteId) {
       // The Quotations "Quote ID" box matches the internal order code AND the
       // user-facing Quote ID (`externalOrderId`, the create form's "Quote ID",
@@ -4453,7 +4475,15 @@ export class OrderService {
     } else if (search) {
       where.OR = [
         { orderCode: { contains: search, mode: 'insensitive' } },
+        // The user-facing Order ID: when set, it is what the lists show.
+        { externalOrderId: { contains: search, mode: 'insensitive' } },
         { billId: { contains: search, mode: 'insensitive' } },
+        // The linked appointment's code (APT-#####): the Appointments list shows it.
+        {
+          appointment: {
+            is: { code: { contains: search, mode: 'insensitive' } },
+          },
+        },
         {
           patient: {
             is: {
@@ -4463,6 +4493,17 @@ export class OrderService {
                 { lastName: { contains: search, mode: 'insensitive' } },
                 { mobile: { contains: search, mode: 'insensitive' } },
                 { umId: { contains: search, mode: 'insensitive' } },
+                // A full name ("Asha Sharma") spans two columns, so each of its
+                // words must match one of the name parts.
+                {
+                  AND: search.split(/\s+/).map((word) => ({
+                    OR: [
+                      { firstName: { contains: word, mode: 'insensitive' } },
+                      { middleName: { contains: word, mode: 'insensitive' } },
+                      { lastName: { contains: word, mode: 'insensitive' } },
+                    ],
+                  })),
+                },
               ],
             },
           },
@@ -5028,6 +5069,62 @@ export class OrderService {
       default:
         return { createdAt: 'desc' };
     }
+  }
+
+  /**
+   * Move the booked section(s) along with a date-only patch (Appointments ›
+   * Reschedule sends just `appointmentAt`). The order form reads the date back
+   * from the section and saves it again, so a section left at the old date would
+   * undo the reschedule on the next save. Only sections that already carry a date
+   * move, and only that column changes. A patch carrying a section is skipped: the
+   * section upsert writes its own date.
+   * @param tx active Prisma transaction client (already tenant-scoped)
+   * @param tenantId tenant scope
+   * @param orderId the order being patched
+   * @param dto the patch
+   */
+  private async moveScheduledSectionsInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+    dto: UpdateOrderDto,
+  ): Promise<void> {
+    if (!dto.appointmentAt || dto.diagnostics || dto.opd || dto.radiology) {
+      return;
+    }
+    const scheduled = {
+      where: { orderId, tenantId, appointmentAt: { not: null } },
+      data: { appointmentAt: new Date(dto.appointmentAt) },
+    };
+    await tx.orderDiagnostics.updateMany(scheduled);
+    await tx.orderOpd.updateMany(scheduled);
+    await tx.orderRadiology.updateMany(scheduled);
+  }
+
+  /**
+   * Whether a person holds an active profile at a branch, or a tenant-level one
+   * (`branchId = null`, e.g. business admin), which covers every branch.
+   * @param tenantId tenant scope (from JWT)
+   * @param personId the caller
+   * @param branchId the branch being asked for
+   */
+  async hasBranchProfile(
+    tenantId: string,
+    personId: string,
+    branchId: string,
+  ): Promise<boolean> {
+    const profile = await this.prisma.userBranchProfile.findFirst({
+      where: {
+        tenantId,
+        personId,
+        isActive: true,
+        branchStatus: StaffStatus.ACTIVE,
+        deletedAt: null,
+        OR: [{ branchId }, { branchId: null }],
+      },
+      select: { id: true },
+    });
+    return profile !== null;
   }
 
   /**
@@ -5934,14 +6031,15 @@ export class OrderService {
     dimension: BillingDimension,
     report: BillingReport,
     classMap?: ClassificationFallback,
+    receipts?: ReceiptFilter,
   ): BillingFigures {
     if (this.isItemDimension(dimension)) {
-      const lines = this.allocateOrderLines(order, report, classMap).filter(
+      const lines = this.reportLines(order, report, classMap, receipts).filter(
         (l) => this.lineMatchesDimension(l, dimension),
       );
       return this.sumLineFigures(lines);
     }
-    return this.orderLevelFigures(order, report);
+    return this.reportFigures(order, report, receipts);
   }
 
   /**
@@ -6239,41 +6337,197 @@ export class OrderService {
   /**
    * An order's counted Collection receipts — PAYMENT entries in one of the five
    * physical modes with a positive amount (WALLET / REFUND excluded, matching the
-   * Collection `paid`) — optionally only those `collectorId` collected (a
+   * Collection `paid`) — optionally only those a {@link ReceiptFilter} keeps (a
    * receipt with no recorded collector belongs to the order creator).
    * @param order the billing order
-   * @param collectorId keep only this person's receipts (omit for all)
+   * @param receipts the receipts to keep (omit for all)
    */
   private collectionPayments(
     order: BillingOrder,
-    collectorId?: string,
+    receipts?: ReceiptFilter,
   ): BillingOrder['payments'] {
-    return order.payments.filter(
-      (p) =>
-        p.entryType === PaymentEntryType.PAYMENT &&
-        COLLECTION_PHYSICAL_MODES.has(p.paymentMode) &&
-        toNum(p.paidAmount) > 0 &&
-        (collectorId === undefined ||
-          (p.collectedBy ?? order.createdBy) === collectorId),
-    );
+    return order.payments.filter((p) => {
+      if (
+        p.entryType !== PaymentEntryType.PAYMENT ||
+        !COLLECTION_PHYSICAL_MODES.has(p.paymentMode) ||
+        toNum(p.paidAmount) <= 0
+      )
+        return false;
+      if (!receipts) return true;
+      const { collectorId, paymentMode, dayFrom, dayTo, timezone } = receipts;
+      if (collectorId && (p.collectedBy ?? order.createdBy) !== collectorId)
+        return false;
+      if (paymentMode && p.paymentMode !== paymentMode) return false;
+      if (dayFrom || dayTo) {
+        const day = this.receiptDay(p, timezone);
+        if ((dayFrom && day < dayFrom) || (dayTo && day > dayTo)) return false;
+      }
+      return true;
+    });
   }
 
   /**
-   * The Collection figures of the part of an order one person collected: `paid`
-   * and the mode buckets are that person's receipts; gross / discount / net /
-   * TDS / due (and refund / cancel amounts) are the order's figures prorated by
-   * their share of the order's collected amount — the same proration as the
-   * per-payment records. When every counted receipt is theirs the order's own
-   * figures are returned unchanged, so their totals equal Finance's.
+   * The day (`YYYY-MM-DD`) a receipt was paid. An operator-entered `paymentDate`
+   * is date-only (UTC midnight), so its UTC day IS the day; a payment stamped with
+   * a real instant, or recorded without a date, counts on its tenant-local day.
+   */
+  private receiptDay(
+    p: Pick<BillingOrder['payments'][number], 'paymentDate' | 'createdAt'>,
+    timezone: string | null,
+  ): string {
+    const at = p.paymentDate ?? p.createdAt;
+    const dateOnly = p.paymentDate && p.paymentDate.getTime() % DAY_MS === 0;
+    return (dateOnly ? at : toBranchLocalInstant(at, timezone))
+      .toISOString()
+      .slice(0, 10);
+  }
+
+  /**
+   * The receipts a Collection view counts, from its filters: the collector (the
+   * caller, on Registration › Reports), the payment mode and the PAYMENT date
+   * range. Undefined when nothing narrows them, and for every other report (whose
+   * mode / date filters select orders in {@link buildOrderWhere}).
+   */
+  private async receiptFilterOf(
+    tenantId: string,
+    report: BillingReport,
+    query: ListOrdersDto,
+    actor?: ReportActorScope,
+  ): Promise<ReceiptFilter | undefined> {
+    if (report !== 'collection') return undefined;
+    const { paymentMode, dateFrom, dateTo } = query;
+    if (!actor && !paymentMode && !dateFrom && !dateTo) return undefined;
+    // The zone only matters for the date range.
+    const timezone =
+      dateFrom || dateTo
+        ? (await this.tenantService.getLocale(tenantId)).timezone
+        : null;
+    return {
+      collectorId: actor?.personId,
+      paymentMode,
+      dayFrom: dateFrom?.slice(0, 10),
+      dayTo: dateTo?.slice(0, 10),
+      timezone,
+    };
+  }
+
+  /**
+   * DB clause for the orders with at least one receipt a Collection view counts.
+   * The date bounds are one day wide on each side — a stored instant's UTC day can
+   * differ from its tenant-local day — and `collectionPayments` then matches the
+   * exact day in-app.
+   */
+  private receiptWhere(receipts?: ReceiptFilter): Prisma.OrderWhereInput {
+    const range: Prisma.DateTimeFilter = {};
+    if (receipts?.dayFrom)
+      range.gte = new Date(Date.parse(receipts.dayFrom) - DAY_MS);
+    if (receipts?.dayTo)
+      range.lt = new Date(Date.parse(receipts.dayTo) + 2 * DAY_MS);
+    return {
+      payments: {
+        some: {
+          deletedAt: null,
+          entryType: PaymentEntryType.PAYMENT,
+          paidAmount: { gt: 0 },
+          ...(receipts?.paymentMode
+            ? { paymentMode: receipts.paymentMode }
+            : {}),
+          ...(range.gte || range.lt
+            ? {
+                OR: [
+                  { paymentDate: range },
+                  { paymentDate: null, createdAt: range },
+                ],
+              }
+            : {}),
+        },
+      },
+    };
+  }
+
+  /**
+   * The figures an order contributes to a report at order level: its own, or — on
+   * a Collection view narrowed to some receipts — the share those receipts carry.
+   */
+  private reportFigures(
+    order: BillingOrder,
+    report: BillingReport,
+    receipts?: ReceiptFilter,
+  ): BillingFigures {
+    return receipts
+      ? this.collectionShareFigures(order, receipts)
+      : this.orderLevelFigures(order, report);
+  }
+
+  /**
+   * {@link allocateOrderLines}, narrowed like {@link reportFigures}: with a
+   * {@link ReceiptFilter} each line carries only the counted receipts' share of
+   * its money, split across those receipts' own payment modes.
+   */
+  private reportLines(
+    order: BillingOrder,
+    report: BillingReport,
+    classMap?: ClassificationFallback,
+    receipts?: ReceiptFilter,
+  ): AllocatedBillingLine[] {
+    const lines = this.allocateOrderLines(order, report, classMap);
+    if (!receipts) return lines;
+    const whole = this.orderLevelFigures(order, 'collection');
+    const part = this.collectionShareFigures(order, receipts);
+    if (part.paid >= whole.paid) return lines;
+    const share = (n: number) =>
+      roundToTwoDecimalPlaces(n * (part.paid / whole.paid));
+    return lines.map((l) => {
+      const net = share(l.net);
+      const discount = share(l.discount);
+      const paid = share(l.paid);
+      const split = this.allocateProportional(
+        paid,
+        [
+          part.cash,
+          part.upi,
+          part.bankTransfer,
+          part.debitCard,
+          part.creditCard,
+        ],
+        part.paid,
+      );
+      return {
+        ...l,
+        gross: roundToTwoDecimalPlaces(net + discount),
+        discount,
+        net,
+        paid,
+        due: share(l.due),
+        tds: share(l.tds),
+        cash: split[0] ?? 0,
+        upi: split[1] ?? 0,
+        bankTransfer: split[2] ?? 0,
+        debitCard: split[3] ?? 0,
+        creditCard: split[4] ?? 0,
+        refundAmount: share(l.refundAmount),
+        cancelAmount: share(l.cancelAmount),
+      };
+    });
+  }
+
+  /**
+   * The Collection figures of the part of an order some receipts carry — one
+   * person's, one payment mode's or one period's: `paid` and the mode buckets are
+   * those receipts; gross / discount / net / TDS / due (and refund / cancel
+   * amounts) are the order's figures prorated by their share of the order's
+   * collected amount — the same proration as the per-payment records. When every
+   * counted receipt is kept the order's own figures are returned unchanged, so an
+   * unfiltered total equals Finance's.
    * @param order the billing order
-   * @param collectorId the collector (from the JWT)
+   * @param receipts the receipts to count
    */
   private collectionShareFigures(
     order: BillingOrder,
-    collectorId: string,
+    receipts: ReceiptFilter,
   ): BillingFigures {
     const fig = this.orderLevelFigures(order, 'collection');
-    const mine = this.collectionPayments(order, collectorId);
+    const mine = this.collectionPayments(order, receipts);
     // The cash of a receipt: the TDS part of a share the system wrote from an invoice receipt settles the order but was
     // never received, so (like `orderLevelFigures`) it is not counted as paid or in a payment-mode bucket.
     const cashOf = (p: BillingOrder['payments'][number]) =>
@@ -6308,8 +6562,11 @@ export class OrderService {
   /**
    * The single scoped dataset for a report + dimension + filters — the source
    * both the summary/cards and the detailed records consume (newest-first). A
-   * `collection` report additionally scopes to orders with a collected payment;
-   * an `outstanding` report keeps only orders whose due balance is > 0; a
+   * `collection` report additionally scopes to orders with a collected payment
+   * (its payment-mode and date filters select RECEIPTS, by their own mode and
+   * payment date — the returned `receipts` narrows every figure the same way);
+   * an `outstanding` report keeps only live orders whose due balance is > 0 (a
+   * cancelled order owes nothing); a
    * `refund` report keeps only orders with a REFUND ledger entry; a `cancel`
    * report keeps only CANCELLED orders. With an `actor` (Registration ›
    * Reports) it further keeps only the orders that person is responsible for —
@@ -6322,9 +6579,17 @@ export class OrderService {
     query: ListOrdersDto,
     report: BillingReport,
     actor?: ReportActorScope,
-  ): Promise<BillingOrder[]> {
+  ): Promise<{ orders: BillingOrder[]; receipts?: ReceiptFilter }> {
+    const receipts = await this.receiptFilterOf(tenantId, report, query, actor);
     const { where } = await this.buildOrderWhere(
-      query,
+      report === 'collection'
+        ? {
+            ...query,
+            paymentMode: undefined,
+            dateFrom: undefined,
+            dateTo: undefined,
+          }
+        : query,
       tenantId,
       activeBranchId,
       // Classification (dept/cat/subcat) filters are relaxed to a coarse "has a
@@ -6335,21 +6600,9 @@ export class OrderService {
     );
     let scoped = this.applyDimensionScope(where, dimension);
     if (report === 'collection') {
-      // Realization view: only orders that actually collected money.
-      scoped = {
-        AND: [
-          scoped,
-          {
-            payments: {
-              some: {
-                deletedAt: null,
-                entryType: PaymentEntryType.PAYMENT,
-                paidAmount: { gt: 0 },
-              },
-            },
-          },
-        ],
-      };
+      // Realization view: only orders that actually collected money (in the
+      // filtered mode / period).
+      scoped = { AND: [scoped, this.receiptWhere(receipts)] };
     }
     if (report === 'refund') {
       // Refund view: only orders with a refund ledger entry.
@@ -6366,6 +6619,10 @@ export class OrderService {
           },
         ],
       };
+    }
+    if (report === 'outstanding') {
+      // A cancelled order owes nothing (as in patient dues), whatever `statuses` asks.
+      scoped = { AND: [scoped, { status: { not: OrderStatus.CANCELLED } }] };
     }
     if (report === 'cancel') {
       // Cancel view: only cancelled orders (enforced regardless of `statuses`).
@@ -6418,20 +6675,20 @@ export class OrderService {
       orders = orders.filter(
         (o) => this.orderLevelFigures(o, 'collection').paid > 0,
       );
-    }
-    if (actor) {
-      // Exact actor match for the ledger-derived actors: the refunder the Refund
-      // report shows, and — for Collection — at least one counted receipt that
-      // this person collected (its other receipts are dropped per row / share).
-      if (report === 'refund') {
+      // Exact receipt match: at least one receipt by this collector, in this mode
+      // and period (the order's other receipts are dropped per row / share).
+      if (receipts) {
         orders = orders.filter(
-          (o) => this.reportActorId('refund', o) === actor.personId,
-        );
-      } else if (report === 'collection') {
-        orders = orders.filter(
-          (o) => this.collectionPayments(o, actor.personId).length > 0,
+          (o) => this.collectionPayments(o, receipts).length > 0,
         );
       }
+    }
+    if (actor && report === 'refund') {
+      // Exact actor match for a ledger-derived actor: the refunder the Refund
+      // report shows.
+      orders = orders.filter(
+        (o) => this.reportActorId('refund', o) === actor.personId,
+      );
     }
     // A master-classification fallback is needed when the active dimension is a
     // classification dimension OR when a classification FILTER (dept/cat/subcat)
@@ -6479,7 +6736,7 @@ export class OrderService {
         ),
       );
     }
-    return orders;
+    return { orders, receipts };
   }
 
   /**
@@ -6721,7 +6978,7 @@ export class OrderService {
     // Tenant timezone drives the report's "Date & Time" column so a stored
     // UTC/midnight value renders as the correct branch-local wall clock.
     const { timezone } = await this.tenantService.getLocale(tenantId);
-    const orders = await this.loadBillingOrders(
+    const { orders, receipts } = await this.loadBillingOrders(
       tenantId,
       activeBranchId,
       dimension,
@@ -6740,7 +6997,7 @@ export class OrderService {
         : undefined;
       const rows: BillingRecordRow[] = [];
       for (const o of orders) {
-        const allocated = this.allocateOrderLines(o, report, classMap);
+        const allocated = this.reportLines(o, report, classMap, receipts);
         for (let k = 0; k < allocated.length; k++) {
           const l = allocated[k]!;
           if (!this.lineMatchesDimension(l, dimension)) continue;
@@ -6776,8 +7033,7 @@ export class OrderService {
     if (report === 'collection') {
       // Flatten matched orders → their qualifying payment rows (PAYMENT entry,
       // physical mode, positive amount — WALLET/REFUND excluded, matching the
-      // Collection `paid` definition). With an actor, only the receipts that
-      // person collected.
+      // Collection `paid` definition), narrowed to the filtered receipts.
       const payRows: {
         order: BillingOrder;
         payment: BillingOrder['payments'][number];
@@ -6786,7 +7042,7 @@ export class OrderService {
       }[] = [];
       for (const o of orders) {
         const fig = this.orderLevelFigures(o, 'collection');
-        for (const p of this.collectionPayments(o, actor?.personId)) {
+        for (const p of this.collectionPayments(o, receipts)) {
           // The TDS part of a share written from an invoice receipt is not cash: a share that is only TDS is not a
           // collected receipt, so it is not listed.
           const cash =
@@ -6815,11 +7071,12 @@ export class OrderService {
           p.paymentMode === m ? paidAmount : 0;
         return {
           ...o,
-          grossAmount: Math.round(fig.gross * factor),
-          discountAmount: Math.round(fig.discount * factor),
-          netAmount: Math.round(fig.net * factor),
-          tdsAmount: Math.round(fig.tds * factor),
-          dueAmount: Math.round(fig.due * factor),
+          // To the paisa, like the cards, so the rows add up to them.
+          grossAmount: roundToTwoDecimalPlaces(fig.gross * factor),
+          discountAmount: roundToTwoDecimalPlaces(fig.discount * factor),
+          netAmount: roundToTwoDecimalPlaces(fig.net * factor),
+          tdsAmount: roundToTwoDecimalPlaces(fig.tds * factor),
+          dueAmount: roundToTwoDecimalPlaces(fig.due * factor),
           paidAmount,
           cash: modeAmt(PaymentMode.CASH),
           upi: modeAmt(PaymentMode.UPI),
@@ -6836,6 +7093,7 @@ export class OrderService {
           paymentMode: p.paymentMode,
           paymentReference: p.reference,
           paymentDate: p.paymentDate ?? p.createdAt,
+          paymentRecordedAt: p.createdAt,
           paymentCollectedById: p.collectedBy ?? null,
         };
       });
@@ -6942,7 +7200,9 @@ export class OrderService {
               {
                 orderDate: r.paymentDate ?? r.createdAt,
                 orderTime: null,
-                createdAt: r.createdAt,
+                // The payment's own instant, not the order's (item-level rows
+                // carry no single payment and keep the order's).
+                createdAt: r.paymentRecordedAt ?? r.createdAt,
               },
               timezone,
             ).local
@@ -6984,7 +7244,7 @@ export class OrderService {
     query: ListOrdersDto,
     actor?: ReportActorScope,
   ): Promise<BillingSummary> {
-    const orders = await this.loadBillingOrders(
+    const { orders, receipts } = await this.loadBillingOrders(
       tenantId,
       activeBranchId,
       dimension,
@@ -6999,9 +7259,7 @@ export class OrderService {
     for (const o of orders) {
       this.addFigures(
         summary,
-        actor && report === 'collection' && !this.isItemDimension(dimension)
-          ? this.collectionShareFigures(o, actor.personId)
-          : this.dimensionFiguresForOrder(o, dimension, report, classMap),
+        this.dimensionFiguresForOrder(o, dimension, report, classMap, receipts),
       );
     }
     return summary;
@@ -7029,7 +7287,7 @@ export class OrderService {
     actor?: ReportActorScope,
   ): Promise<BillingSummaryByUserRow[]> {
     // User-wise = the whole scoped dataset (no dimension scope) grouped by creator.
-    const orders = await this.loadBillingOrders(
+    const { orders, receipts } = await this.loadBillingOrders(
       tenantId,
       activeBranchId,
       'userwise',
@@ -7044,12 +7302,7 @@ export class OrderService {
       if (orders.length === 0) return [];
       const totals = this.zeroFigures();
       for (const o of orders) {
-        this.addFigures(
-          totals,
-          report === 'collection'
-            ? this.collectionShareFigures(o, actor.personId)
-            : this.orderLevelFigures(o, report),
-        );
+        this.addFigures(totals, this.reportFigures(o, report, receipts));
       }
       const names = await this.resolveActorNames([actor.personId]);
       return [
@@ -7076,7 +7329,7 @@ export class OrderService {
     for (const o of orders) {
       const acc = ensure(o.createdBy ?? '');
       acc.orderCount += 1;
-      this.addFigures(acc, this.orderLevelFigures(o, report));
+      this.addFigures(acc, this.reportFigures(o, report, receipts));
     }
 
     const names = await this.resolveActorNames([...byUser.keys()]);
@@ -7150,7 +7403,7 @@ export class OrderService {
   ): Promise<BillingGroupRow[]> {
     // Same scoped dataset as billingSummary(groupBy) — so grouped rows sum back
     // to the cards for that tab.
-    const orders = await this.loadBillingOrders(
+    const { orders, receipts } = await this.loadBillingOrders(
       tenantId,
       activeBranchId,
       groupBy,
@@ -7192,6 +7445,7 @@ export class OrderService {
         orders,
         groupBy,
         report,
+        receipts,
       );
     }
 
@@ -7203,7 +7457,7 @@ export class OrderService {
         ? await this.buildClassificationFallback(orders)
         : undefined;
       for (const o of orders) {
-        for (const l of this.allocateOrderLines(o, report, classMap)) {
+        for (const l of this.reportLines(o, report, classMap, receipts)) {
           const id = this.lineGroupId(l, groupBy);
           if (!id) continue;
           // Classification names are resolved by id below; test/panel names are
@@ -7253,7 +7507,7 @@ export class OrderService {
         if (!id) continue;
         const row = ensure(id, name || id);
         row.orders.add(o.id);
-        add(row, this.orderLevelFigures(o, report));
+        add(row, this.reportFigures(o, report, receipts));
       }
     }
 
@@ -7277,12 +7531,14 @@ export class OrderService {
    * @param orders the already dimension-scoped orders (from {@link loadBillingOrders})
    * @param groupBy `internal-referral` | `external-referral` | `outsource`
    * @param report billing | collection | outstanding (drives the money model)
+   * @param receipts Collection only: the receipts the view counts
    */
   private async billingSummaryGroupedByReferralTransfer(
     tenantId: string,
     orders: BillingOrder[],
     groupBy: 'internal-referral' | 'external-referral' | 'outsource',
     report: BillingReport,
+    receipts?: ReceiptFilter,
   ): Promise<BillingGroupRow[]> {
     const kind =
       groupBy === 'internal-referral'
@@ -7384,7 +7640,7 @@ export class OrderService {
         byGroup.set(dest.id, row);
       }
       row.orders.add(o.id);
-      this.addFigures(row, this.orderLevelFigures(o, report));
+      this.addFigures(row, this.reportFigures(o, report, receipts));
     }
 
     return [...byGroup.values()].map(({ orders, ...r }) => ({
@@ -8217,6 +8473,7 @@ export class OrderService {
         }
       }
 
+      await this.moveScheduledSectionsInTx(tx, tenantId, id, dto);
       if (dto.diagnostics) {
         const data = this.diagnosticsData(
           dto.diagnostics,

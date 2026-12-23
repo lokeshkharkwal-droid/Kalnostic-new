@@ -117,53 +117,60 @@ export class PhlebotomistScheduleService {
 
     const config = this.resolveConfigFromCreate(dto);
     this.validateConfig(config);
+    this.validateOverrides(dto.overrides);
 
     const status = dto.status ?? PhlebotomistScheduleStatus.ACTIVE;
     if (status === PhlebotomistScheduleStatus.ACTIVE) {
       await this.assertNoActiveSchedule(tenantId, dto.phlebotomistId, branchId);
     }
 
-    return this.prisma.withTenant(tenantId, async (tx) => {
-      const schedule = await tx.phlebotomistSchedule.create({
-        data: {
-          tenantId,
-          branchId,
-          phlebotomistId: dto.phlebotomistId,
-          serviceType: dto.serviceType,
-          status,
-          startTime: dto.startTime,
-          endTime: dto.endTime,
-          intervalMinutes: dto.intervalMinutes,
-          travelBufferMinutes: dto.travelBufferMinutes ?? 0,
-          maxVisitsPerDay: dto.maxVisitsPerDay,
-          slotCapacity: dto.slotCapacity,
-          recurrencePattern: dto.recurrencePattern,
-          createdBy: actorId ?? null,
-          updatedBy: actorId ?? null,
-          days: { create: this.dayCreates(tenantId, config) },
-          zones: { create: this.zoneCreates(tenantId, zoneIds) },
-          holidays: { create: this.holidayCreates(tenantId, dto.holidays) },
-          overrides: { create: this.overrideCreates(tenantId, dto.overrides) },
-        },
-        include: PHLEBOTOMIST_SCHEDULE_DETAIL_INCLUDE,
-      });
+    return this.prisma
+      .withTenant(tenantId, async (tx) => {
+        const schedule = await tx.phlebotomistSchedule.create({
+          data: {
+            tenantId,
+            branchId,
+            phlebotomistId: dto.phlebotomistId,
+            serviceType: dto.serviceType,
+            status,
+            startTime: dto.startTime,
+            endTime: dto.endTime,
+            intervalMinutes: dto.intervalMinutes,
+            travelBufferMinutes: dto.travelBufferMinutes ?? 0,
+            maxVisitsPerDay: dto.maxVisitsPerDay,
+            slotCapacity: dto.slotCapacity,
+            recurrencePattern: dto.recurrencePattern,
+            createdBy: actorId ?? null,
+            updatedBy: actorId ?? null,
+            days: { create: this.dayCreates(tenantId, config) },
+            zones: { create: this.zoneCreates(tenantId, zoneIds) },
+            holidays: { create: this.holidayCreates(tenantId, dto.holidays) },
+            overrides: {
+              create: this.overrideCreates(tenantId, dto.overrides),
+            },
+          },
+          include: PHLEBOTOMIST_SCHEDULE_DETAIL_INCLUDE,
+        });
 
-      if (status === PhlebotomistScheduleStatus.ACTIVE) {
-        await this.regenerateFutureSlots(
-          tx,
-          tenantId,
-          branchId,
-          dto.phlebotomistId,
-          schedule.id,
-          config,
-          dto.holidays ?? [],
-          dto.overrides ?? [],
-          dto.horizonWeeks ?? DEFAULT_HORIZON_WEEKS,
-        );
-      }
+        if (status === PhlebotomistScheduleStatus.ACTIVE) {
+          await this.regenerateFutureSlots(
+            tx,
+            tenantId,
+            branchId,
+            dto.phlebotomistId,
+            schedule.id,
+            config,
+            dto.holidays ?? [],
+            dto.overrides ?? [],
+            dto.horizonWeeks ?? DEFAULT_HORIZON_WEEKS,
+          );
+        }
 
-      return schedule;
-    });
+        return schedule;
+      })
+      .catch((e: unknown) =>
+        this.rethrowActiveConflict(e, tenantId, dto.phlebotomistId, branchId),
+      );
   }
 
   /**
@@ -238,6 +245,7 @@ export class PhlebotomistScheduleService {
 
     const config = this.resolveConfigFromUpdate(existing, dto);
     this.validateConfig(config);
+    this.validateOverrides(dto.overrides);
 
     if (dto.zoneIds !== undefined) {
       await this.serviceZoneService.assertValidZones(
@@ -271,92 +279,104 @@ export class PhlebotomistScheduleService {
         endTime: o.endTime ?? undefined,
       }));
 
-    return this.prisma.withTenant(tenantId, async (tx) => {
-      const data: Prisma.PhlebotomistScheduleUpdateInput = {};
-      if (dto.serviceType !== undefined) data.serviceType = dto.serviceType;
-      if (dto.status !== undefined) data.status = dto.status;
-      if (dto.startTime !== undefined) data.startTime = dto.startTime;
-      if (dto.endTime !== undefined) data.endTime = dto.endTime;
-      if (dto.intervalMinutes !== undefined) {
-        data.intervalMinutes = dto.intervalMinutes;
-      }
-      if (dto.travelBufferMinutes !== undefined) {
-        data.travelBufferMinutes = dto.travelBufferMinutes;
-      }
-      if (dto.maxVisitsPerDay !== undefined) {
-        data.maxVisitsPerDay = dto.maxVisitsPerDay;
-      }
-      if (dto.slotCapacity !== undefined) data.slotCapacity = dto.slotCapacity;
-      if (dto.recurrencePattern !== undefined) {
-        data.recurrencePattern = dto.recurrencePattern;
-      }
-      if (actorId !== undefined) data.updatedBy = actorId;
+    return this.prisma
+      .withTenant(tenantId, async (tx) => {
+        const data: Prisma.PhlebotomistScheduleUpdateInput = {};
+        if (dto.serviceType !== undefined) data.serviceType = dto.serviceType;
+        if (dto.status !== undefined) data.status = dto.status;
+        if (dto.startTime !== undefined) data.startTime = dto.startTime;
+        if (dto.endTime !== undefined) data.endTime = dto.endTime;
+        if (dto.intervalMinutes !== undefined) {
+          data.intervalMinutes = dto.intervalMinutes;
+        }
+        if (dto.travelBufferMinutes !== undefined) {
+          data.travelBufferMinutes = dto.travelBufferMinutes;
+        }
+        if (dto.maxVisitsPerDay !== undefined) {
+          data.maxVisitsPerDay = dto.maxVisitsPerDay;
+        }
+        if (dto.slotCapacity !== undefined)
+          data.slotCapacity = dto.slotCapacity;
+        if (dto.recurrencePattern !== undefined) {
+          data.recurrencePattern = dto.recurrencePattern;
+        }
+        if (actorId !== undefined) data.updatedBy = actorId;
 
-      // Regenerated child config is replaced wholesale. The new rows reuse the
-      // same unique keys ((scheduleId, dayOfWeek), (scheduleId, zoneId)), so the
-      // previous rows must be hard-deleted — soft-deleting would leave the unique
-      // key occupied and the re-create would collide. Reads already filter
-      // deletedAt: null, so nothing depended on retaining these rows.
-      if (
-        dto.selectedDays !== undefined ||
-        dto.recurrencePattern !== undefined
-      ) {
-        await tx.phlebotomistScheduleDay.deleteMany({
-          where: { scheduleId: id, tenantId },
-        });
-        data.days = { create: this.dayCreates(tenantId, config) };
-      }
-      if (dto.zoneIds !== undefined) {
-        await tx.phlebotomistScheduleZone.deleteMany({
-          where: { scheduleId: id, tenantId },
-        });
-        data.zones = { create: this.zoneCreates(tenantId, dto.zoneIds) };
-      }
-      if (dto.holidays !== undefined) {
-        await tx.phlebotomistScheduleHoliday.deleteMany({
-          where: { scheduleId: id, tenantId },
-        });
-        data.holidays = { create: this.holidayCreates(tenantId, dto.holidays) };
-      }
-      if (dto.overrides !== undefined) {
-        await tx.phlebotomistScheduleOverride.deleteMany({
-          where: { scheduleId: id, tenantId },
-        });
-        data.overrides = {
-          create: this.overrideCreates(tenantId, dto.overrides),
-        };
-      }
+        // Regenerated child config is replaced wholesale. The new rows reuse the
+        // same unique keys ((scheduleId, dayOfWeek), (scheduleId, zoneId)), so the
+        // previous rows must be hard-deleted — soft-deleting would leave the unique
+        // key occupied and the re-create would collide. Reads already filter
+        // deletedAt: null, so nothing depended on retaining these rows.
+        if (
+          dto.selectedDays !== undefined ||
+          dto.recurrencePattern !== undefined
+        ) {
+          await tx.phlebotomistScheduleDay.deleteMany({
+            where: { scheduleId: id, tenantId },
+          });
+          data.days = { create: this.dayCreates(tenantId, config) };
+        }
+        if (dto.zoneIds !== undefined) {
+          await tx.phlebotomistScheduleZone.deleteMany({
+            where: { scheduleId: id, tenantId },
+          });
+          data.zones = { create: this.zoneCreates(tenantId, dto.zoneIds) };
+        }
+        if (dto.holidays !== undefined) {
+          await tx.phlebotomistScheduleHoliday.deleteMany({
+            where: { scheduleId: id, tenantId },
+          });
+          data.holidays = {
+            create: this.holidayCreates(tenantId, dto.holidays),
+          };
+        }
+        if (dto.overrides !== undefined) {
+          await tx.phlebotomistScheduleOverride.deleteMany({
+            where: { scheduleId: id, tenantId },
+          });
+          data.overrides = {
+            create: this.overrideCreates(tenantId, dto.overrides),
+          };
+        }
 
-      const schedule = await tx.phlebotomistSchedule.update({
-        where: { id },
-        data,
-        include: PHLEBOTOMIST_SCHEDULE_DETAIL_INCLUDE,
-      });
+        const schedule = await tx.phlebotomistSchedule.update({
+          where: { id },
+          data,
+          include: PHLEBOTOMIST_SCHEDULE_DETAIL_INCLUDE,
+        });
 
-      if (status === PhlebotomistScheduleStatus.ACTIVE) {
-        await this.regenerateFutureSlots(
-          tx,
+        if (status === PhlebotomistScheduleStatus.ACTIVE) {
+          await this.regenerateFutureSlots(
+            tx,
+            tenantId,
+            branchId,
+            existing.phlebotomistId,
+            id,
+            config,
+            holidays,
+            overrides,
+            dto.horizonWeeks ?? DEFAULT_HORIZON_WEEKS,
+          );
+        } else {
+          await this.softDeleteFutureUnbookedSlots(
+            tx,
+            tenantId,
+            branchId,
+            id,
+            existing.phlebotomistId,
+          );
+        }
+
+        return schedule;
+      })
+      .catch((e: unknown) =>
+        this.rethrowActiveConflict(
+          e,
           tenantId,
-          branchId,
           existing.phlebotomistId,
-          id,
-          config,
-          holidays,
-          overrides,
-          dto.horizonWeeks ?? DEFAULT_HORIZON_WEEKS,
-        );
-      } else {
-        await this.softDeleteFutureUnbookedSlots(
-          tx,
-          tenantId,
           branchId,
-          id,
-          existing.phlebotomistId,
-        );
-      }
-
-      return schedule;
-    });
+        ),
+      );
   }
 
   /**
@@ -384,14 +404,14 @@ export class PhlebotomistScheduleService {
       },
       select: { slotDate: true, startTime: true, endTime: true },
     });
-    const visits = await this.directory.visitTimesInRange(
+    const bookedKeys = await this.bookedFutureSlotKeys(
       tenantId,
       branchId,
       schedule.phlebotomistId,
+      futureSlots,
       today,
       horizonEnd,
     );
-    const bookedKeys = this.bookedSlotKeys(futureSlots, visits);
     if (bookedKeys.size > 0) {
       throw new PhlebScheduleHasBookingsException(id, bookedKeys.size);
     }
@@ -559,6 +579,67 @@ export class PhlebotomistScheduleService {
     }
   }
 
+  /**
+   * A time override must end after it starts. (Without both times an override is
+   * a day off; a window that ends before it starts used to be silently treated
+   * as a day off too.)
+   * @throws InvalidPhlebScheduleConfigException on the first bad override
+   */
+  private validateOverrides(
+    overrides: ScheduleOverrideDto[] | undefined,
+  ): void {
+    for (const o of overrides ?? []) {
+      if (
+        o.startTime &&
+        o.endTime &&
+        toMinutes(o.endTime) <= toMinutes(o.startTime)
+      ) {
+        throw new InvalidPhlebScheduleConfigException(
+          'Override endTime must be after startTime',
+          { date: o.date, startTime: o.startTime, endTime: o.endTime },
+        );
+      }
+    }
+  }
+
+  /**
+   * Two concurrent writes can both pass {@link assertNoActiveSchedule}; the loser
+   * then trips the partial unique index
+   * `phlebotomist_schedules_active_phleb_branch_unique` (P2002). Report that as
+   * the same 409 the pre-check gives instead of an unhandled 500. Anything else
+   * is rethrown unchanged.
+   */
+  private async rethrowActiveConflict(
+    e: unknown,
+    tenantId: string,
+    phlebotomistId: string,
+    branchId: string | null,
+  ): Promise<never> {
+    if (
+      e instanceof Prisma.PrismaClientKnownRequestError &&
+      e.code === 'P2002'
+    ) {
+      const winner = await this.prisma.phlebotomistSchedule.findFirst({
+        where: {
+          tenantId,
+          phlebotomistId,
+          branchId,
+          status: PhlebotomistScheduleStatus.ACTIVE,
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+      if (winner) {
+        throw new PhlebotomistScheduleOverlapException(
+          phlebotomistId,
+          branchId,
+          winner.id,
+        );
+      }
+    }
+    throw e;
+  }
+
   // ── Slot generation ───────────────────────────────────────────────────────
 
   /**
@@ -592,22 +673,36 @@ export class PhlebotomistScheduleService {
       },
       select: { id: true, slotDate: true, startTime: true, endTime: true },
     });
-    const visits = await this.directory.visitTimesInRange(
+    const bookedKeys = await this.bookedFutureSlotKeys(
       tenantId,
       branchId ?? '',
       phlebotomistId,
+      existingFuture,
       today,
       horizonEnd,
     );
-    const occupied = this.bookedSlotKeys(existingFuture, visits);
+    const isBooked = (s: { slotDate: Date; startTime: string }) =>
+      bookedKeys.has(`${formatDate(s.slotDate)}|${s.startTime}`);
     const unbookedIds = existingFuture
-      .filter((s) => !occupied.has(`${formatDate(s.slotDate)}|${s.startTime}`))
+      .filter((s) => !isBooked(s))
       .map((s) => s.id);
     if (unbookedIds.length > 0) {
       await tx.phlebotomistSlot.updateMany({
         where: { id: { in: unbookedIds } },
         data: { deletedAt: new Date() },
       });
+    }
+    // Retained (booked) slots per date as [start, end) minute ranges. A new slot
+    // must not overlap one — an edited grid can straddle a booked slot without
+    // sharing its start time — so a visit is never counted in two slots and the
+    // retained slot keeps its capacity counter. Retained slots count toward the
+    // day's max-visits cap.
+    const retained = new Map<string, Array<[number, number]>>();
+    for (const s of existingFuture.filter(isBooked)) {
+      const key = formatDate(s.slotDate);
+      const ranges = retained.get(key) ?? [];
+      ranges.push([toMinutes(s.startTime), toMinutes(s.endTime)]);
+      retained.set(key, ranges);
     }
 
     const holidaySet = new Set(
@@ -645,18 +740,17 @@ export class PhlebotomistScheduleService {
         windowEnd = toMinutes(config.endTime);
       }
 
-      let generated = 0;
+      const kept = retained.get(dateStr) ?? [];
+      let generated = kept.length;
       for (
         let t = windowStart;
         t + config.intervalMinutes <= windowEnd &&
         generated < config.maxVisitsPerDay;
         t += step
       ) {
+        const slotEnd = t + config.intervalMinutes;
+        if (kept.some(([bs, be]) => t < be && bs < slotEnd)) continue;
         const startStr = fromMinutes(t);
-        if (occupied.has(`${dateStr}|${startStr}`)) {
-          generated++;
-          continue;
-        }
         rows.push({
           tenantId,
           branchId,
@@ -664,7 +758,7 @@ export class PhlebotomistScheduleService {
           scheduleId,
           slotDate: d,
           startTime: startStr,
-          endTime: fromMinutes(t + config.intervalMinutes),
+          endTime: fromMinutes(slotEnd),
           slotCapacity: config.slotCapacity,
           status: SlotStatus.AVAILABLE,
         });
@@ -696,14 +790,14 @@ export class PhlebotomistScheduleService {
       },
       select: { id: true, slotDate: true, startTime: true, endTime: true },
     });
-    const visits = await this.directory.visitTimesInRange(
+    const occupied = await this.bookedFutureSlotKeys(
       tenantId,
       branchId ?? '',
       phlebotomistId,
+      future,
       today,
       horizonEnd,
     );
-    const occupied = this.bookedSlotKeys(future, visits);
     const unbookedIds = future
       .filter((s) => !occupied.has(`${formatDate(s.slotDate)}|${s.startTime}`))
       .map((s) => s.id);
@@ -716,19 +810,48 @@ export class PhlebotomistScheduleService {
   }
 
   /**
+   * Keys of the given future slots that hold at least one visit, loading the
+   * phlebotomist's visits over `[from, to)` padded by a day each side — visits
+   * are true UTC instants, so one booked late evening / early morning local time
+   * can sit in the adjacent UTC day.
+   */
+  private async bookedFutureSlotKeys(
+    tenantId: string,
+    branchId: string,
+    phlebotomistId: string,
+    slots: Array<{ slotDate: Date; startTime: string; endTime: string }>,
+    from: Date,
+    to: Date,
+  ): Promise<Set<string>> {
+    const zone = await this.tenantTz.getTimeZone(tenantId);
+    const visits = await this.directory.visitTimesInRange(
+      tenantId,
+      branchId,
+      phlebotomistId,
+      addDays(from, -1),
+      addDays(to, 1),
+    );
+    return this.bookedSlotKeys(slots, visits, zone);
+  }
+
+  /**
    * Keys (`YYYY-MM-DD|HH:mm`) of slots whose window contains at least one visit.
-   * A visit at time `v` books slot `[start, end)` on the same date when
-   * `start <= minutes(v) < end`.
+   * Slot windows are authored in the business-local wall clock while a visit is a
+   * true UTC instant, so each visit is projected into the tenant zone first (as
+   * the calendar read model does) — a visit at local time `v` books slot
+   * `[start, end)` on the same local date when `start <= minutes(v) < end`.
    */
   private bookedSlotKeys(
     slots: Array<{ slotDate: Date; startTime: string; endTime: string }>,
     visits: Date[],
+    zone: string,
   ): Set<string> {
     const minutesByDate = new Map<string, number[]>();
     for (const v of visits) {
-      const key = formatDate(v);
+      const local = toBranchLocalInstant(v, zone);
+      const key = formatDate(local);
       const list = minutesByDate.get(key) ?? [];
-      list.push(utcMinutesOf(v));
+      list.push(utcMinutesOf(local));
       minutesByDate.set(key, list);
     }
     const booked = new Set<string>();

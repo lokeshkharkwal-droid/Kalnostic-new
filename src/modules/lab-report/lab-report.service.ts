@@ -310,7 +310,11 @@ import {
   publicBillDownloadQrCode,
   publicReportDownloadQrCode,
 } from './utils/print-barcode.util';
-import { code128DataUri } from '../../common/utils/barcode-image.util';
+import {
+  code128DataUri,
+  qrCodeDataUri,
+} from '../../common/utils/barcode-image.util';
+import { allReportsLatteRootAliases } from './utils/all-reports-latte-root.util';
 import { TatService, TatSummary } from './tat.service';
 import {
   canWorkAtHolder,
@@ -7348,8 +7352,12 @@ export class LabReportService {
         timeFormat,
       ),
       // Order ID barcode IMAGE src (Code 128 data URI of the Order ID
-      // `Order.orderCode`; templates use it as `<img src=…>`).
+      // `Order.orderCode`; templates use it as `<img src=…>`). Also aliased at
+      // the context root (see `allReportsLatteRootAliases`).
       order_id_barcode: code128DataUri(order.orderCode),
+      // Order ID QR IMAGE src (QR data URI of the same `Order.orderCode`), as the
+      // single report's `{order_id_qr_code}`. Also aliased at the context root.
+      order_id_qr_code: await qrCodeDataUri(order.orderCode),
       // Public patient-order page QR (data URI). Latte has no `{{image:…}}`
       // token, so all-report templates print it as `<img
       // src="{public_order_qr_code}">`.
@@ -7538,17 +7546,12 @@ export class LabReportService {
       latteContext: {
         report_tests: { groups: [], tests: reports },
         header_fields: headerFields,
-        // Root alias so the flat-style bare `{order_code}` tag (the editor's
-        // "Order — order code" snippet) resolves in a Latte all-report template
-        // too; the flat fallback already carries it via `flatContext.variables`.
-        order_code: headerFields.order_code,
-        // Root alias so `<img src="{public_order_qr_code}">` resolves in a Latte
-        // all-report header the same way `order_id_barcode` does.
-        public_order_qr_code: headerFields.public_order_qr_code,
-        // Root aliases so the bare `<img src="{qr_download_bill}">` /
-        // `{qr_download_all_report}` tags resolve in a Latte all-report body too.
-        qr_download_bill: headerFields.qr_download_bill,
-        qr_download_all_report: headerFields.qr_download_all_report,
+        // Root aliases of the order-level tags (`{order_code}`,
+        // `<img src="{order_id_barcode}">`, `{order_id_qr_code}`,
+        // `{public_order_qr_code}`, `{qr_download_*}`), so they resolve the same
+        // in a Latte all-report template's header, body and footer. The flat
+        // fallback already carries them via `flatContext.variables`.
+        ...allReportsLatteRootAliases(headerFields),
       },
       flatContext,
       // Page-wide marking for a template that cannot mark one test's block (a flat all-reports template):
