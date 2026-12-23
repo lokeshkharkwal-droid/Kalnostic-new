@@ -13,6 +13,7 @@ import {
 } from './entities/pt-category.entity';
 import {
   CannotModifyGeneralPtCategoryException,
+  GeneralPtCategoryIsDefaultException,
   InvalidPtCategoryLabPanelListException,
   InvalidPtCategoryLabTestListException,
   PtCategoryMappingRequiredException,
@@ -211,6 +212,7 @@ export class PtCategoryService {
             updatedBy: actorId,
           },
         });
+        await this.ensureActiveDefault(tx, tenantId, branchId);
         return created.id;
       });
       return this.findById(id, tenantId, branchId);
@@ -289,6 +291,7 @@ export class PtCategoryService {
             : { disconnect: true };
         }
         await tx.ptCategory.update({ where: { id }, data });
+        await this.ensureActiveDefault(tx, tenantId, branchId);
       });
       return this.findById(id, tenantId, branchId);
     } catch (e) {
@@ -299,8 +302,11 @@ export class PtCategoryService {
 
   /**
    * Activate/inactivate a PT category from the settings table row switch.
-   * Inactive categories are excluded from the Create-Order options feed.
+   * Inactive categories are excluded from the Create-Order options feed. Switching
+   * the default category off makes "General" the default again.
    * @throws PtCategoryNotFoundException if missing/soft-deleted
+   * @throws GeneralPtCategoryIsDefaultException when switching "General" off while it
+   *   is the default
    */
   async setActive(
     id: string,
@@ -308,10 +314,17 @@ export class PtCategoryService {
     branchId: string,
     isActive: boolean,
   ): Promise<PtCategoryWithMappings> {
-    await this.findById(id, tenantId, branchId);
-    await this.prisma.ptCategory.update({
-      where: { id },
-      data: { isActive },
+    const existing = await this.findById(id, tenantId, branchId);
+    if (
+      !isActive &&
+      existing.isDefault &&
+      existing.categoryName === GENERAL_PT_CATEGORY_NAME
+    ) {
+      throw new GeneralPtCategoryIsDefaultException(id);
+    }
+    await this.prisma.withTenant(tenantId, async (tx) => {
+      await tx.ptCategory.update({ where: { id }, data: { isActive } });
+      await this.ensureActiveDefault(tx, tenantId, branchId);
     });
     return this.findById(id, tenantId, branchId);
   }
@@ -475,6 +488,41 @@ export class PtCategoryService {
         ...(exceptId ? { id: { not: exceptId } } : {}),
       },
       data: { isDefault: false },
+    });
+  }
+
+  /**
+   * Keep the rule "a branch always has one active default category": when a change
+   * left none, "General" becomes the default again and is switched on if it was off.
+   */
+  private async ensureActiveDefault(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string,
+  ): Promise<void> {
+    const current = await tx.ptCategory.findFirst({
+      where: {
+        tenantId,
+        branchId,
+        isDefault: true,
+        isActive: true,
+        deletedAt: null,
+      },
+      select: { id: true },
+    });
+    if (current) {
+      return;
+    }
+    // An inactive category may still hold the branch's one default slot.
+    await this.clearDefault(tx, tenantId, branchId);
+    await tx.ptCategory.updateMany({
+      where: {
+        tenantId,
+        branchId,
+        categoryName: GENERAL_PT_CATEGORY_NAME,
+        deletedAt: null,
+      },
+      data: { isDefault: true, isActive: true },
     });
   }
 

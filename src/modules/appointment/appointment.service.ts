@@ -5,11 +5,14 @@ import {
   AppointmentStatusHistory,
   ExternalIdFormat,
   ExternalIdPurpose,
+  PaymentStatus,
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SlotReservationService } from '../phlebotomist-schedule/slot-reservation.service';
 import { ExternalIdService } from '../registration-settings/external-id.service';
+import { RegistrationSettingsService } from '../registration-settings/registration-settings.service';
+import { AppointmentPaymentRequiredException } from '../order/exceptions/order.exceptions';
 import { PaginatedResult, paginated } from '../../common/dto/response.dto';
 import { CreateAppointmentDto } from './dto/create-appointment.dto';
 import { UpdateAppointmentStatusDto } from './dto/update-appointment-status.dto';
@@ -37,6 +40,7 @@ export class AppointmentService {
     private readonly prisma: PrismaService,
     private readonly slotReservation: SlotReservationService,
     private readonly externalIdService: ExternalIdService,
+    private readonly registrationSettingsService: RegistrationSettingsService,
   ) {}
 
   /**
@@ -385,6 +389,8 @@ export class AppointmentService {
    * @param dto new status + optional notes
    * @returns the updated appointment with its history
    * @throws AppointmentNotFoundException if missing/soft-deleted/other tenant/other branch
+   * @throws AppointmentPaymentRequiredException on a first check-in that is not fully
+   *   paid while the branch allows check-in for paid appointments only
    */
   async updateStatus(
     id: string,
@@ -400,6 +406,10 @@ export class AppointmentService {
       where: { appointmentId: id, tenantId, deletedAt: null },
       select: {
         branchId: true,
+        checkedInAt: true,
+        paymentStatus: true,
+        netAmount: true,
+        paidAmount: true,
         diagnostics: {
           select: {
             isHomeVisit: true,
@@ -410,6 +420,27 @@ export class AppointmentService {
         },
       },
     });
+    // "Allow Check-in for Paid Appointments Only" (Registration Settings →
+    // Appointment): the same rule OrderService.update applies to the Check-In
+    // form. Only the FIRST check-in counts, so reverting In Progress → Checked-In
+    // is never blocked.
+    if (
+      dto.status === AppointmentStatus.CHECKED_IN &&
+      order?.branchId &&
+      !order.checkedInAt &&
+      order.paymentStatus !== PaymentStatus.PAID
+    ) {
+      const settings = await this.registrationSettingsService.getForBranch(
+        tenantId,
+        order.branchId,
+      );
+      if (settings.Appointment_AllowCheckInForPaidAppointmentsOnly) {
+        throw new AppointmentPaymentRequiredException(
+          order.netAmount,
+          order.paidAmount,
+        );
+      }
+    }
     const reservation = this.homeVisitReservation(
       order?.branchId ?? null,
       order?.diagnostics,
