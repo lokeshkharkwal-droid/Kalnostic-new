@@ -13,11 +13,24 @@ import {
 /** A legacy MySQL row as an untyped bag; values are coerced at the edge. */
 export type LegacyRow = RowDataPacket & Record<string, unknown>;
 
-/** Trim a legacy value to a non-empty string, or null. */
+/** Trim a legacy value to a non-empty string, or null. The driver returns
+ *  string/number/boolean (dates as strings, `dateStrings: true`); anything else
+ *  (an object) is treated as absent rather than stringified to "[object Object]". */
 export function str(v: unknown): string | null {
   if (v === null || v === undefined) return null;
-  const s = String(v).trim();
-  return s === '' ? null : s;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    return s === '' ? null : s;
+  }
+  if (
+    typeof v === 'number' ||
+    typeof v === 'bigint' ||
+    typeof v === 'boolean'
+  ) {
+    return String(v);
+  }
+  if (v instanceof Date) return v.toISOString();
+  return null;
 }
 
 /** Coerce a legacy value to an integer, or null (non-integers included). */

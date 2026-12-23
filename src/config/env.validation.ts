@@ -127,4 +127,14 @@ export const envValidationSchema = Joi.object({
   PAYU_MERCHANT_KEY: Joi.string().allow('').optional(),
   PAYU_MERCHANT_SALT: Joi.string().allow('').optional(),
   PAYU_MODE: Joi.string().valid('sandbox', 'production').default('sandbox'),
+  // Legacy EzHealthTrack MySQL — source of the SiteAdmin "Import from Legacy Data"
+  // migration. All optional so the app boots without them; the import endpoint
+  // returns LEGACY_IMPORT_NOT_CONFIGURED when none are set. Supply either a URL
+  // or the discrete host/port/user/password/database parts.
+  LEGACY_MYSQL_URL: Joi.string().allow('').optional(),
+  LEGACY_MYSQL_HOST: Joi.string().allow('').optional(),
+  LEGACY_MYSQL_PORT: Joi.number().port().optional(),
+  LEGACY_MYSQL_USER: Joi.string().allow('').optional(),
+  LEGACY_MYSQL_PASSWORD: Joi.string().allow('').optional(),
+  LEGACY_MYSQL_DATABASE: Joi.string().allow('').optional(),
 });

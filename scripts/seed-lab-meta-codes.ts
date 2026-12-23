@@ -33,7 +33,7 @@ import {
   messageOf,
   str,
   type LegacyRow,
-} from './ezht-lab-meta/legacy-db';
+} from '../src/modules/legacy-import/legacy-db';
 
 const logger = new Logger('LabMetaCodeSeed');
 

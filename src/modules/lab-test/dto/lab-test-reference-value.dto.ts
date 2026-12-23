@@ -24,23 +24,24 @@ export class LabTestReferenceValueDto {
   @IsOptional()
   gender?: ReferenceGender;
 
+  // null = "no age bound" (all ages); @IsOptional skips validation for null.
   @IsInt()
   @Min(0)
   @IsOptional()
-  ageFrom?: number;
+  ageFrom?: number | null;
 
   @IsEnum(AgeUnit)
   @IsOptional()
-  ageFromUnit?: AgeUnit;
+  ageFromUnit?: AgeUnit | null;
 
   @IsInt()
   @Min(0)
   @IsOptional()
-  ageTo?: number;
+  ageTo?: number | null;
 
   @IsEnum(AgeUnit)
   @IsOptional()
-  ageToUnit?: AgeUnit;
+  ageToUnit?: AgeUnit | null;
 
   @IsString()
   @MinLength(1)
@@ -51,6 +52,12 @@ export class LabTestReferenceValueDto {
   @IsOptional()
   @MaxLength(255)
   displayOfReferenceRange?: string;
+
+  /** Free-text note for this reference value, ported from legacy `notes`. */
+  @IsString()
+  @IsOptional()
+  @MaxLength(1000)
+  notes?: string;
 
   /**
    * Position of this row in the test's whole Reference Value list (the

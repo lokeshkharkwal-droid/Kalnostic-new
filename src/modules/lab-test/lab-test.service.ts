@@ -362,10 +362,11 @@ const CATALOGUE_PARENT_SELECT: Record<CatalogueModel, Record<string, true>> = {
 interface PreviousRangeSettings {
   method: string | null;
   gender: ReferenceGender;
-  ageFrom: number;
-  ageFromUnit: AgeUnit;
-  ageTo: number;
-  ageToUnit: AgeUnit;
+  // Nullable since reference-range age bounds became nullable ("all ages" = NULL).
+  ageFrom: number | null;
+  ageFromUnit: AgeUnit | null;
+  ageTo: number | null;
+  ageToUnit: AgeUnit | null;
   unit: string | null;
   isDefault: boolean;
 }
@@ -6133,10 +6134,10 @@ export class LabTestService {
     const key = (r: {
       method?: string | null;
       gender?: ReferenceGender | null;
-      ageFrom?: number;
-      ageFromUnit?: AgeUnit;
-      ageTo?: number;
-      ageToUnit?: AgeUnit;
+      ageFrom?: number | null;
+      ageFromUnit?: AgeUnit | null;
+      ageTo?: number | null;
+      ageToUnit?: AgeUnit | null;
     }): string => {
       const { from, to } = this.ageBoundsOf(r);
       return `${(r.method ?? '').trim()}\u0000${r.gender ?? ReferenceGender.ALL}\u0000${ageRangeKey(from, to)}`;
@@ -6465,10 +6466,10 @@ export class LabTestService {
       method?: string;
       unit?: string;
       gender?: ReferenceGender;
-      ageFrom?: number;
-      ageFromUnit?: AgeUnit;
-      ageTo?: number;
-      ageToUnit?: AgeUnit;
+      ageFrom?: number | null;
+      ageFromUnit?: AgeUnit | null;
+      ageTo?: number | null;
+      ageToUnit?: AgeUnit | null;
       isDefault?: boolean;
     }>,
     parameterCode: string,
@@ -6612,10 +6613,10 @@ export class LabTestService {
    * @throws ValidationException when Age From is later than Age To for some birth date
    */
   private assertAgeBounds(r: {
-    ageFrom?: number;
-    ageFromUnit?: AgeUnit;
-    ageTo?: number;
-    ageToUnit?: AgeUnit;
+    ageFrom?: number | null;
+    ageFromUnit?: AgeUnit | null;
+    ageTo?: number | null;
+    ageToUnit?: AgeUnit | null;
   }): void {
     const from = {
       value: r.ageFrom ?? 0,
@@ -6635,10 +6636,10 @@ export class LabTestService {
    * calendar (see `common/utils/age-bounds.util.ts`), never converted to a fixed number of days.
    */
   private ageBoundsOf(r: {
-    ageFrom?: number;
-    ageFromUnit?: AgeUnit;
-    ageTo?: number;
-    ageToUnit?: AgeUnit;
+    ageFrom?: number | null;
+    ageFromUnit?: AgeUnit | null;
+    ageTo?: number | null;
+    ageToUnit?: AgeUnit | null;
   }): { from: AgeBound; to: AgeBound } {
     return {
       from: { value: r.ageFrom ?? 0, unit: r.ageFromUnit ?? AgeUnit.YEARS },
@@ -6681,10 +6682,10 @@ export class LabTestService {
       method?: string;
       unit?: string;
       gender?: ReferenceGender;
-      ageFrom?: number;
-      ageFromUnit?: AgeUnit;
-      ageTo?: number;
-      ageToUnit?: AgeUnit;
+      ageFrom?: number | null;
+      ageFromUnit?: AgeUnit | null;
+      ageTo?: number | null;
+      ageToUnit?: AgeUnit | null;
       lowerLimit?: number;
       upperLimit?: number;
     }>,
@@ -6714,10 +6715,10 @@ export class LabTestService {
   private assertNoRangeOverlapWithinGroup(
     group: Array<{
       gender?: ReferenceGender;
-      ageFrom?: number;
-      ageFromUnit?: AgeUnit;
-      ageTo?: number;
-      ageToUnit?: AgeUnit;
+      ageFrom?: number | null;
+      ageFromUnit?: AgeUnit | null;
+      ageTo?: number | null;
+      ageToUnit?: AgeUnit | null;
       lowerLimit?: number;
       upperLimit?: number;
     }>,
