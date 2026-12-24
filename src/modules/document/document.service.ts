@@ -4,10 +4,10 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { CategoryService } from '../category/category.service';
 import { DepartmentService } from '../department/department.service';
-import { BranchService } from '../branch/branch.service';
 import { CreateDocumentDto } from './dto/create-document.dto';
 import { UpdateDocumentDto } from './dto/update-document.dto';
 import { ListDocumentsQueryDto } from './dto/list-documents-query.dto';
+import { DocumentScope, scopedWhere } from './document-scope';
 import {
   DOCUMENT_INCLUDE,
   DocumentVersionEntity,
@@ -45,9 +45,11 @@ function toNullableDate(value?: string | null): Date | null {
 }
 
 /**
- * Document management. Tenant-scoped + branch-level (CLAUDE.md §4.6). Every query
- * carries `tenantId` + `branchId` (defence in depth on top of RLS, §4.3) and
- * filters soft-deleted rows. The `Document` row is the current/active version;
+ * Document management for the Branch Admin and Business Admin sections. Every method
+ * takes a `DocumentScope` (section + tenant + branch), so neither section can read or
+ * change the other's documents — an id from the other section is simply not found.
+ * Every query carries the scope (defence in depth on top of RLS, §4.3) and filters
+ * soft-deleted rows. The `Document` row is the current/active version;
  * an immutable snapshot of every version is preserved in `DocumentVersion`, which
  * is never updated or deleted. Catalogue + author references are validated via
  * the exported services / staff lookup (never a direct cross-module file import,
@@ -59,49 +61,24 @@ export class DocumentService {
     private readonly prisma: PrismaService,
     private readonly categoryService: CategoryService,
     private readonly departmentService: DepartmentService,
-    private readonly branchService: BranchService,
   ) {}
 
   /**
-   * Build the base `where` for a document query, scoped to the tenant, active
-   * (non-soft-deleted) rows, and — when `branchId` is supplied — a single
-   * branch. A supplied `branchId` is verified to belong to the tenant first
-   * (§4.5); absent → all branches of the tenant. This is the single place that
-   * decides branch scope for reads.
-   * @throws BranchNotFoundException if `branchId` is not a branch of the tenant
-   */
-  private async scopedWhere(
-    tenantId: string,
-    branchId?: string,
-  ): Promise<Prisma.DocumentWhereInput> {
-    if (branchId) {
-      await this.branchService.findById(branchId, tenantId);
-    }
-    return {
-      tenantId,
-      deletedAt: null,
-      ...(branchId ? { branchId } : {}),
-    };
-  }
-
-  /**
    * Create a document and seed version 1 of its history (one transaction).
-   * @param tenantId owning tenant (from context)
-   * @param branchId owning branch (active branch from the JWT) — `null` for a
-   *   tenant-level document created by a Business Admin (no active branch)
+   * @param scope the section (and branch) that will own the document
    * @param dto validated document payload
    * @param actorId person id of the creator (recorded on the version)
    * @returns the created document with its catalogue relations
    * @throws DocumentNumberConflictException if the number is taken in the scope
    */
   async create(
-    tenantId: string,
-    branchId: string | null,
+    scope: DocumentScope,
     dto: CreateDocumentDto,
     actorId: string,
   ): Promise<DocumentWithRelations> {
+    const { tenantId, section, branchId } = scope;
     await this.validateRefs(tenantId, dto);
-    await this.assertNumberAvailable(tenantId, branchId, dto.documentNumber);
+    await this.assertNumberAvailable(scope, dto.documentNumber);
 
     const snapshot: DocumentSnapshotFields = {
       documentNumber: dto.documentNumber,
@@ -124,6 +101,7 @@ export class DocumentService {
       const doc = await tx.document.create({
         data: {
           tenantId,
+          section,
           branchId,
           ...snapshot,
           version: dto.version,
@@ -149,19 +127,15 @@ export class DocumentService {
   }
 
   /**
-   * Fetch one active document scoped to its tenant (and branch when supplied).
-   * @param branchId optional branch scope — omit for a tenant-wide lookup
-   *   (Business Admin views a document that may live in any branch)
-   * @throws DocumentNotFoundException if missing or soft-deleted
-   * @throws BranchNotFoundException if `branchId` is not a branch of the tenant
+   * Fetch one active document of the scope.
+   * @throws DocumentNotFoundException if missing, soft-deleted or in another scope
    */
   async findById(
     id: string,
-    tenantId: string,
-    branchId?: string,
+    scope: DocumentScope,
   ): Promise<DocumentWithRelations> {
     const doc = await this.prisma.document.findFirst({
-      where: { id, ...(await this.scopedWhere(tenantId, branchId)) },
+      where: { id, ...scopedWhere(scope) },
       include: DOCUMENT_INCLUDE,
     });
     if (!doc) {
@@ -171,21 +145,18 @@ export class DocumentService {
   }
 
   /**
-   * List active documents (offset pagination), newest first. Scope is decided by
-   * `query.branchId`: present → that branch only (verified against the tenant);
-   * absent → all branches of the tenant (Business Admin). Optional filters:
-   * case-insensitive `search` (matches `documentNumber` or `title`), status,
-   * document type, category, department.
-   * @throws BranchNotFoundException if `query.branchId` is not a tenant branch
+   * List the scope's active documents (offset pagination), newest first. Optional
+   * filters: case-insensitive `search` (matches `documentNumber` or `title`),
+   * status, document type, category, department.
    */
   async findAll(
-    tenantId: string,
+    scope: DocumentScope,
     query: ListDocumentsQueryDto,
   ): Promise<PaginatedResult<DocumentWithRelations>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const where: Prisma.DocumentWhereInput = {
-      ...(await this.scopedWhere(tenantId, query.branchId)),
+      ...scopedWhere(scope),
       ...(query.status ? { status: query.status } : {}),
       ...(query.documentType ? { documentType: query.documentType } : {}),
       ...(query.categoryId ? { categoryId: query.categoryId } : {}),
@@ -213,16 +184,13 @@ export class DocumentService {
    * Exact document count per status for the caller's scope, computed in the
    * database (one `count` per status in a single transaction — the parallel-count
    * pattern used by `TenantService.getDashboardCounts`). Every `DocumentStatus`
-   * key is always present (0 when none). Scope follows `branchId`: present → that
-   * branch (verified); absent → all branches of the tenant. Counts describe the
-   * full status distribution and are **not** narrowed by list filters.
-   * @throws BranchNotFoundException if `branchId` is not a branch of the tenant
+   * key is always present (0 when none). Counts describe the full status
+   * distribution and are **not** narrowed by list filters.
    */
   async getStatusSummary(
-    tenantId: string,
-    branchId?: string,
+    scope: DocumentScope,
   ): Promise<Record<DocumentStatus, number>> {
-    const base = await this.scopedWhere(tenantId, branchId);
+    const base = scopedWhere(scope);
     const statuses = Object.values(DocumentStatus);
     const counts = await this.prisma.$transaction(
       statuses.map((status) =>
@@ -243,17 +211,18 @@ export class DocumentService {
    * row is updated in place and a fresh immutable snapshot (next `versionNo`) is
    * appended; all earlier snapshots are untouched. The new `version` string must
    * be unique within the document.
+   * @throws DocumentNotFoundException if the document is not in the scope
    * @throws DocumentVersionConflictException if `version` is already used
    * @throws DocumentNumberConflictException if a changed number collides
    */
   async update(
     id: string,
-    tenantId: string,
-    branchId: string | null,
+    scope: DocumentScope,
     dto: UpdateDocumentDto,
     actorId: string,
   ): Promise<DocumentWithRelations> {
-    const current = await this.findById(id, tenantId, branchId ?? undefined);
+    const { tenantId, branchId } = scope;
+    const current = await this.findById(id, scope);
     await this.validateRefs(tenantId, dto);
 
     // The version string must introduce a new, unique value for this document.
@@ -269,14 +238,7 @@ export class DocumentService {
       dto.documentNumber !== undefined &&
       dto.documentNumber !== current.documentNumber
     ) {
-      // Uniqueness is checked in the document's own scope, not the caller's —
-      // a Business Admin (branchId null) may edit a branch-level document.
-      await this.assertNumberAvailable(
-        tenantId,
-        current.branchId,
-        dto.documentNumber,
-        id,
-      );
+      await this.assertNumberAvailable(scope, dto.documentNumber, id);
     }
 
     const next: DocumentSnapshotFields = {
@@ -328,9 +290,7 @@ export class DocumentService {
       await tx.documentVersion.create({
         data: {
           tenantId,
-          // Mirror the document's own branch so the row and its version stay
-          // consistent regardless of the caller's active branch.
-          branchId: current.branchId,
+          branchId,
           documentId: id,
           versionNo: nextNo,
           version: dto.version,
@@ -343,16 +303,17 @@ export class DocumentService {
   }
 
   /**
-   * Soft-delete a document (sets `deletedAt`; version snapshots are preserved).
+   * Soft-delete a document (sets `deletedAt`; version snapshots and the stored
+   * file are preserved).
+   * @throws DocumentNotFoundException if the document is not in the scope
    */
   async remove(
     id: string,
-    tenantId: string,
-    branchId: string | null,
+    scope: DocumentScope,
     actorId: string,
   ): Promise<DocumentWithRelations> {
-    await this.findById(id, tenantId, branchId ?? undefined);
-    return this.prisma.withTenant(tenantId, async (tx) => {
+    await this.findById(id, scope);
+    return this.prisma.withTenant(scope.tenantId, async (tx) => {
       return tx.document.update({
         where: { id },
         data: { deletedAt: new Date(), updatedBy: actorId },
@@ -363,19 +324,18 @@ export class DocumentService {
 
   /**
    * List the complete, read-only version history of a document (newest first).
-   * @throws DocumentNotFoundException if the document is missing
+   * @throws DocumentNotFoundException if the document is not in the scope
    */
   async findVersions(
     id: string,
-    tenantId: string,
-    branchId: string | undefined,
+    scope: DocumentScope,
     page = 1,
     limit = 20,
   ): Promise<PaginatedResult<DocumentVersionEntity>> {
-    await this.findById(id, tenantId, branchId);
+    await this.findById(id, scope);
     const where: Prisma.DocumentVersionWhereInput = {
       documentId: id,
-      tenantId,
+      tenantId: scope.tenantId,
     };
     const data = await this.prisma.documentVersion.findMany({
       where,
@@ -394,12 +354,11 @@ export class DocumentService {
   async findVersionById(
     id: string,
     versionId: string,
-    tenantId: string,
-    branchId?: string,
+    scope: DocumentScope,
   ): Promise<DocumentVersionEntity> {
-    await this.findById(id, tenantId, branchId);
+    await this.findById(id, scope);
     const version = await this.prisma.documentVersion.findFirst({
-      where: { id: versionId, documentId: id, tenantId },
+      where: { id: versionId, documentId: id, tenantId: scope.tenantId },
     });
     if (!version) {
       throw new DocumentVersionNotFoundException(id, versionId);
@@ -450,29 +409,24 @@ export class DocumentService {
   }
 
   /**
-   * Throw if another active document in the same scope already uses
-   * `documentNumber`. Scope is the branch for branch-level docs, or the
-   * tenant-level set (`branchId === null`) for Business-Admin documents.
+   * Throw if another active document of the scope already uses `documentNumber`.
    * @param excludeId optional document id to exclude (the row being updated)
    */
   private async assertNumberAvailable(
-    tenantId: string,
-    branchId: string | null,
+    scope: DocumentScope,
     documentNumber: string,
     excludeId?: string,
   ): Promise<void> {
     const dup = await this.prisma.document.findFirst({
       where: {
-        tenantId,
-        branchId,
+        ...scopedWhere(scope),
         documentNumber,
-        deletedAt: null,
         ...(excludeId ? { NOT: { id: excludeId } } : {}),
       },
       select: { id: true },
     });
     if (dup) {
-      throw new DocumentNumberConflictException(documentNumber);
+      throw new DocumentNumberConflictException(documentNumber, scope.section);
     }
   }
 }

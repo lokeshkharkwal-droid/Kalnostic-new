@@ -1,4 +1,4 @@
-import { DocumentStatus, DocumentType } from '@prisma/client';
+import { DocumentSection, DocumentStatus, DocumentType } from '@prisma/client';
 import {
   IsEnum,
   IsOptional,
@@ -9,19 +9,14 @@ import {
 import { PaginationQueryDto } from '../../../common/dto/pagination-query.dto';
 
 /**
- * Query DTO for listing documents — offset pagination plus optional filters.
- * All filters are scoped to the caller's tenant + active branch in the service.
+ * Query DTO for listing documents — offset pagination, the required section and
+ * optional filters, all applied within the caller's scope (`documentScope`).
  * `search` matches the `documentNumber` or `title` (case-insensitive).
  */
 export class ListDocumentsQueryDto extends PaginationQueryDto {
-  /**
-   * Scope the list to a single branch. Present → only that branch's documents
-   * (verified to belong to the caller's tenant); absent → all branches of the
-   * tenant. Never trusted blindly — the service validates ownership (§4.5).
-   */
-  @IsUUID()
-  @IsOptional()
-  branchId?: string;
+  /** Whose documents to list (see `DocumentSectionQueryDto`). */
+  @IsEnum(DocumentSection)
+  section: DocumentSection;
 
   /** Case-insensitive match against the document number or title. */
   @IsOptional()

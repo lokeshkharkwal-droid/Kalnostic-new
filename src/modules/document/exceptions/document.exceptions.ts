@@ -1,7 +1,8 @@
 import { HttpStatus } from '@nestjs/common';
+import { DocumentSection } from '@prisma/client';
 import { KaltrosException } from '../../../common/exceptions/kaltros.exception';
 
-/** 404 — document not found within the caller's tenant/branch. */
+/** 404 — document not found within the caller's section (and tenant/branch). */
 export class DocumentNotFoundException extends KaltrosException {
   constructor(id: string) {
     super(
@@ -25,12 +26,26 @@ export class DocumentVersionNotFoundException extends KaltrosException {
   }
 }
 
-/** 409 — another active document in this branch already uses this number. */
+/** 400 — Branch Admin documents need an active branch, and the JWT has none. */
+export class DocumentBranchRequiredException extends KaltrosException {
+  constructor() {
+    super(
+      'DOCUMENT_BRANCH_REQUIRED',
+      'Select a branch to manage Branch Admin documents',
+      {},
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/** 409 — another active document of the section already uses this number. */
 export class DocumentNumberConflictException extends KaltrosException {
-  constructor(documentNumber: string) {
+  constructor(documentNumber: string, section: DocumentSection) {
     super(
       'DOCUMENT_NUMBER_CONFLICT',
-      'A document with this number already exists in this branch',
+      section === DocumentSection.BRANCH_ADMIN
+        ? 'A document with this number already exists in this branch'
+        : 'A document with this number already exists in Business Admin',
       { documentNumber },
       HttpStatus.CONFLICT,
     );

@@ -337,6 +337,13 @@ enum DocumentType {
   OTHER
 }
 
+/// The console a controlled document belongs to. The two sections never share a
+/// document: each reads and changes only its own.
+enum DocumentSection {
+  BRANCH_ADMIN
+  BUSINESS_ADMIN
+}
+
 /// Lifecycle state of a controlled document.
 enum DocumentStatus {
   DRAFT
@@ -2402,8 +2409,9 @@ model Category {
   @@map("categories")
 }
 
-/// A controlled document (SOP, policy, certificate, etc.). Tenant-scoped +
-/// branch-level (CLAUDE.md §4.6). This row is the **current/active** version —
+/// A controlled document (SOP, policy, certificate, etc.) of ONE section: Branch
+/// Admin (branch-level) or Business Admin (tenant-level). Tenant-scoped (CLAUDE.md
+/// §4.6). This row is the **current/active** version —
 /// it is updated in place on every edit to mirror the newest version, while an
 /// immutable snapshot of every version (including the current one) is preserved
 /// in `DocumentVersion`. Catalogue links (`category`, `department`) are Prisma
@@ -2413,12 +2421,21 @@ model Document {
   id       String @id @default(uuid())
   tenantId String @map("tenant_id")
 
-  /// Owning branch for branch-level documents (Branch Admin). NULL for
-  /// tenant-level documents managed by a Business Admin (no active branch).
+  /// The console that owns the document. Always set by the caller's page, never
+  /// inferred from the session's branch.
+  section DocumentSection
+
+  /// Owning branch: always set for BRANCH_ADMIN, always NULL for BUSINESS_ADMIN
+  /// (`documents_section_branch_check` in prisma/rls.sql).
   branchId String? @map("branch_id")
 
-  /// Required human-facing document number. Unique per branch among active rows
-  /// (partial unique index in prisma/rls.sql).
+  /// Set only on the Business Admin copies made when the sections were separated:
+  /// the Branch Admin document it was copied from (logical ref; not kept in sync).
+  copiedFromId String? @map("copied_from_id")
+
+  /// Required human-facing document number. Unique among active rows per branch
+  /// (BRANCH_ADMIN) or per tenant (BUSINESS_ADMIN) — partial unique indexes in
+  /// prisma/rls.sql.
   documentNumber String       @map("document_number")
   documentType   DocumentType @map("document_type")
   title          String
@@ -9016,7 +9033,7 @@ model PaymentDetails {
   // Settlement links that consolidated this collected payment (back-relation).
   // A payment may back multiple active links (partial re-settlement); it is
   // ineligible for a new settlement once its collected amount is fully reserved.
-  settlementLinks SettlementSourcePayment[]
+  settlementLinks  SettlementSourcePayment[]
 
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")

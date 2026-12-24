@@ -5,9 +5,13 @@ meta {
 }
 
 post {
-  url: {{baseUrl}}/documents
+  url: {{baseUrl}}/documents?section=BUSINESS_ADMIN
   body: json
   auth: bearer
+}
+
+params:query {
+  section: BUSINESS_ADMIN
 }
 
 headers {
@@ -57,21 +61,19 @@ tests {
 docs {
   🔒 **RBAC:** requires ANY of `business_admin:document_management__add_document`, `branch_admin:document_management__add_document` — enforced by `PermissionGuard` (`@RequirePermission` / `@RequireAnyPermission`). A caller whose effective permissions (user override ?? branch-role override ?? role baseline) lack this get **403 `PERMISSION_DENIED`**; the `business_admin` / `administrator` roles bypass all checks, so `{{businessAccessToken}}` (an admin) still succeeds here.
   
-  Create a controlled document in the caller's ACTIVE BRANCH and seed version 1
-  of its preserved history. Captures `documentId`.
+  Create a controlled document in one SECTION and seed version 1 of its preserved history. Captures `documentId`.
   
-  ## Context (important)
+  ## Section (important)
   
-  Documents are tenant-scoped AND branch-level. The branch is taken from the
-  JWT's `active_branch_id` (`@CurrentProfile()`) — NOT from the body. You must
-  call this with a business token that has an ACTIVE BRANCH (e.g. a staff login
-  with a branch profile). A tenant-level token (e.g. `business_admin` with
-  `active_branch_id = null`) is rejected with 400 `BRANCH_CONTEXT_REQUIRED`.
+  `section` (query, REQUIRED) picks whose documents to work with — `BRANCH_ADMIN`
+  (the JWT's active branch; none → 400 `DOCUMENT_BRANCH_REQUIRED`) or
+  `BUSINESS_ADMIN` (the whole business; the active branch is ignored). The sections
+  are independent: a document of the other one → 404. Missing/unknown → 400.
   
   ## Fields
   
-  - `documentNumber` — REQUIRED, ≤ 120 chars. Unique per branch among active
-    documents → 409 `DOCUMENT_NUMBER_CONFLICT` otherwise.
+  - `documentNumber` — REQUIRED, ≤ 120 chars. Unique among the section's active
+    documents (per branch for `BRANCH_ADMIN`) → 409 `DOCUMENT_NUMBER_CONFLICT` otherwise.
   - `documentType` — REQUIRED enum: `SOP`, `POLICY`, `FORM`, `CERTIFICATE`,
     `ACCREDITATION`, `QC_DOCUMENT`, `WORK_INSTRUCTION`, `OTHER`.
   - `title` — REQUIRED, ≤ 255 chars.
