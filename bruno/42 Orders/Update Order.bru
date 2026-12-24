@@ -96,11 +96,17 @@ docs {
     **removes** it (soft-deletes the row). Only items whose `id` explicitly appears
     in the request are kept; all others are dropped.
 
-  **Removing a test whose report has already been filled or generated is blocked:**
-  if any item being removed has an associated `LabReport` that has been filled or
-  generated (report is not in its initial empty state), the request is rejected with
-  422 `TEST_NOT_DELETABLE_AFTER_REPORT`. The entire update rolls back — no items are
-  added, removed, or reordered, and the order is left unchanged.
+  **Removing a test the lab has already started on is blocked** (same rule as the
+  Delete choice in Sync price): if any item being removed has an accepted sample
+  (Accepted, Acquired, Halt, Error, Stored, Sent internal, Forwarded external,
+  Outsourced, Returned or Discarded) or ANY live `LabReport` (also Saved or
+  Validation Pending), and always once a report is Approved or Published, the request
+  is rejected with 422 `TEST_NOT_DELETABLE_AFTER_REPORT`. The message says why (sample
+  accepted / result entered / report approved). A test not collected, or collected but
+  not yet accepted, can still be removed. The entire update rolls back — no items are
+  added, removed, or reordered, and the order is left unchanged. The get-one response
+  lists the locked lines in `removeBlockedItemIds` (the screen greys their remove
+  button). Cancel Order keeps its own, looser rule on purpose.
 
   **Refundable-surplus on removal:** removing paid tests can cause the recomputed
   order net (`netAmount`) to drop below the amount already paid. This is intentional

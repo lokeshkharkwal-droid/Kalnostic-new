@@ -19,7 +19,9 @@ docs {
 
   Approving a PROVISIONAL report uses the same dialog and signatory selection. Any live released
   version is marked SUPERSEDED_BY_FINAL and the pointer is cleared, so Registration / B2B print the
-  final report, which carries "This final report supersedes provisional report(s) issued on ...".
+  final report. The final report offers the sentence "This final report supersedes provisional report(s) issued on ..."
+  as the print-template tag `{supersedes_provisional_text}` (empty on other reports); the backend no longer adds it to the
+  print by itself, so a template shows it where it wants, or not at all.
 
   If "09 Validate" deferred this report (`reportingDeferredUntil` set, in the
   future), Approve is blocked until that time passes — 422

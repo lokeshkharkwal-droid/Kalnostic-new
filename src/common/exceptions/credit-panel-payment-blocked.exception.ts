@@ -14,7 +14,7 @@ export class CreditPanelPaymentBlockedException extends KaltrosException {
   ) {
     super(
       'PAYMENT_BLOCKED_CREDIT_PANEL_ORDER',
-      "This order is billed to a Credit panel, so the panel's payment must be recorded on its invoice. A payment cannot be taken on the order itself.",
+      "This order is billed to a Credit panel, so a payment cannot be taken on the order itself. The panel pays through an invoice: create the invoice in Finance (Reports → Outstandings, B2B tab), then record the panel's payment on that invoice.",
       { orderId, action },
       HttpStatus.CONFLICT,
     );

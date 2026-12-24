@@ -3673,7 +3673,7 @@ tagged with the old name — there is no cascade or reference-count warning.</di
   the working copy. <b>The backend adds no provisional look of its own</b> (no banner, watermark, disclaimer or extra rows; changed 2026-12-21): the print
   template shows it from the tags below, so a template that does not use them prints a provisional copy like a final one; patients never see it (the public and patient-portal pages show Provisional as Result Done / not published). Edit Report
   sends it back to Saved but keeps the released copy live. Approve (from Result Done or Provisional) marks the live copy
-  <code>SUPERSEDED_BY_FINAL</code> and the final print says "This final report supersedes provisional report(s) issued on …". Reject
+  <code>SUPERSEDED_BY_FINAL</code> and the final report offers "This final report supersedes provisional report(s) issued on …" as the print-template tag <code>{supersedes_provisional_text}</code> (the backend no longer prints it by itself). Reject
   (Validation Pending or Provisional) marks it <code>REJECTED</code>; Re-Run marks it <code>WITHDRAWN_RERUN</code>. A live released copy
   still blocks order cancel, return to sender and test removal, and counts as done in the order status.</p>
   <p><b>Print template tags.</b> <code>{report_status}</code> prints the report's raw status key (<code>PENDING</code>, <code>PARTIAL_PENDING</code>, <code>SAVED</code>,
