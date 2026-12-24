@@ -628,7 +628,7 @@ describe('print context around provisional versions', () => {
     ).not.toHaveBeenCalled();
   });
 
-  it('a final report that replaced provisional copies says so, on its first row', async () => {
+  it('a final report that replaced provisional copies offers the sentence as a tag and adds no row to the results', async () => {
     const { apply } = printService({
       findMany: [{ releasedAt: new Date('2026-12-05T05:00:00Z') }],
     });
@@ -640,9 +640,22 @@ describe('print context around provisional versions', () => {
     expect(ctx.variables.supersedes_provisional_text).toContain(
       'This final report supersedes provisional report(s) issued on',
     );
-    expect(String(ctx.sections.results[0]?.observed1)).toContain(
+    // The backend adds nothing to the printed results (2026-12-23): the template decides whether to show the sentence.
+    expect(JSON.stringify(ctx.sections.results)).not.toContain(
       'supersedes provisional report(s)',
     );
+    expect(ctx.sections.results).toEqual(LIVE.sections.results);
+  });
+
+  it('a final report whose provisional copies were never superseded gets no sentence and no row', async () => {
+    const { apply } = printService({ findMany: [] });
+    const ctx = await apply({
+      ...REPORT,
+      status: LabReportStatus.APPROVED,
+      lastReleasedVersionId: null,
+    });
+    expect(ctx.variables.supersedes_provisional_text).toBeUndefined();
+    expect(ctx.sections.results).toEqual(LIVE.sections.results);
   });
 
   it('a normal report that never had a provisional copy is untouched', async () => {
@@ -699,11 +712,13 @@ describe('template tags for status and provisional (single-test Latte context)',
             report_status_label: string;
             is_provisional: boolean;
             provisional_released_at: string;
+            supersedes_provisional_text: string;
           }>;
           report_status: string;
           report_status_label: string;
           is_provisional: string;
           provisional_released_at: string;
+          supersedes_provisional_text: string;
         };
       }
     ).buildTestLatteContext({ variables, sections: { results: [] } });
@@ -738,6 +753,41 @@ describe('template tags for status and provisional (single-test Latte context)',
     expect(ctx.tests[0]?.report_status).toBe('APPROVED');
     expect(ctx.tests[0]?.report_status_label).toBe('Approved');
     expect(ctx.is_provisional).toBe('');
+  });
+});
+
+describe('{supersedes_provisional_text}: the sentence is a tag the template places itself', () => {
+  const latte = (variables: Record<string, string>) =>
+    (
+      Object.create(LabReportService.prototype) as unknown as {
+        buildTestLatteContext: (c: unknown) => {
+          tests: Array<{ supersedes_provisional_text: string }>;
+          supersedes_provisional_text: string;
+        };
+      }
+    ).buildTestLatteContext({ variables, sections: { results: [] } });
+
+  it('a final report that replaced provisional copies: the sentence is available per test and as the flat tag', () => {
+    const sentence =
+      'This final report supersedes provisional report(s) issued on 05 Dec 2026 10:30.';
+    const ctx = latte({
+      report_status: 'APPROVED',
+      report_status_label: 'Approved',
+      is_provisional: '',
+      supersedes_provisional_text: sentence,
+    });
+    expect(ctx.tests[0]?.supersedes_provisional_text).toBe(sentence);
+    expect(ctx.supersedes_provisional_text).toBe(sentence);
+  });
+
+  it('any other report: the tag is present and empty, so the plain tag never prints as literal text', () => {
+    const ctx = latte({
+      report_status: 'APPROVED',
+      report_status_label: 'Approved',
+      is_provisional: '',
+    });
+    expect(ctx.tests[0]?.supersedes_provisional_text).toBe('');
+    expect(ctx.supersedes_provisional_text ?? '').toBe('');
   });
 });
 

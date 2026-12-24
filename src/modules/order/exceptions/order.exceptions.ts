@@ -1047,16 +1047,35 @@ export class BillCopyPrintNotAllowedForUnpaidException extends KaltrosException 
 }
 
 /**
- * 422 — a test cannot be removed from an order because its report has already
- * been filled/generated (LabReport at SAVED or beyond). `testName` is the
- * offending line for the client message; `orderItemId` is logged in context.
+ * 422 — a test cannot be removed from an order because the lab has already started on it
+ * (an accepted sample, or a live report; same rule as the Delete choice in Sync price).
+ * `testName` is the offending line for the client message; `orderItemId` and `reason` are
+ * logged in context. The error code stays `TEST_NOT_DELETABLE_AFTER_REPORT`: the screen
+ * reacts to that code. `reason` only picks the wording of the message.
  */
 export class TestNotDeletableAfterReportException extends KaltrosException {
-  constructor(orderItemId: string, testName: string | null) {
+  constructor(
+    orderItemId: string,
+    testName: string | null,
+    reason:
+      | 'REPORT_APPROVED'
+      | 'RESULT_ENTERED'
+      | 'SAMPLE_ACCEPTED'
+      | null = null,
+  ) {
+    const name = `The test "${testName ?? 'selected test'}"`;
+    const why =
+      reason === 'SAMPLE_ACCEPTED'
+        ? 'its sample has already been accepted and lab work has started'
+        : reason === 'REPORT_APPROVED'
+          ? 'its report is already approved or published'
+          : reason === 'RESULT_ENTERED'
+            ? 'a result has already been entered for it'
+            : 'its report is already filled or generated';
     super(
       'TEST_NOT_DELETABLE_AFTER_REPORT',
-      `The test "${testName ?? 'selected test'}" cannot be removed because its report is already filled or generated`,
-      { orderItemId, testName },
+      `${name} cannot be removed because ${why}`,
+      { orderItemId, testName, reason },
       HttpStatus.UNPROCESSABLE_ENTITY,
     );
   }

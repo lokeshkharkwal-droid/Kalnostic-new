@@ -1,6 +1,7 @@
 import {
   AppointmentStatus,
   LabReportStatus,
+  SampleStatus,
   OrderStatus,
 } from '@prisma/client';
 import { OrderService } from './order.service';
@@ -55,6 +56,11 @@ describe('OrderService.update — historical price snapshot', () => {
         status: LabReportStatus;
         lastReleasedVersionId: string | null;
       }>;
+      /** What the in-transaction re-check reads for the samples carrying the removed lines. */
+      txSamples?: Array<{
+        orderItemId: string;
+        sample: { status: SampleStatus };
+      }>;
     } = {},
   ) => {
     const master = [testRow('A', 700), testRow('B', 400), testRow('C', 250)];
@@ -95,12 +101,14 @@ describe('OrderService.update — historical price snapshot', () => {
       txCalls.push('recheck');
       return Promise.resolve(opts.txReports ?? []);
     });
+    const txSampleFind = jest.fn(() => Promise.resolve(opts.txSamples ?? []));
     const tx = new Proxy(
       {
         orderItem: txItem,
         // the update takes a row lock on the removed lines' reports, then re-checks them
         $queryRaw: txQueryRaw,
         labReport: { findMany: txReportFind },
+        orderSampleTest: { findMany: txSampleFind },
       },
       {
         get: (t, k: string) =>
@@ -129,6 +137,7 @@ describe('OrderService.update — historical price snapshot', () => {
       },
       branchLabPanel: { findMany: jest.fn().mockResolvedValue([]) },
       labReport: { findMany: jest.fn().mockResolvedValue([]) },
+      orderSampleTest: { findMany: jest.fn().mockResolvedValue([]) },
       withTenant: jest.fn((_t: string, fn: (t: unknown) => unknown) => fn(tx)),
     };
     const autoMock = () =>
@@ -277,6 +286,53 @@ describe('OrderService.update — historical price snapshot', () => {
         run(ctx, [{ id: 'iB', branchLabTestId: 'B' }]),
       ).rejects.toBeInstanceOf(TestNotDeletableAfterReportException);
       expect(ctx.txItem.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses with 422 when the removed line has an accepted sample, even with no report yet', async () => {
+      // a sample accepted after the early check (the lab took the tube in): the line cannot go
+      const ctx = build(OrderStatus.ORDER, undefined, {
+        txSamples: [
+          { orderItemId: 'iA', sample: { status: SampleStatus.ACCEPTED } },
+        ],
+      });
+      const err: unknown = await run(ctx, [
+        { id: 'iB', branchLabTestId: 'B' },
+      ]).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(TestNotDeletableAfterReportException);
+      const e = err as TestNotDeletableAfterReportException;
+      expect(e.errorCode).toBe('TEST_NOT_DELETABLE_AFTER_REPORT');
+      expect(
+        (e.getResponse() as { error: { message: string } }).error.message,
+      ).toContain('sample has already been accepted');
+      expect(ctx.txItem.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses when the report is only Saved or Validation Pending (the old rule let these go)', async () => {
+      for (const status of [
+        LabReportStatus.SAVED,
+        LabReportStatus.VALIDATION_PENDING,
+      ]) {
+        const ctx = build(OrderStatus.ORDER, undefined, {
+          txReports: [
+            { orderItemId: 'iA', status, lastReleasedVersionId: null },
+          ],
+        });
+        await expect(
+          run(ctx, [{ id: 'iB', branchLabTestId: 'B' }]),
+        ).rejects.toBeInstanceOf(TestNotDeletableAfterReportException);
+        expect(ctx.txItem.updateMany).not.toHaveBeenCalled();
+      }
+    });
+
+    it('still removes a line whose sample is only collected (not accepted yet)', async () => {
+      const ctx = build(OrderStatus.ORDER, undefined, {
+        txSamples: [
+          { orderItemId: 'iA', sample: { status: SampleStatus.COLLECTED } },
+          { orderItemId: 'iA', sample: { status: SampleStatus.NEW } },
+        ],
+      });
+      await run(ctx, [{ id: 'iB', branchLabTestId: 'B' }]);
+      expect(ctx.txItem.updateMany).toHaveBeenCalled();
     });
 
     it("locks the removed lines' reports FOR UPDATE before it reads their status", async () => {

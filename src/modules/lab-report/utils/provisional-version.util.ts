@@ -1,5 +1,3 @@
-import { escapeHtml } from '../../pdf-report-template/services/pdf-document.util';
-
 /**
  * Provisional Report versions (CR-04). A released version is an immutable numbered copy of what
  * the report printed AT THE MOMENT it was released. These helpers are pure: they build that copy
@@ -202,7 +200,8 @@ export function provisionalStatusLine(m: ProvisionalMarkInput): string {
 }
 
 /**
- * The sentence printed on a final report that replaces provisional ones:
+ * The sentence a final report that replaces provisional ones offers as the template tag `{supersedes_provisional_text}`
+ * (the backend no longer prints it by itself):
  * "This final report supersedes provisional report(s) issued on 05 Dec 2026 10:30, 06 Dec 2026 09:00."
  *
  * @param issuedAtTexts release date-times of the superseded versions, oldest first
@@ -211,22 +210,6 @@ export function provisionalStatusLine(m: ProvisionalMarkInput): string {
 export function supersedesText(issuedAtTexts: string[]): string {
   if (issuedAtTexts.length === 0) return '';
   return `This final report supersedes provisional report(s) issued on ${issuedAtTexts.join(', ')}.`;
-}
-
-/** The "supersedes" sentence as a results row (first row of the final test's results). */
-export function supersedesRow(text: string): PrintRow {
-  return {
-    parameter_name: '',
-    observed1: `<i>${escapeHtml(text)}</i>`,
-    observed2: '',
-    unit: '',
-    methodology: '',
-    method_name: '',
-    reference_display: '',
-    group_name: '',
-    result_note: '',
-    overall_result: '',
-  };
 }
 
 /** A lab test entry's "Allow Provisional Report" switch. */

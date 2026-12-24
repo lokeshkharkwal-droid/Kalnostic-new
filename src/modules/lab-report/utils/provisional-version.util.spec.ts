@@ -8,7 +8,6 @@ import {
   provisionalStatusLine,
   reportPreparedAt,
   resolveEntrySwitch,
-  supersedesRow,
   supersedesText,
   withoutSignatures,
 } from './provisional-version.util';
@@ -122,7 +121,7 @@ describe('provisional marking', () => {
   });
 });
 
-describe('supersedes line on a final report', () => {
+describe('supersedes sentence (the {supersedes_provisional_text} tag on a final report)', () => {
   it('lists every superseded release', () => {
     expect(supersedesText(['05 Dec 10:30', '06 Dec 09:00'])).toBe(
       'This final report supersedes provisional report(s) issued on 05 Dec 10:30, 06 Dec 09:00.',
@@ -131,10 +130,6 @@ describe('supersedes line on a final report', () => {
 
   it('is empty when nothing was superseded', () => {
     expect(supersedesText([])).toBe('');
-  });
-
-  it('is printed as an italic first row', () => {
-    expect(String(supersedesRow('Done.').observed1)).toBe('<i>Done.</i>');
   });
 });
 

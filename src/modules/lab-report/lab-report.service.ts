@@ -290,7 +290,6 @@ import {
   type ProvisionalEntrySource,
   withoutSignatures,
   provisionalStatusLine,
-  supersedesRow,
   supersedesText,
 } from './utils/provisional-version.util';
 import {
@@ -6772,6 +6771,9 @@ export class LabReportService {
         is_provisional: '',
         // `{provisional_released_at}`: when the provisional copy being printed was released; empty on a final report.
         provisional_released_at: '',
+        // `{supersedes_provisional_text}`: "This final report supersedes provisional report(s) issued on ..." on a final
+        // report that replaced provisional copies, empty otherwise. The backend does not print it by itself.
+        supersedes_provisional_text: '',
         useful_for: section('useful_for', report.contentSections.usefulFor),
         interpretation: section(
           'interpretation',
@@ -6886,8 +6888,10 @@ export class LabReportService {
    *    shows it from the tags `{is_provisional}`, `{provisional_released_at}`, `{provisional_status_line}`,
    *    `{provisional_update_no}`, `{provisional_note}` and `{provisional_next_update}`. Files attached to
    *    the working copy are left out, they are not part of a version.
-   *  - A final report that replaced provisional versions gets the line "This final report supersedes
-   *    provisional report(s) issued on ...".
+   *  - A final report that replaced provisional versions exposes the sentence "This final report supersedes
+   *    provisional report(s) issued on ..." as the tag `{supersedes_provisional_text}` (empty on every other
+   *    report). The backend no longer adds it to the print itself (changed 2026-12-23): the template decides
+   *    whether and where to show it.
    * Anything else is returned unchanged.
    */
   private async applyProvisionalToContext(
@@ -6909,7 +6913,6 @@ export class LabReportService {
         locale.dateFormat,
         locale.timeFormat,
       );
-    const results = context.sections?.results ?? [];
 
     const version =
       opts.versionNo !== undefined
@@ -7016,10 +7019,6 @@ export class LabReportService {
           variables: {
             ...context.variables,
             supersedes_provisional_text: text,
-          },
-          sections: {
-            ...context.sections,
-            results: [supersedesRow(text), ...results],
           },
         };
       }
@@ -7465,6 +7464,10 @@ export class LabReportService {
           provisional_released_at: toText(
             c?.variables?.provisional_released_at,
           ),
+          // On a final test that replaced provisional copies: the "This final report supersedes ..." sentence (`{supersedes_provisional_text}`).
+          supersedes_provisional_text: toText(
+            c?.variables?.supersedes_provisional_text,
+          ),
           // Does this test belong to a lab panel (`$report->is_lab_panel`, a real
           // boolean for `{if}`), and which one.
           is_lab_panel: toText(c?.variables?.is_lab_panel) !== '',
@@ -7521,6 +7524,7 @@ export class LabReportService {
         // `{is_provisional}` / `{report_status}` / `{provisional_released_at}` inside `{{#each reports}}`.
         is_provisional: '',
         provisional_released_at: '',
+        supersedes_provisional_text: '',
       },
       images: firstCtx?.images ?? {},
       sections: {
@@ -7537,6 +7541,7 @@ export class LabReportService {
             // "Yes" when this test prints as a provisional copy, else empty (`{{#if is_provisional}}`).
             is_provisional: rep.is_provisional ? 'Yes' : '',
             provisional_released_at: rep.provisional_released_at,
+            supersedes_provisional_text: rep.supersedes_provisional_text,
             sample_collected_date: rep.sample_collected_date,
             sample_received_date: rep.sample_received_date,
             report_prepared_on: rep.report_prepared_on,
@@ -7679,6 +7684,7 @@ export class LabReportService {
       is_provisional: toText(v.is_provisional) !== '',
       // When this provisional copy was released (`{$test->provisional_released_at}`); empty on a final report.
       provisional_released_at: toText(v.provisional_released_at),
+      supersedes_provisional_text: toText(v.supersedes_provisional_text),
       // A real boolean so `{if $test->is_lab_panel}` branches; name/code are text.
       is_lab_panel: toText(v.is_lab_panel) !== '',
       lab_panel_name: toText(v.lab_panel_name),
