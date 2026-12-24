@@ -13,6 +13,7 @@ describe('OrderController.findAll — branchId scope', () => {
   const controller = new OrderController(
     orders as unknown as OrderService,
     permissions as unknown as PermissionCheckService,
+    {} as never,
   );
   const list = (query: ListOrdersDto, branchId: string | null = 'mine') =>
     controller.findAll(

@@ -70,6 +70,7 @@ function build(
     prisma as never,
     { releaseInTx: jest.fn(), reserveInTx: jest.fn() } as never,
     {} as never,
+    {} as never,
   );
   const existing = {
     id: APPT,

@@ -49,7 +49,7 @@ const openedRow = () => ({
     deletedAt: null,
     order: {
       patientId: 'p1',
-      referralPanelId: null,
+      referralPanelId: null as string | null,
       patient: {
         salutation: 'MR',
         firstName: 'Asha',
