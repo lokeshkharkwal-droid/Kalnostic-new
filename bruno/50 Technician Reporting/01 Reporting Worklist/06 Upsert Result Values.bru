@@ -35,6 +35,11 @@ docs {
   Does NOT change the report's status — call Save or Submit afterward. One
   row per `resultParamId`; re-sending the same id updates it in place.
 
+  **Send only the rows that CHANGED.** A screen that sends every row would put back a value a colleague saved after the
+  screen was loaded. `values` may be empty when the body carries a group tick (`unprintedGroups` / `untickGroups` /
+  `tickGroups`); a body with nothing at all to change is refused with 422 `LAB_REPORT_NOTHING_TO_CHANGE`. A missing or
+  non-list `values` is 400.
+
   Dynamic/calculated parameters (`parameterType = CALCULATED` on the test's
   result params) are re-evaluated authoritatively from their formula AFTER this
   upsert, over the report's current values, and stored with `source = CALCULATED`
@@ -43,6 +48,11 @@ docs {
   stored with `source = MANUAL` and left out of the recompute until reset.
   A formula that can't be computed yet (blank/non-numeric input, division by
   zero) blanks that slot rather than failing the save.
+
+  **Reference range check.** A `referenceRangeId` must be one of THAT parameter's own ranges. A range that
+  exists but belongs to another parameter is refused with 422 `INVALID_REFERENCE_RANGE` and nothing is written
+  (reports flag a result against the range saved with it). A range replaced in Master Data since the screen
+  loaded (soft-deleted) is still accepted.
 
   **Analyzer (machine) values.** A value an analyzer filled (`source = ADAPTER`,
   `enteredBy` = the analyzer's id) ALWAYS stays the analyzer's record: a Save never
@@ -58,6 +68,17 @@ docs {
   kept" when only the range or unit changed (the analyzer's number is never cleared
   or converted by a range change), "Value and range edited" for both. The same
   confirmed change sent twice writes one entry.
+
+  **Changes after validation are recorded.** When the report was validated before (it was reopened with
+  "10 Edit Report", so `validatedAt` is set), a Save that changes a parameter's value, unit, reference text
+  or method writes one Audit Trail entry per changed parameter (action `RESULT_EDITED_AFTER_VALIDATION`,
+  status unchanged, actor = the person saving): "Result edited after validation — <param>: <old> → <new>"
+  (with "; reference <old> → <new>" / "; method <old> → <new>" when those changed, "<value> kept" when
+  only those changed, "(recalculated)" for a re-derived calculated value), or "Result added after
+  validation — <param>: <value>" for a first value. An analyzer value the technician overwrote keeps its own
+  entry above and is not written twice. The first entry after Edit Report holds the value that had been
+  issued; each further save adds its own. A report never validated writes none, and saving an unchanged value
+  writes none. No new table or column: it is `lab_report_history.notes`. Request and response are unchanged.
   - `overridesAnalyzer` (optional boolean): the technician confirmed overwriting the
     analyzer's value or changing its range. It only matters when the number changed or
     the range / unit really differs from what is stored; sent on its own with nothing
@@ -69,6 +90,19 @@ docs {
     skip the check.
   Both fields are optional; older clients that omit them keep working. Unknown
   fields are rejected (400), so deploy the backend before a frontend that sends them.
+
+  **Stale screen guard (`definitionFingerprint`).** The body may also carry
+  `definitionFingerprint` (optional string, max 64): the value `GET /lab-reports/:id` returned
+  as `definitionFingerprint` when the screen loaded. It is a hash of the test's LIVE parameters
+  (id, parameter code, parameter type, result type, formula, decimal places). If the test's
+  definition has changed since (a parameter added, removed or replaced, or one of those fields
+  edited), the save is refused with 409 `LAB_REPORT_DEFINITION_CHANGED` and NOTHING is written
+  (the server would otherwise recalculate the typed values with the new formula). The check runs
+  before the unknown-parameter check (a retired parameter gives this 409, not 422) and again under
+  the report lock. Names, units, methods, sort order, notes and reference ranges are not part of it.
+  Omit it to skip the check (older clients keep working).
+  A value that names a parameter removed from the test is still refused (422
+  `INVALID_RESULT_PARAM`): a removed parameter is shown read-only and is never saved.
 
   **Default / Highlight / Not Highlight (all three result types).** The Test Entry
   grid lets the technician choose, per parameter, how its observed value(s) print:
@@ -92,6 +126,23 @@ docs {
     choice to `DEFAULT` (the soft-deleted row is revived by the next save or analyzer value).
   The retired `highlightInReport` boolean is no longer accepted (400).
 
+  **Group tick box (CR-04 v4.0).** `unprintedGroups` (optional, at most 200 names of at most 255 characters, the longest group name Master Data accepts; anything that is not a list is refused with 400): the result groups the
+  technician UNTICKED. An unticked group keeps its values but is left off EVERY printed copy (provisional and final); a ticked
+  group in which no parameter has a value prints nothing either; a parameter with no group always prints. The list is the whole
+  choice (an empty list ticks every group again); omitted = the choice is left as it was. The report returns it as
+  `unprintedGroups` (empty = every group ticked). A report is only Saved or Submitted with at least one value in a group that
+  prints (a file still counts): otherwise 422 `LAB_REPORT_NO_VALUE_IN_PRINTED_GROUP`. A Re-run and a return of the sample reset the
+  ticks; Edit Report, Reject and Error Reported keep them. On a report validated before, a change of the ticks is written to the
+  Audit Trail ("Result groups on the printed report changed: ...").
+  **Two screens (changes, not the whole list).** `untickGroups` and `tickGroups` (optional lists, same limits) are the groups this screen unticked and ticked again since it loaded. They are applied to the choice stored at the moment of the save, under the report lock (first `tickGroups` are removed, then `untickGroups` are added; after `unprintedGroups` when both are sent), so a colleague's change made since is not reverted. The web screen sends only these and sends no tick field when it changed none. `unprintedGroups` (the whole list) still works for older clients and replaces the choice. A value that is not a list is 400.
+  **The tick box is the "Check" box (change of 2026-12-21).** A checked group can be entered and prints; an unchecked group is LOCKED: its values are kept, not printed,
+  and cannot be changed until it is checked again. A save that would change a value (Observed 1 / Observed 2, different from what is stored) of a group that was unticked
+  BEFORE the save and stays unticked is refused with 409 `LAB_REPORT_GROUP_NOT_CHECKED` and nothing is written. A row sent unchanged is not a change, a calculated value the
+  system works out is not a typed change (unless `isManualOverride`), checking a group and editing it in the same save works, and so does typing in a group and unticking it
+  in the same save. A value an analyzer sends is not a save: it is stored in an unticked group too.
+  A tick whose group name matches no group of the test any more (the group was renamed or removed in Master Data after it was unticked) hides nothing, so its group would print. Submit, Validate and Update Results refuse it with 409 `LAB_REPORT_STALE_GROUP_SELECTION` (nothing changes); the technician sends the list without that name and tries again. Get Report lists such names in `staleUnprintedGroups`. A report already validated is compared with the group names frozen at Validate, so a rename after Validate does not matter.
+
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED` if the report is locked.
   409 `LAB_REPORT_VALUE_CHANGED` if an analyzer value changed since `loadedUpdatedAt`.
+  409 `LAB_REPORT_DEFINITION_CHANGED` if the test's parameters or formulas changed since the screen loaded (`definitionFingerprint`).
 }

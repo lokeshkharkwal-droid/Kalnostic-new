@@ -1,0 +1,33 @@
+meta {
+  name: Prefill Consent Form
+  type: http
+  seq: 48
+}
+
+get {
+  url: {{baseUrl}}/patients/{{patientId}}/documents/consent-templates/{{consentFormTemplateId}}/prefill
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+tests {
+  test("200 OK with the filled text", function () {
+    expect(res.getStatus()).to.equal(200);
+    expect(res.getBody().data.contentHtml).to.not.contain("{display_name}");
+  });
+}
+
+docs {
+  A consent form template with this patient's details filled in — loads the
+  patient Consent tab › "Add Form" editor (legacy
+  `consentForm/businessTemplate`). Returns `{ templateId, name, contentHtml }`.
+
+  Fills `{display_name}` (first + middle + last name), `{age}`, `{gender}`,
+  `{date}` (today, tenant date format), HTML-escaped. 404 if the patient or
+  template is not in the tenant; 400 `CONSENT_FORM_TEMPLATE_INACTIVE` for an
+  inactive template.
+}

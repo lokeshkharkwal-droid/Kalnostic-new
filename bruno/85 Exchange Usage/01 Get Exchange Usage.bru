@@ -1,0 +1,52 @@
+meta {
+  name: 01 Get Exchange Usage
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/exchange/usage
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("returns { business, usages }", function () {
+    const data = res.getBody().data;
+    expect(data).to.be.an("object");
+    expect(data).to.have.property("business");
+    expect(data.usages).to.be.an("array");
+  });
+}
+
+docs {
+  The logged-in business's Exchange usage view (proxied `GET /clients/show` +
+  `GET /clientsbilling/show`). Returns:
+
+  ```json
+  {
+    "business": { "name": "...", "code": "...", "customer_email": "...", "customer_phone": "..." },
+    "usages": [
+      { "month": 9, "year": 2026, "sms_count": "12", "email_count": "8", "whatsapp_count": "3" }
+    ]
+  }
+  ```
+
+  - `business` is the Exchange client record (name / code / customer_email /
+    customer_phone), or `null` when the tenant has no `exchangeTenantId` yet.
+  - `usages` is the month-wise notification usage, one row per month, each with
+    `month`, `year`, and the per-channel counts. Empty `[]` when there is no
+    usage, the business is unregistered, or the Exchange is unreachable.
+
+  The tenant comes from the JWT; the integer `sbusiness_id` is resolved
+  server-side from `Tenant.exchangeTenantId` — do NOT send a business/tenant id.
+  Degrades to `{ business: null, usages: [] }` (HTTP 200) when the Exchange is
+  unconfigured/unreachable, so the screen never errors on a gateway hiccup.
+}

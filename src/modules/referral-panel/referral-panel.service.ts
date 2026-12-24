@@ -297,12 +297,14 @@ export class ReferralPanelService {
 
   /**
    * Lightweight `{ id, name }` options for the searchable selector
-   * (`GET /referral-panels/options`). Tenant-scoped to active, non-deleted
-   * referral panels; optionally filtered by a case-insensitive `name` search.
-   * Returns the full array when `page` is omitted, or a paginated envelope when
-   * `page` is supplied.
+   * (`GET /referral-panels/options`). Tenant-scoped to non-deleted referral
+   * panels — active only unless `includeInactive` — optionally filtered by a
+   * case-insensitive search and a strict `branchId` (no-branch panels are
+   * excluded). Returns the full array when `page` is omitted, or a paginated
+   * envelope when `page` is supplied.
    * @param tenantId tenant scope
-   * @param filters optional `search` and opt-in `page`/`limit`
+   * @param filters optional `search`, `branchId`, `includeInactive` and opt-in
+   *   `page`/`limit`
    * @returns the full `{ id, name }[]` array, or a paginated `{ data, total, page, limit }` envelope
    */
   async findOptions(
@@ -310,6 +312,7 @@ export class ReferralPanelService {
     filters: {
       search?: string;
       branchId?: string;
+      includeInactive?: boolean;
       page?: number;
       limit?: number;
     } = {},
@@ -320,8 +323,11 @@ export class ReferralPanelService {
     const where: Prisma.ReferralPanelWhereInput = {
       tenantId,
       deletedAt: null,
-      isActive: true,
     };
+    // Active-only by default; `includeInactive` (Order Console) keeps non-deleted inactive rows.
+    if (!filters.includeInactive) {
+      where.isActive = true;
+    }
     if (filters.branchId) {
       where.branchId = filters.branchId;
     }

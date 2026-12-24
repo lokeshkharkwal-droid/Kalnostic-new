@@ -15,12 +15,15 @@ params:query {
   limit: 20
   ~channel: SMS
   ~status: PENDING
+  ~state: FAILED
   ~recipientType: PATIENT
   ~feature: lab_order_report_published_inform_patient
   ~campaign: August Reports
   ~from: 2026-08-01T00:00:00.000Z
   ~to: 2026-08-31T23:59:59.000Z
   ~search: Rohan
+  ~sortBy: createdAt
+  ~sortOrder: desc
 }
 
 auth:bearer {
@@ -29,8 +32,15 @@ auth:bearer {
 
 docs {
   Paginated communication log/queue for the caller's tenant, newest first.
-  Pagination lands in `meta`. Filters (toggle the `~`): `channel`, `status`
-  (`PENDING` | `SENT` | `FAILED` | `CANCELLED`), `recipientType`, `feature`,
-  `campaign`, `from`/`to` (ISO date range on createdAt), and `search`
-  (case-insensitive over recipient name/address and subject).
+  Pagination lands in `meta` (`total` = every matching row, not just one page).
+  Filtering, sorting and paging all run in the database. Filters (toggle the `~`):
+  `channel`, `status` (`PENDING` | `SENT` | `FAILED` | `CANCELLED`), `state` (the
+  Communication page's Status filter: `SENT`; `FAILED` = FAILED or CANCELLED;
+  `QUEUED` = PENDING and due; `SCHEDULED` = PENDING with a future scheduledAt),
+  `recipientType`, `feature`, `campaign`, `from`/`to` (ISO-8601 instants,
+  inclusive, on the sent time = `sentAt`, else `createdAt` while still queued),
+  and `search` (case-insensitive over recipient name/address, subject and body).
+  Sort: `sortBy` (`createdAt` | `channel` | `recipientName`) + `sortOrder`
+  (`asc` | `desc`, default `desc`); ties always break on `id`, so pages never
+  repeat or skip rows. `limit` is capped at 100 per page.
 }

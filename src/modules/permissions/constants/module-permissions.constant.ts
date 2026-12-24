@@ -268,6 +268,8 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Access to saved',
         'Access to validation pending',
         'Access to result done',
+        // CR-04 Provisional Report: the worklist tab (like every other status).
+        'Access to provisional',
         'Access to approved',
         'Access to published',
         'Edit report',
@@ -305,6 +307,10 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Do bulk action',
         'Update technician notes',
         'Change abnormal style',
+        // CR-04 Provisional Report: who may release a test as Provisional. Its DEFAULT is
+        // derived (see DERIVED_DEFAULT_PERMISSIONS): on for holders of
+        // "Access to result done" (a report is released from Result Done only).
+        'Release provisional report',
       ],
     },
     {
@@ -325,6 +331,14 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
   ],
 
   business_admin: [
+    {
+      label: 'Lab Test List',
+      permissions: ['Import sync all lists'],
+    },
+    {
+      label: 'Lab Panel List',
+      permissions: ['Import sync all lists'],
+    },
     {
       label: 'Master Data',
       permissions: [
@@ -480,6 +494,7 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Clone list',
         'Rename list',
         'Import master data into test list',
+        'Import sync all lists',
       ],
     },
     {
@@ -491,6 +506,7 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Clone list',
         'Rename list',
         'Import master data into panel list',
+        'Import sync all lists',
       ],
     },
     {
@@ -591,6 +607,7 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'View Billing',
         'View Invoices',
         'View Payments',
+        'View Lab List',
         'View Full Module',
       ],
     },
@@ -769,6 +786,10 @@ export const PERMISSION_KEYS = {
     'registration:appointments__add_phlebotomist_configuration',
   REG_UPDATE_PHLEBOTOMIST_CONFIG:
     'registration:appointments__update_phlebotomist_configuration',
+  //    Registration › Reports (Billing / Collection / Outstanding / Refund /
+  //    Cancel, Userwise only): the caller's OWN records at the active branch.
+  //    Guards every `/registration-reports/*` route.
+  REG_REPORTS_VIEW_USERS: 'registration:reports__view_reports_of_users',
 
   // ── Accession — In-House sample lifecycle (route-guarded 1:1) ──
   ACC_IH_COLLECT: 'accession:in_house_order__collect_the_sample',
@@ -841,6 +862,8 @@ export const PERMISSION_KEYS = {
   LAB_ACCESS_VALIDATION_PENDING:
     'lab_operations:reporting__access_to_validation_pending',
   LAB_ACCESS_RESULT_DONE: 'lab_operations:reporting__access_to_result_done',
+  /** CR-04: the Provisional worklist tab. */
+  LAB_ACCESS_PROVISIONAL: 'lab_operations:reporting__access_to_provisional',
   LAB_ACCESS_APPROVED: 'lab_operations:reporting__access_to_approved',
   LAB_ACCESS_PUBLISHED: 'lab_operations:reporting__access_to_published',
   LAB_EDIT_REPORT: 'lab_operations:reporting__edit_report',
@@ -879,6 +902,9 @@ export const PERMISSION_KEYS = {
   LAB_UPDATE_TECH_NOTES: 'lab_operations:reporting__update_technician_notes',
   /** Pick any Abnormal Style in the Technician's Highlight dropdown (Abnormal Flag Logic v1.3). */
   LAB_CHANGE_ABNORMAL_STYLE: 'lab_operations:reporting__change_abnormal_style',
+  /** CR-04: release a test as Provisional (default derived, see DERIVED_DEFAULT_PERMISSIONS). */
+  LAB_RELEASE_PROVISIONAL:
+    'lab_operations:reporting__release_provisional_report',
   LAB_SETTINGS_VIEW:
     'lab_operations:laboratory_settings__view_laboratory_settings',
   LAB_SETTINGS_UPDATE:
@@ -909,6 +935,10 @@ export const PERMISSION_KEYS = {
   FIN_PAYMENTS_CANCEL_INVOICE: 'finance:payments__cancel_invoice_payment',
   FIN_PAYMENTS_CANCEL_DIRECT: 'finance:payments__cancel_direct_order_payment',
 
+  // B2B Referring Panel → Finance › Lab List (read-only view of the panel's
+  // assigned Lab Test / Lab Panel List). Also requires a B2B session.
+  FIN_NAV_LAB_LIST: 'finance:panel_navigation__view_lab_list',
+
   FIN_SETTINGS_INVOICE_VIEW:
     'finance:financial_settings__view_only_invoice_settings',
   FIN_SETTINGS_INVOICE_UPDATE:
@@ -934,6 +964,14 @@ export const PERMISSION_KEYS = {
   BA_MD_EDIT_THE_PANEL: 'business_admin:master_data__edit_the_panel',
   BA_MD_DUPLICATE_THE_PANEL: 'business_admin:master_data__duplicate_the_panel',
   BA_MD_DELETE_THE_PANEL: 'business_admin:master_data__delete_the_panel',
+
+  // Lab Test / Lab Panel List — cross-branch "Import / Sync All List". Business
+  // Admin is view-only per-branch, but this one modal imports/syncs master data
+  // into many lists across many branches. business_admin bypasses the guard, so
+  // this gates only delegated business roles (future-proofing).
+  BA_LTL_IMPORT_SYNC_ALL: 'business_admin:lab_test_list__import_sync_all_lists',
+  BA_LPL_IMPORT_SYNC_ALL:
+    'business_admin:lab_panel_list__import_sync_all_lists',
 
   BA_DOC_ADD: 'business_admin:document_management__add_document',
   BA_DOC_UPDATE: 'business_admin:document_management__update_document',
@@ -1006,11 +1044,15 @@ export const PERMISSION_KEYS = {
   BR_LTL_DELETE: 'branch_admin:lab_test_list__delete_test_list',
   BR_LTL_CLONE: 'branch_admin:lab_test_list__clone_list',
   BR_LTL_RENAME: 'branch_admin:lab_test_list__rename_list',
+  BR_LTL_IMPORT_SYNC_ALL:
+    'branch_admin:lab_test_list__import_sync_all_lists',
   BR_LPL_ADD: 'branch_admin:lab_panel_list__add_lab_panel_list',
   BR_LPL_BULK_EDIT: 'branch_admin:lab_panel_list__bulk_edit_panel_list',
   BR_LPL_DELETE: 'branch_admin:lab_panel_list__delete_panel_list',
   BR_LPL_CLONE: 'branch_admin:lab_panel_list__clone_list',
   BR_LPL_RENAME: 'branch_admin:lab_panel_list__rename_list',
+  BR_LPL_IMPORT_SYNC_ALL:
+    'branch_admin:lab_panel_list__import_sync_all_lists',
 
   // Branch Master Data — Tenant→Branch import (the "Import Master Data" sync
   // touches both tests + panels atomically; the route is guarded with assertAny
@@ -1275,6 +1317,47 @@ export const PERMISSION_CATALOG_BY_MODULE: PermissionCatalogModule[] =
     }),
   }));
 
+/**
+ * Permissions whose DEFAULT (when nobody saved an explicit allow/deny for the user or the
+ * branch role) is derived from other permissions instead of coming from the module
+ * baseline. A new key is otherwise granted to everyone who holds its module; this lets
+ * "Release provisional report" start ON only for people who already have "Access to result done"
+ * (CR-04 v4.0: a report is released from Result Done only, so Validation Pending access no longer matters).
+ * The dependencies must sit in the same module as the key. An explicit override always wins.
+ */
+export const DERIVED_DEFAULT_PERMISSIONS: Readonly<
+  Record<string, readonly string[]>
+> = {
+  [PERMISSION_KEYS.LAB_RELEASE_PROVISIONAL]: [
+    PERMISSION_KEYS.LAB_ACCESS_RESULT_DONE,
+  ],
+};
+
+/**
+ * The derived default of a permission, or `undefined` when the key has none (use the
+ * module baseline). `effective` answers whether a dependency is allowed for the same
+ * user / branch role AFTER its own overrides, so switching "Access to result done" off
+ * for a role also switches the derived default off.
+ *
+ * The derived default can only NARROW a role's baseline, never widen it: a role whose baseline
+ * does not hold the key (for example the curated B2B Referring Panel baseline) stays without it,
+ * even when it holds both dependencies (found in the CR-04 test pass: B2B could release).
+ *
+ * @param key the permission key being resolved
+ * @param effective whether another permission key is effectively allowed
+ * @param baseline whether the role's own baseline holds this key
+ */
+export function derivedDefaultAllowed(
+  key: string,
+  effective: (permissionKey: string) => boolean,
+  baseline: boolean,
+): boolean | undefined {
+  const dependencies = DERIVED_DEFAULT_PERMISSIONS[key];
+  if (!dependencies) return undefined;
+  if (!baseline) return false;
+  return dependencies.every((dependency) => effective(dependency));
+}
+
 /** Permission keys belonging to a module, in catalogue order. */
 export function modulePermissionKeys(moduleKey: string): string[] {
   return MODULE_PERMISSION_CATALOG.filter((e) => e.moduleKey === moduleKey).map(
@@ -1336,9 +1419,9 @@ export function roleTemplateModules(roleKey: string): string[] {
 }
 
 /**
- * The five sidebar/navigation permission keys a B2B Referring Panel user holds.
+ * The six sidebar/navigation permission keys a B2B Referring Panel user holds.
  * These map 1:1 to the panel's allowed screens: Order Console, Billing, Invoices,
- * Payments, Reporting. The B2B role's baseline is exactly this set (NOT the full
+ * Payments, Lab List, Reporting. The B2B role's baseline is exactly this set (NOT the full
  * expansion of its three modules), which is what lets the permission-driven
  * sidebar hide every sibling item. Keys must match the frontend constants.
  */
@@ -1347,6 +1430,7 @@ export const B2B_PANEL_PERMISSION_KEYS: readonly string[] = [
   'finance:panel_navigation__view_billing',
   'finance:panel_navigation__view_invoices',
   'finance:panel_navigation__view_payments',
+  'finance:panel_navigation__view_lab_list',
   'lab_operations:panel_navigation__view_reporting',
 ] as const;
 
@@ -1369,7 +1453,7 @@ const B2B_VIEW_PERMISSION_KEYS: readonly string[] = [
 ];
 
 /**
- * The complete curated baseline for a B2B Referring Panel user: the five sidebar
+ * The complete curated baseline for a B2B Referring Panel user: the six sidebar
  * nav keys + the view/list keys that make the pages render. This is what
  * `getMyPermissions` resolves for the role (see UsersService.resolveEffectiveModules).
  */

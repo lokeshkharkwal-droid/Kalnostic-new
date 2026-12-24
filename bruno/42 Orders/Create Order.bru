@@ -148,6 +148,11 @@ tests {
 }
 
 docs {
+  **Credit-panel payment block.** An order billed to a Credit (postpaid) panel takes no ordinary payment: sending
+  NEW money in `payments` for it is refused with `PAYMENT_BLOCKED_CREDIT_PANEL_ORDER` (409), because the panel pays
+  through its finance invoice. A new order with `paidAmount` > 0 on a Credit panel is refused; with 0 it is created.
+
+
   Create an order in the caller's tenant/branch (tenant from the JWT, branch from
   the active profile). The frontend submits everything in one call — basic info,
   the selected catalogue `items`, and the optional `diagnostics`/`opd`/`radiology`
@@ -267,6 +272,15 @@ docs {
   `branchLabPanelId` are validated against the tenant's branch catalogue (422
   `ORDER_BRANCH_LAB_TEST_NOT_FOUND` / `ORDER_BRANCH_LAB_PANEL_NOT_FOUND`); `direct`
   is a free-text catalogue entry passed straight from the frontend (no ref check).
+
+  **Disabled panel members** (`BranchLabTest.isActive = false`): a panel line whose
+  member tests are **all** disabled is rejected with 422
+  `ORDER_PANEL_ALL_TESTS_DISABLED` (the message names the panel — remove it). On a
+  mixed panel the disabled members are excluded from processing (no `OrderSample` /
+  `LabReport` is generated for them, so they never reach accession or the technician
+  module) while the enabled members proceed normally; the panel price is unchanged.
+  Disabled members never count against the `selectedMemberBranchLabTestIds`
+  partial-billing gates.
   Optional `discount` (minor units, default 0) is the per-line discount, persisted
   so item-level discounts round-trip on edit (the order-level aggregate still lives
   on `payments[].orderDiscount`). A fractional value (e.g. from percentage math on
@@ -414,7 +428,8 @@ docs {
     — the configured minimum **percentage** of the outstanding balance (a
     percentage of `0` ⇒ the full outstanding) — else 422
     `PREVIOUS_DUES_NOT_CLEARED`. It may never exceed the outstanding balance —
-    else 422 `PREVIOUS_DUES_OVERPAYMENT`.
+    else 422 `PREVIOUS_DUES_OVERPAYMENT`. The same refusal applies when another save cleared some of those dues at the
+    same moment (checked again under the lock): nothing of this order is saved, so an amount is never dropped silently.
   - **Cross-order settlement (oldest-first):** when the order becomes `ORDER`,
     `previousDuesCleared` is applied across the patient's outstanding orders from
     the oldest `orderDate` first — a settlement `PaymentDetails` row (a pure
@@ -427,4 +442,12 @@ docs {
     the full `netAmount` must be collected (422 `FULL_PAYMENT_REQUIRED` otherwise);
     when true, at least `MinimumPercentOfNetAmountToProceed`% of the net must be
     collected (422 `PARTIAL_PAYMENT_BELOW_MINIMUM` otherwise).
+
+  **Order Audit Trail:** this change is recorded on the order's Audit Trail
+  (`GET /orders/:id/audit-trail`) with the user, time and every changed field's
+  previous → new value, in the same transaction as the change (one `audit_logs`
+  row, `resource_id` = order id, `metadata.trail = 'ORDER'`, kept forever).
+
+  `ptCategoryId` (optional UUID): the Patient Category the resolved pricing lists were derived with. Stored on
+  the order so a later "Sync price" re-resolves the lists with the same category.
 }

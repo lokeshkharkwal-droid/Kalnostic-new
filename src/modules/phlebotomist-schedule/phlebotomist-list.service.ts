@@ -153,8 +153,9 @@ export class PhlebotomistListService {
       },
       select: {
         phlebotomistId: true,
+        // A soft-deleted zone no longer serves anyone (name or filter).
         zones: {
-          where: { deletedAt: null },
+          where: { deletedAt: null, zone: { deletedAt: null } },
           select: { zoneId: true, zone: { select: { name: true } } },
         },
       },
@@ -202,7 +203,12 @@ export class PhlebotomistListService {
     });
   }
 
-  /** Sort enriched rows in place by the requested column (default: name asc). */
+  /**
+   * Sort enriched rows in place by the requested column (default: name asc).
+   * Rows are loaded without a defined order, so ties on the column (e.g. every
+   * row has the same branch) are broken by name, then id — always ascending —
+   * keeping the order (and therefore pagination) stable between requests.
+   */
   private sort(
     rows: EnrichedRow[],
     sortBy: PhlebotomistListSortBy | undefined,
@@ -210,7 +216,12 @@ export class PhlebotomistListService {
   ): void {
     const key = sortBy ?? 'name';
     const dir = order === 'desc' ? -1 : 1;
-    rows.sort((a, b) => this.compare(a, b, key) * dir);
+    rows.sort(
+      (a, b) =>
+        this.compare(a, b, key) * dir ||
+        this.cmpStr(a.name, b.name) ||
+        a.phlebotomistId.localeCompare(b.phlebotomistId),
+    );
   }
 
   /** Compare two rows by a sort column. */

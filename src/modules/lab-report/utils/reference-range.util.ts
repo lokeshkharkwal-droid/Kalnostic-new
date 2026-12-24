@@ -83,8 +83,8 @@ export function parseComparableNumber(
 
 /**
  * Classify one reading against its already-resolved reference range bounds. Narrow,
- * quantitative-only, no critical tier (product decision — see
- * `LabReportService.findTrend`'s own doc comment). Returns `null` whenever the inputs
+ * quantitative-only, no critical tier (product decision: the flag word is only
+ * Low / Normal / High). Returns `null` whenever the inputs
  * don't actually support a real answer — no range was resolved for this value, or both
  * bounds are null, or the reading is not a comparable number (see
  * {@link parseComparableNumber}; always true for qualitative results, which never carry a
@@ -113,6 +113,48 @@ export function computeTrendFlag(
   if (lower !== null && value < lower) return 'Low';
   if (upper !== null && value > upper) return 'High';
   return 'Normal';
+}
+
+/**
+ * The numbers of one `LabTestReferenceRange` row the Technician screens colour an observed
+ * value by: its reference limits and its Critical Min / Critical Max (Master Data →
+ * Reference Range). Each is the stored decimal as text (`"0.6"`, `"110"`), or `null` when
+ * that bound is not set — the same text form the range candidates already use for
+ * `lowerLimit`/`upperLimit`, so a decimal is never rounded on its way to the screen.
+ * Read-only display data: the printed report's styling does not use the critical bounds.
+ */
+export interface RangeLimits {
+  lowerLimit: string | null;
+  upperLimit: string | null;
+  criticalMin: string | null;
+  criticalMax: string | null;
+}
+
+/** A stored decimal bound as text, or `null` when it is not set. */
+const boundText = (
+  value: { toString(): string } | null | undefined,
+): string | null =>
+  value === null || value === undefined ? null : value.toString();
+
+/**
+ * Turn a reference range row into the {@link RangeLimits} sent to the Technician screens.
+ * Pure — no DB.
+ *
+ * @param row the range's `lowerLimit`/`upperLimit`/`criticalMin`/`criticalMax` (Prisma decimals or null)
+ * @returns the four bounds as text, each `null` when not set
+ */
+export function toRangeLimits(row: {
+  lowerLimit: { toString(): string } | null;
+  upperLimit: { toString(): string } | null;
+  criticalMin: { toString(): string } | null;
+  criticalMax: { toString(): string } | null;
+}): RangeLimits {
+  return {
+    lowerLimit: boundText(row.lowerLimit),
+    upperLimit: boundText(row.upperLimit),
+    criticalMin: boundText(row.criticalMin),
+    criticalMax: boundText(row.criticalMax),
+  };
 }
 
 /**
@@ -241,18 +283,20 @@ export function resolvePrintStyle(input: {
  */
 export function sortRangesByAgeSpecificity<
   T extends {
-    ageFrom: number;
-    ageFromUnit: AgeUnit;
-    ageTo: number;
-    ageToUnit: AgeUnit;
+    // null = "no age restriction" (all ages) — treated as the widest band so an
+    // unrestricted range sorts as the LEAST specific.
+    ageFrom: number | null;
+    ageFromUnit: AgeUnit | null;
+    ageTo: number | null;
+    ageToUnit: AgeUnit | null;
   },
 >(rows: readonly T[]): T[] {
   return [...rows].sort(
     (a, b) =>
-      rangeAgeInDays(b.ageFrom, b.ageFromUnit) -
-        rangeAgeInDays(a.ageFrom, a.ageFromUnit) ||
-      rangeAgeInDays(a.ageTo, a.ageToUnit) -
-        rangeAgeInDays(b.ageTo, b.ageToUnit),
+      rangeAgeInDays(b.ageFrom ?? 0, b.ageFromUnit ?? AgeUnit.YEARS) -
+        rangeAgeInDays(a.ageFrom ?? 0, a.ageFromUnit ?? AgeUnit.YEARS) ||
+      rangeAgeInDays(a.ageTo ?? 999, a.ageToUnit ?? AgeUnit.YEARS) -
+        rangeAgeInDays(b.ageTo ?? 999, b.ageToUnit ?? AgeUnit.YEARS),
   );
 }
 
@@ -331,10 +375,11 @@ export function rangeAgeMatch(
     ageType: AgeType | null | undefined;
   },
   row: {
-    ageFrom: number;
-    ageFromUnit: AgeUnit;
-    ageTo: number;
-    ageToUnit: AgeUnit;
+    // null = "no age restriction" on that side (all ages).
+    ageFrom: number | null;
+    ageFromUnit: AgeUnit | null;
+    ageTo: number | null;
+    ageToUnit: AgeUnit | null;
   },
   exact?: ExactAge | null,
 ): RangeAgeMatch {
@@ -348,8 +393,8 @@ export function rangeAgeMatch(
       value: patient.age,
       unit: UNIT_OF_AGE_TYPE[patient.ageType ?? AgeType.YEARS],
     },
-    { value: row.ageFrom, unit: row.ageFromUnit },
-    { value: row.ageTo, unit: row.ageToUnit },
+    { value: row.ageFrom ?? 0, unit: row.ageFromUnit ?? AgeUnit.YEARS },
+    { value: row.ageTo ?? 999, unit: row.ageToUnit ?? AgeUnit.YEARS },
   );
 }
 
@@ -372,18 +417,24 @@ const ALL_AGES_UP_TO_YEARS = 120;
  * default band is 0 to 999 Years). Such a range is safe to pick for a patient whose age is not known.
  */
 export function coversAllAges(row: {
-  ageFrom: number;
-  ageFromUnit: AgeUnit;
-  ageTo: number;
-  ageToUnit: AgeUnit;
+  // null = "no age restriction" (all ages).
+  ageFrom: number | null;
+  ageFromUnit: AgeUnit | null;
+  ageTo: number | null;
+  ageToUnit: AgeUnit | null;
 }): boolean {
+  // No lower bound (null) is the same as starting at birth (0).
+  if ((row.ageFrom ?? 0) !== 0) return false;
+  // No upper bound (null) means it runs to end-of-life → covers all ages.
+  if (row.ageTo === null || row.ageTo === undefined) return true;
+  const unit = row.ageToUnit ?? AgeUnit.YEARS;
   const toInYears =
-    row.ageToUnit === AgeUnit.YEARS
+    unit === AgeUnit.YEARS
       ? row.ageTo
-      : row.ageToUnit === AgeUnit.MONTHS
+      : unit === AgeUnit.MONTHS
         ? row.ageTo / 12
         : row.ageTo / 365;
-  return row.ageFrom === 0 && toInYears >= ALL_AGES_UP_TO_YEARS;
+  return toInYears >= ALL_AGES_UP_TO_YEARS;
 }
 
 /**
@@ -402,10 +453,11 @@ export function candidateAgeMatch(
     ageType: AgeType | null | undefined;
   },
   row: {
-    ageFrom: number;
-    ageFromUnit: AgeUnit;
-    ageTo: number;
-    ageToUnit: AgeUnit;
+    // null = "no age restriction" (all ages).
+    ageFrom: number | null;
+    ageFromUnit: AgeUnit | null;
+    ageTo: number | null;
+    ageToUnit: AgeUnit | null;
   },
   exact?: ExactAge | null,
 ): RangeAgeMatch {

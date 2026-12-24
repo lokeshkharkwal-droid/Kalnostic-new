@@ -468,7 +468,10 @@ export class PhlebotomistSlotService {
         deletedAt: null,
       },
       include: {
-        zones: { where: { deletedAt: null }, include: { zone: true } },
+        zones: {
+          where: { deletedAt: null, zone: { deletedAt: null } },
+          include: { zone: true },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });

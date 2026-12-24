@@ -1,0 +1,232 @@
+{
+  "summary": {
+    "departments": {
+      "created": 0,
+      "reused": 1
+    },
+    "tests": {
+      "total": 1,
+      "created": 0,
+      "skippedExisting": 1,
+      "skippedRadiology": 0,
+      "skippedPanel": 0,
+      "errors": 0
+    }
+  },
+  "departmentMap": [
+    {
+      "legacyId": 1,
+      "name": "Biochemistry",
+      "kalnosticsId": "8335dea5-fc7c-4d4f-bda1-4136fa16f86d"
+    }
+  ],
+  "tests": [
+    {
+      "legacyId": 247336,
+      "testName": "EZHT Migration Test - Fasting Glucose Panel",
+      "status": "skipped-existing",
+      "notes": [
+        {
+          "level": "approximated",
+          "path": "completion_time_max_type",
+          "detail": "TAT unit \"Weeks\" converted to Days"
+        },
+        {
+          "level": "approximated",
+          "path": "price",
+          "detail": "prices scaled ×100 and normalized to satisfy min ≤ max ≤ MSRP (legacy ordering differs)"
+        },
+        {
+          "level": "dropped",
+          "path": "primary_category",
+          "detail": "category \"Biochemistry\" not migrated (category mapping not in scope)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[0].resultType",
+          "detail": "result type QUANTITATIVE (2 numeric range(s), 0 text value(s), 0 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[0].parameterCode",
+          "detail": "parameter code \"GLUCOSE_FASTING\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[0].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[0].notes",
+          "detail": "HTML notes flattened to plain text"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[0].references[1].age_range_type",
+          "detail": "age unit \"Weeks\" converted to Days (×7)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[1].resultType",
+          "detail": "result type QUANTITATIVE (1 numeric range(s), 0 text value(s), 0 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[1].parameterCode",
+          "detail": "parameter code \"HBA1C\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[1].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[2].resultType",
+          "detail": "result type QUANTITATIVE (0 numeric range(s), 0 text value(s), 0 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[2].parameterCode",
+          "detail": "parameter code \"ESTIMATED_MEAN_BLOOD_GLUCOSE\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[2].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "dropped",
+          "path": "sample[0].results[2].formula",
+          "detail": "formula \"28.7 * HbA1c - 46.7\" not migrated (§4: left empty; parameter kept MEASURED)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[3].resultType",
+          "detail": "result type QUALITATIVE (0 numeric range(s), 1 text value(s), 3 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[3].parameterCode",
+          "detail": "parameter code \"DENGUE_NS1_ANTIGEN\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[3].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[4].resultType",
+          "detail": "result type QUANTITATIVE (1 numeric range(s), 0 text value(s), 0 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[4].parameterCode",
+          "detail": "parameter code \"CORTISOL_AM_PM_RATIO\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[4].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[5].resultType",
+          "detail": "result type QUALITATIVE (0 numeric range(s), 1 text value(s), 0 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[5].parameterCode",
+          "detail": "parameter code \"VITAMIN_D_25_OH\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[5].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[6].resultType",
+          "detail": "result type QUANTITATIVE (3 numeric range(s), 0 text value(s), 0 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[6].parameterCode",
+          "detail": "parameter code \"HEMOGLOBIN\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[6].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[6].references[0].gender_option",
+          "detail": "age category \"Adult\" ignored — the numeric age range takes priority (#2)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[6].references[1].gender_option",
+          "detail": "age category \"Child\" → 1YEARS..17YEARS"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[6].references[2].gender_option",
+          "detail": "age category \"Newborn\" → 0DAYS..28DAYS"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[7].resultType",
+          "detail": "result type QUANTITATIVE (2 numeric range(s), 0 text value(s), 0 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[7].parameterCode",
+          "detail": "parameter code \"PLATELET_COUNT\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[7].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "dropped",
+          "path": "sample[0].results[7]",
+          "detail": "reference range skipped (overlaps an earlier range on gender/age)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[0].results[8].resultType",
+          "detail": "result type QUANTITATIVE (1 numeric range(s), 1 text value(s), 0 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[0].results[8].parameterCode",
+          "detail": "parameter code \"OCCULT_BLOOD\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[0].results[8].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        },
+        {
+          "level": "inferred",
+          "path": "sample[1].results[0].resultType",
+          "detail": "result type QUALITATIVE (0 numeric range(s), 1 text value(s), 4 option(s))"
+        },
+        {
+          "level": "generated",
+          "path": "sample[1].results[0].parameterCode",
+          "detail": "parameter code \"URINE_PROTEIN\" generated (legacy stores no code)"
+        },
+        {
+          "level": "approximated",
+          "path": "sample[1].results[0].method",
+          "detail": "sample-level method copied onto the parameter (legacy has no per-parameter method)"
+        }
+      ]
+    }
+  ]
+}

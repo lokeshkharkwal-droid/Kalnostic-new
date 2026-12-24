@@ -80,6 +80,9 @@ export interface LabTestDefaultRow {
   id: string;
   testName: string;
   testCode: string;
+  /** AKA ("also known as") exactly as stored — one free-text field, which may
+   * hold several names (e.g. "CBC, Haemogram"); null when unset. */
+  aka: string | null;
   departmentName: string | null;
   priceMsrp: number;
   tatMaxValue: number | null;
@@ -154,6 +157,8 @@ export interface LabTestFlagsRow {
   testName: string;
   isHideInOrderScreen: boolean;
   isEnableCms: boolean;
+  /** CR-04: a Provisional Report may be released for this test. */
+  allowProvisionalReport: boolean;
   /** "Reference test" maps to the preference-test flag. */
   isPreferenceTest: boolean;
   isOutsource: boolean;
@@ -214,11 +219,12 @@ export interface LabTestRefRangeRow {
   parameterName: string;
   method: string | null;
   gender: ReferenceGender;
-  ageFrom: number;
+  // Nullable = "no age restriction" (all ages).
+  ageFrom: number | null;
   /** Unit of `ageFrom` (DAYS | MONTHS | YEARS) — the number alone is meaningless without it. */
-  ageFromUnit: AgeUnit;
-  ageTo: number;
-  ageToUnit: AgeUnit;
+  ageFromUnit: AgeUnit | null;
+  ageTo: number | null;
+  ageToUnit: AgeUnit | null;
   lowerLimit: Prisma.Decimal | null;
   upperLimit: Prisma.Decimal | null;
   displayOfReferenceRange: string | null;
@@ -240,11 +246,12 @@ export interface LabTestRefValueRow {
   parameterName: string;
   method: string | null;
   gender: ReferenceGender;
-  ageFrom: number;
+  // Nullable = "no age restriction" (all ages).
+  ageFrom: number | null;
   /** Unit of `ageFrom` (DAYS | MONTHS | YEARS) — the number alone is meaningless without it. */
-  ageFromUnit: AgeUnit;
-  ageTo: number;
-  ageToUnit: AgeUnit;
+  ageFromUnit: AgeUnit | null;
+  ageTo: number | null;
+  ageToUnit: AgeUnit | null;
   displayValue: string;
 }
 
@@ -267,12 +274,18 @@ export interface LabTestNotesRow {
   references: string | null;
 }
 
-/** VERSION_CONTROL view: current version summary + full history. */
+/**
+ * VERSION_CONTROL view: current version summary + full history. Unlike the
+ * stored `versionHistory` (which holds `Person.id`s), `modifiedBy` here and in
+ * every `versionHistory[]` entry (`modifiedBy`/`approvedBy`) is the person's
+ * display name, or null when there is no id or no person with that id.
+ */
 export interface LabTestVersionControlRow {
   id: string;
   testName: string;
   currentVersion: number | null;
   effectiveFrom: string | null;
+  /** Name of whoever made the current version (null if unknown). */
   modifiedBy: string | null;
   versionHistory: LabTestVersionEntry[];
 }

@@ -60,6 +60,18 @@ docs {
   - `sampleCondition` — optional (≤255); stored on the collection when moving to
     `SAMPLE_COLLECTED`.
 
+  ## Cancelling (`status: CANCELLED`) a visit that has an appointment
+
+  A cancel here also cancels the linked appointment but NOT its order, so any money
+  on the order would stay with no refund. The cancel is therefore refused, changing
+  nothing, when the order is on an active invoice (409
+  `APPOINTMENT_CANCEL_INVOICED`) or still holds money (409
+  `APPOINTMENT_CANCEL_HOLDS_MONEY`); cancel it from Billings (`PATCH
+  /orders/:id/cancel`), which cancels the order, the appointment and this collection
+  together and books the refund. The guard locks the order row first (as Billings
+  cancel does). It does not apply to a collection that is already CANCELLED, to an
+  order with no appointment, or to any other target status.
+
   `404 COLLECTION_NOT_FOUND` if the collection is missing / soft-deleted /
   other-tenant.
 }

@@ -3,6 +3,8 @@ import {
   AccessionBarcodeSeparator,
 } from '@prisma/client';
 import { CONTAINER_TYPE_LABEL_LIST } from './container-type.constants';
+import { STANDARD_SAMPLE_NAMES } from '../../lab-test/utils/sample-name.util';
+import { STANDARD_SAMPLE_TYPES } from '../utils/sample-options.util';
 
 /**
  * Default per-branch Accession Module master-data lists (LIMS Settings
@@ -37,6 +39,15 @@ export interface AccessionSettingsMap {
   MasterData_RejectionReasons: string[];
   /** Logistics/handover types for dispatch & transfers. */
   MasterData_LogisticsTypes: string[];
+  /**
+   * Sample Names offered by Lab Master Data → Add/Edit Sample → "Sample Name".
+   * Business Admin's Tenant Master Data offers every branch's names combined
+   * (`AccessionSettingsService.getTenantSampleLists`); Branch Master Data offers
+   * its own branch's list. Not enforced on `lab_test_samples.sample_name`.
+   */
+  MasterData_SampleNames: string[];
+  /** Sample Types offered by Lab Master Data → Add/Edit Sample → "Sample Type" (same rules as the names). */
+  MasterData_SampleTypes: string[];
 }
 
 /** The out-of-the-box Accession Module settings a branch uses until it saves its own. */
@@ -99,6 +110,10 @@ export const DEFAULT_ACCESSION_SETTINGS: AccessionSettingsMap = {
     'Lab Vehicle',
     'Third-party',
   ],
+  // The standard lists the Add Sample dropdowns used to hardcode; a branch can
+  // now add, rename or remove entries from Accession Settings.
+  MasterData_SampleNames: [...STANDARD_SAMPLE_NAMES],
+  MasterData_SampleTypes: [...STANDARD_SAMPLE_TYPES],
 };
 
 /**

@@ -66,6 +66,11 @@ tests {
 }
 
 docs {
+  **Credit-panel payment block.** An order billed to a Credit (postpaid) panel takes no ordinary payment: sending
+  NEW money in `payments` for it is refused with `PAYMENT_BLOCKED_CREDIT_PANEL_ORDER` (409), because the panel pays
+  through its finance invoice. Money already on the order is untouched: moving a walk-in order that already holds a payment onto the panel, or re-saving the unchanged ledger, is allowed; only an increase is refused. Taking the panel off in the same request makes it a walk-in again.
+
+
   Update an order (scoped to the caller's tenant). Scalar fields (incl. `status`)
   are patched. When `items` is supplied the list is **diff-applied by stable
   `OrderItem.id`** — see the "items[] diff semantics" section below. When a
@@ -91,11 +96,17 @@ docs {
     **removes** it (soft-deletes the row). Only items whose `id` explicitly appears
     in the request are kept; all others are dropped.
 
-  **Removing a test whose report has already been filled or generated is blocked:**
-  if any item being removed has an associated `LabReport` that has been filled or
-  generated (report is not in its initial empty state), the request is rejected with
-  422 `TEST_NOT_DELETABLE_AFTER_REPORT`. The entire update rolls back — no items are
-  added, removed, or reordered, and the order is left unchanged.
+  **Removing a test the lab has already started on is blocked** (same rule as the
+  Delete choice in Sync price): if any item being removed has an accepted sample
+  (Accepted, Acquired, Halt, Error, Stored, Sent internal, Forwarded external,
+  Outsourced, Returned or Discarded) or ANY live `LabReport` (also Saved or
+  Validation Pending), and always once a report is Approved or Published, the request
+  is rejected with 422 `TEST_NOT_DELETABLE_AFTER_REPORT`. The message says why (sample
+  accepted / result entered / report approved). A test not collected, or collected but
+  not yet accepted, can still be removed. The entire update rolls back — no items are
+  added, removed, or reordered, and the order is left unchanged. The get-one response
+  lists the locked lines in `removeBlockedItemIds` (the screen greys their remove
+  button). Cancel Order keeps its own, looser rule on purpose.
 
   **Refundable-surplus on removal:** removing paid tests can cause the recomputed
   order net (`netAmount`) to drop below the amount already paid. This is intentional
@@ -272,4 +283,29 @@ docs {
   not re-priced). `QUOTE` is never emergency-priced. Optional body
   `emergencyPricing` behaves as on create — a mismatch with the server's
   decision is rejected with 409 `EMERGENCY_PRICING_CHANGED`.
+
+  **Order Audit Trail:** this change is recorded on the order's Audit Trail
+  (`GET /orders/:id/audit-trail`) with the user, time and every changed field's
+  previous → new value, in the same transaction as the change (one `audit_logs`
+  row, `resource_id` = order id, `metadata.trail = 'ORDER'`, kept forever).
+
+  Referral fields (`referredByDoctorId`, `referralPanelId`, `internalReferralId`, `externalReferralId`,
+  `b2bClient`): omitted = unchanged, a value = set, **`null` = clear** (`referralPanelId`, `referredByDoctorId`,
+  `internalReferralId`, `externalReferralId`). `ptCategoryId` (optional, `null` = none) stores the Patient Category the lists were
+  resolved with. Changing a referral field is refused with 409 `ORDER_REFERRAL_SETTLEMENT_LOCKED` while a
+  payment of the order is in a settlement (pending, approved, partly settled or settled; a rejected one does not
+  count) made for THAT field's party: `referralPanelId` <-> B2B, `referredByDoctorId` <-> REFERRED_BY,
+  `internalReferralId` <-> INTERNAL_REFERRAL_USER, `externalReferralId` <-> EXTERNAL_REFERRAL_USER. The other
+  referral fields stay editable. Removing a referral (`null`) is a change too. Changing the panel does NOT re-price: kept lines stay
+  at their stored prices until `POST /orders/:id/price-sync` is run.
+
+  Lists: when a referral field or `ptCategoryId` changes and the patch sends NO `branchLabTestListId` /
+  `branchLabPanelListId`, the server resolves the lists of the new referral context and stores them (a list
+  the caller does send wins). This keeps `priceSyncPending` ("Prices not synced") correct for any client.
+
+  Taking the panel OFF a placed order (`referralPanelId: null`) makes the branch's previous-dues and partial-billing
+  rules apply to it. If `previousDuesCleared` > 0 on that save, the amount is BOOKED as a payment on the patient's
+  old unpaid orders at the branch, oldest first, once (the same booking Create Order makes). More than is owed:
+  422 `PREVIOUS_DUES_OVERPAYMENT`; less than the branch requires: `PREVIOUS_DUES_NOT_CLEARED`. Any other re-save of a
+  placed order does not book `previousDuesCleared`.
 }

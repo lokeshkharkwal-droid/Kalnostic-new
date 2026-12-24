@@ -1,0 +1,57 @@
+meta {
+  name: 11 Get Bill Payment URL
+  type: http
+  seq: 11
+}
+
+get {
+  url: {{baseUrl}}/subscription/bills/{{subscriptionBillId}}/payment-url?redirect={{subscriptionReturnUrl}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+params:query {
+  redirect: {{subscriptionReturnUrl}}
+}
+
+vars:pre-request {
+  subscriptionReturnUrl: http://localhost:8080/business-admin/subscription
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("returns a payment url", function () {
+    expect(res.getBody().data.url).to.be.a("string");
+  });
+}
+
+docs {
+  # Make Payment — bill payment URL
+
+  Builds the browser URL that starts a bill's **PayU** payment on the external
+  subscription server — the Kalnostics port of the EzHealthTrack "Make Payment"
+  link (`{ez_subscription_api_url}/payment/{bill_id}?redirect={billPage}`).
+
+  - Returns `{ "url": "{SUBSCRIPTION_API_URL}/payment/{billId}?redirect=<return>" }`.
+  - The frontend simply navigates (`window.location = url`). **The subscription
+    server owns the entire PayU flow** — hosted checkout, request hash, callback
+    verification, and recording the Payment + Transaction against the bill — then
+    redirects the browser back to `redirect`. Kalnostics stores no payment data and
+    never handles PayU for subscription bills; it only resolves the URL.
+  - `redirect` is validated against the configured business frontend origin
+    (`FRONTEND_URL`) to prevent an open redirect; anything outside it falls back to
+    `/business-admin/subscription`.
+  - Tenant comes from the JWT (business id resolved server-side). Requires
+    `SUBSCRIPTION_API_URL` set.
+
+  On the subscription-server side the hosted checkout requires: active theme
+  `subscription`, `DEFAULT_PAYMENT_GATEWAY=payu` + `DEFAULT_PAYMENT_GATEWAY_MODE=payu_sandbox`,
+  a valid PayU key/salt in the `payu_sandbox` config block, `APP_URL` browser-reachable
+  (PayU `surl`/`furl`), and `ENABLE_CSRF=false` for the PayU return POST.
+}

@@ -23,13 +23,19 @@ docs {
   Create-Order Diagnostic Items table's expandable panel row. Returns
   `{ panelId, isAllowPartialBilling, maxTestsRemovable, members[] }` where each
   member carries the per-test display fields (`branchLabTestId`, `name`,
-  `sampleName`, `sampleType`, `isFasting`, `samplePriorityType` (ROUTINE/URGENT/STAT),
-  `scheduleDays`, `scheduleFrom`, `scheduleTo`, `tatMin*`/`tatMax*`), plus
-  `isRemovable` (from the BranchLabPanelTest junction) and `isBillOnlyTest`, and
-  the sample-popup fields `usefulFor` (Notes → "Useful For", rich-text HTML) and
-  `sampleHandlingInstructions` (of the sample named by `sampleName`, read live
-  from Master Data, same as the lab-test options), both nullable.
-  Members are returned in the panel's own `sortOrder`.
+  `isActive`, `sampleName`, `sampleType`, `isFasting`, `samplePriorityType`
+  (ROUTINE/URGENT/STAT), `scheduleDays`, `scheduleFrom`, `scheduleTo`,
+  `tatMin*`/`tatMax*`), plus `isRemovable` (from the BranchLabPanelTest junction)
+  and `isBillOnlyTest`, and the sample-popup fields `usefulFor` (Notes → "Useful
+  For", rich-text HTML) and `sampleHandlingInstructions` (of the sample named by
+  `sampleName`, read live from Master Data, same as the lab-test options), both
+  nullable. Members are returned in the panel's own `sortOrder`.
+
+  **`isActive`** = `BranchLabTest.isActive`. `false` = the member test is
+  **disabled** in the branch Lab Test List: Create Order shows a "Disabled" tag
+  next to it, never selects it, and it does not proceed to accession/reporting
+  (its sample is never generated). A panel whose members are ALL disabled cannot
+  be ordered (see Create Order's 422 `ORDER_PANEL_ALL_TESTS_DISABLED`).
 
   The frontend uses this to let a user de-select individual tests of a panel: a
   member can be de-selected only when `isAllowPartialBilling` is true, the member's

@@ -9,7 +9,10 @@ import {
 } from '../communication/exchange/exchange.client';
 import { ExchangeRegistrationService } from '../communication/exchange/exchange-registration.service';
 import { MESSAGING_FEATURE_LABELS } from '../template/constants/feature-types';
-import { fromBranchLocalInstant } from '../../common/utils/tat-working-time.util';
+import {
+  fromBranchLocalInstant,
+  toBranchLocalInstant,
+} from '../../common/utils/tat-working-time.util';
 import {
   CommunicationDelivery,
   EXCHANGE_DEFAULT_PER_PAGE,
@@ -74,8 +77,38 @@ interface ResolvedPeer {
   peer: ExchangePeer;
 }
 
-/** Gateway detail calls made at once by {@link MessagingReportService.deliveryForLogs}. */
-const DELIVERY_LOOKUP_CONCURRENCY = 10;
+/**
+ * The `communication_logs` fields {@link MessagingReportService.deliveryForLogs}
+ * reads: the queue status for the local fallback, and the recipient, body and
+ * send time that tie a log to its message on the gateway.
+ */
+export interface DeliveryLog {
+  id: string;
+  channel: MessagingChannel;
+  status: CommunicationStatus;
+  retry: number;
+  feature: string | null;
+  exchangeId: string | null;
+  toAddress: string;
+  body: string;
+  sentAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/**
+ * How far a gateway message's `created_at` may be from the log's send time and
+ * still be that log's message. The gateway creates the item during the send
+ * call, so on staging the two are within ~2 s; the margin covers a slow call
+ * (the client gives up after 15 s) without reaching another send.
+ */
+export const MATCH_TOLERANCE_MS = 120_000;
+
+/** Pages of `/notifications/items` (50 messages each) read per channel and day before giving up. */
+const MAX_ITEM_PAGES = 10;
+
+/** Channel-day lookups {@link MessagingReportService.deliveryForLogs} runs at once. */
+const DELIVERY_LOOKUP_CONCURRENCY = 5;
 
 const MONTHS = [
   'Jan',
@@ -211,11 +244,9 @@ export class MessagingReportService {
       throw new MessagingTenantNotRegisteredException({ channel, id });
     }
     const item = response.data;
-    if (
-      !this.exchange.isReportOk(response) ||
-      !item ||
-      typeof item !== 'object'
-    ) {
+    // The gateway answers an unknown id with `s: 200` and an empty record, so
+    // "200" alone does not mean the message exists.
+    if (!this.exchange.isReportOk(response) || !isGatewayItem(item)) {
       throw new MessageNotFoundException(id, {
         gatewayStatus: response.s ?? response.status ?? null,
       });
@@ -239,10 +270,17 @@ export class MessagingReportService {
 
   /**
    * The report columns for given `communication_logs` rows (Business Admin ›
-   * Communication log): each WhatsApp / SMS / Email row the gateway accepted is
-   * looked up by its `exchange_id` and mapped exactly like a report row. A row
-   * the gateway has no record of — or any lookup that fails — falls back to the
-   * local queue's values, so the list never breaks on a gateway hiccup.
+   * Communication log), read from the same gateway message list as the WhatsApp /
+   * SMS reports (`/notifications/items`) and mapped exactly like a report row.
+   *
+   * A log does not know its message's gateway id: `exchange_id` is the id of the
+   * send request (`POST /notifications`), not of the message the gateway keeps.
+   * So each WhatsApp / SMS / Email log the gateway accepted is matched to the
+   * message sent to the same recipient at the same moment (see
+   * {@link matchLogsToItems}). Template stays the log's own feature label when it
+   * has one. A row the gateway has no message for — or any lookup that fails —
+   * carries the local queue's values, so the list never breaks on a gateway hiccup.
+   * Nothing is written.
    * @param tenantId tenant scope (from JWT); other tenants' ids are ignored
    * @param ids communication log ids (one page of the log)
    * @returns one entry per id found, in the order asked
@@ -253,7 +291,7 @@ export class MessagingReportService {
   ): Promise<CommunicationDelivery[]> {
     const unique = [...new Set(ids)];
     if (unique.length === 0) return [];
-    const logs = await this.prisma.communicationLog.findMany({
+    const logs: DeliveryLog[] = await this.prisma.communicationLog.findMany({
       where: { tenantId, id: { in: unique }, deletedAt: null },
       select: {
         id: true,
@@ -262,52 +300,42 @@ export class MessagingReportService {
         retry: true,
         feature: true,
         exchangeId: true,
+        toAddress: true,
+        body: true,
+        sentAt: true,
         createdAt: true,
         updatedAt: true,
       },
     });
     const byId = new Map(logs.map((log) => [log.id, log]));
 
-    const lookups = logs
-      .map((log) => ({
-        log,
-        channel: GATEWAY_CHANNEL[log.channel],
-        exchangeId: toPositiveInt(log.exchangeId),
-      }))
-      .filter(
-        (l): l is typeof l & { channel: GatewayChannel; exchangeId: number } =>
-          l.channel != null && l.exchangeId != null,
-      );
-    const gateway = new Map<string, GatewayFields>();
-    const resolved =
-      lookups.length > 0 ? await this.tryResolvePeer(tenantId) : null;
-    if (resolved) {
-      for (let i = 0; i < lookups.length; i += DELIVERY_LOOKUP_CONCURRENCY) {
-        const chunk = lookups.slice(i, i + DELIVERY_LOOKUP_CONCURRENCY);
-        const items = await Promise.all(
-          chunk.map(({ exchangeId, channel }) =>
-            this.fetchGatewayItem(resolved, exchangeId, channel),
-          ),
-        );
-        chunk.forEach(({ log, channel }, j) => {
-          const item = items[j];
-          if (item) gateway.set(log.id, gatewayFields(item, channel, log));
-        });
-      }
-    }
+    // Only rows the gateway accepted (it returned an id) can have a message there.
+    const sent = logs.filter(
+      (log) => GATEWAY_CHANNEL[log.channel] != null && log.exchangeId != null,
+    );
+    const matched =
+      sent.length > 0
+        ? await this.matchOnGateway(tenantId, sent)
+        : new Map<string, ExchangeNotificationItem>();
 
     return unique.flatMap((id): CommunicationDelivery[] => {
       const log = byId.get(id);
       if (!log) return [];
-      const fromGateway = gateway.get(id);
-      if (fromGateway) {
+      const item = matched.get(id);
+      const channel = GATEWAY_CHANNEL[log.channel];
+      if (item && channel) {
+        const fields = gatewayFields(item, channel, log);
         return [
           {
             id,
             source: 'gateway',
-            ...fromGateway,
-            createdAt: fromGateway.createdAt ?? log.createdAt.toISOString(),
-            updatedAt: fromGateway.updatedAt ?? log.updatedAt.toISOString(),
+            ...fields,
+            // This screen names the event that sent the message; the gateway's
+            // template id ("PLACEHOLDER_DLT_TEMPLATE_ID", "send_report_as_attachment")
+            // is only shown when the log has none.
+            template: featureLabel(log.feature) ?? fields.template,
+            createdAt: fields.createdAt ?? log.createdAt.toISOString(),
+            updatedAt: fields.updatedAt ?? log.updatedAt.toISOString(),
           },
         ];
       }
@@ -315,7 +343,7 @@ export class MessagingReportService {
         {
           id,
           source: 'local',
-          template: pickTemplate({}, {}, log),
+          template: featureLabel(log.feature),
           notificationStatus: localNotificationStatus(log.status, log.retry),
           deliveryStatus: null,
           smsParts: null,
@@ -324,6 +352,126 @@ export class MessagingReportService {
         },
       ];
     });
+  }
+
+  /**
+   * Each given log's message on the gateway, keyed by log id. Reads the
+   * gateway's message list for every channel and gateway-local day the logs were
+   * sent on (the day after or before too when a send is near midnight), then
+   * matches logs to messages. Empty when the gateway is not configured or the
+   * tenant cannot be resolved; a day whose lookup fails simply matches nothing.
+   */
+  private async matchOnGateway(
+    tenantId: string,
+    logs: DeliveryLog[],
+  ): Promise<Map<string, ExchangeNotificationItem>> {
+    const matched = new Map<string, ExchangeNotificationItem>();
+    const resolved = await this.tryResolvePeer(tenantId);
+    if (!resolved) return matched;
+
+    const groups = new Map<string, DayGroup>();
+    for (const log of logs) {
+      const channel = GATEWAY_CHANNEL[log.channel];
+      if (!channel) continue;
+      const at = sentAtOf(log);
+      for (const day of gatewayDaysAround(at)) {
+        const key = `${channel}|${day}`;
+        const group = groups.get(key) ?? {
+          channel,
+          day,
+          from: Infinity,
+          to: -Infinity,
+        };
+        group.from = Math.min(group.from, at - MATCH_TOLERANCE_MS);
+        group.to = Math.max(group.to, at + MATCH_TOLERANCE_MS);
+        groups.set(key, group);
+      }
+    }
+
+    const items = new Map<
+      GatewayChannel,
+      Map<string, ExchangeNotificationItem>
+    >();
+    const queue = [...groups.values()];
+    for (let i = 0; i < queue.length; i += DELIVERY_LOOKUP_CONCURRENCY) {
+      const chunk = queue.slice(i, i + DELIVERY_LOOKUP_CONCURRENCY);
+      const pages = await Promise.all(
+        chunk.map((group) => this.fetchDayItems(resolved.peer, group)),
+      );
+      chunk.forEach(({ channel }, j) => {
+        const seen =
+          items.get(channel) ?? new Map<string, ExchangeNotificationItem>();
+        for (const item of pages[j] ?? []) {
+          if (
+            isGatewayItem(item) &&
+            !rejectGatewayItem(item, resolved.exchangeTenantId, channel)
+          ) {
+            seen.set(String(item.id), item);
+          }
+        }
+        items.set(channel, seen);
+      });
+    }
+
+    for (const [channel, byItemId] of items) {
+      const channelLogs = logs.filter(
+        (log) => GATEWAY_CHANNEL[log.channel] === channel,
+      );
+      const found = matchLogsToItems(
+        channelLogs,
+        [...byItemId.values()],
+        channel,
+      );
+      for (const [logId, item] of found) matched.set(logId, item);
+    }
+    return matched;
+  }
+
+  /**
+   * One channel's messages on one gateway-local day, read page by page (newest
+   * first, as the reports show them) until the page passes the group's earliest
+   * send, the list ends, or {@link MAX_ITEM_PAGES} pages were read. Never throws:
+   * a failed page ends the read with what was found so far.
+   */
+  private async fetchDayItems(
+    peer: ExchangePeer,
+    group: DayGroup,
+  ): Promise<ExchangeNotificationItem[]> {
+    const found: ExchangeNotificationItem[] = [];
+    for (let page = 1; page <= MAX_ITEM_PAGES; page += 1) {
+      let response: ExchangeNotificationItemsResponse | null;
+      try {
+        response = await this.exchange.listNotificationItems(peer, {
+          contextType: group.channel,
+          page,
+          periodFrom: `${group.day} 00:00:00`,
+          periodTo: `${group.day} 23:59:59`,
+          dateRange: legacyDateRange(group.day, group.day),
+        });
+      } catch (err) {
+        response = null;
+        this.logger.warn(
+          `Delivery lookup of ${group.channel} messages on ${group.day} failed: ${(err as Error).message}`,
+        );
+      }
+      if (!response || !this.exchange.isReportOk(response)) {
+        if (response) {
+          this.logger.warn(
+            `Delivery lookup of ${group.channel} messages on ${group.day} refused: ${String(response.s ?? response.status)} ${response.m ?? ''}`,
+          );
+        }
+        break;
+      }
+      const body = response.data ?? {};
+      const rows = Array.isArray(body.data) ? body.data : [];
+      found.push(...rows);
+      const perPage = toPositiveInt(body.per_page) ?? EXCHANGE_DEFAULT_PER_PAGE;
+      const total = toCount(body.total);
+      if (rows.length < perPage) break;
+      if (total != null && page * perPage >= total) break;
+      if (pagePassedWindow(rows, group.from, group.to)) break;
+    }
+    return found;
   }
 
   /**
@@ -337,39 +485,6 @@ export class MessagingReportService {
     } catch (err) {
       this.logger.warn(
         `Delivery lookup skipped for tenant ${tenantId}: ${(err as Error).message}`,
-      );
-      return null;
-    }
-  }
-
-  /**
-   * One gateway item the caller may see, or null when the gateway does not have
-   * it, does not answer, or reports it as another tenant's or channel's. Never throws.
-   */
-  private async fetchGatewayItem(
-    { peer, exchangeTenantId }: ResolvedPeer,
-    exchangeId: number,
-    channel: GatewayChannel,
-  ): Promise<ExchangeNotificationItem | null> {
-    try {
-      const response = await this.exchange.getNotificationItemDetail(
-        peer,
-        exchangeId,
-      );
-      const item = response?.data;
-      if (
-        !response ||
-        !this.exchange.isReportOk(response) ||
-        !item ||
-        typeof item !== 'object' ||
-        rejectGatewayItem(item, exchangeTenantId, channel)
-      ) {
-        return null;
-      }
-      return item;
-    } catch (err) {
-      this.logger.warn(
-        `Delivery lookup of Exchange item ${exchangeId} failed: ${(err as Error).message}`,
       );
       return null;
     }
@@ -477,6 +592,182 @@ function rejectGatewayItem(
     return 'other channel';
   }
   return null;
+}
+
+/** One channel's lookup for one gateway-local day, and the send window it must cover (epoch ms). */
+interface DayGroup {
+  channel: GatewayChannel;
+  /** Gateway-local `YYYY-MM-DD`. */
+  day: string;
+  from: number;
+  to: number;
+}
+
+/**
+ * Is this gateway answer a real message? The gateway answers an id it does not
+ * hold with `s: 200` and an empty record (`[]` / `{}`), which carries no status.
+ */
+export function isGatewayItem(
+  value: unknown,
+): value is ExchangeNotificationItem {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const item = value as ExchangeNotificationItem;
+  if (item.id == null || item.id === '') return false;
+  return (
+    item.n_status != null || item.status != null || item.created_at != null
+  );
+}
+
+/**
+ * The part of an address that names the recipient on every system: the last 10
+ * digits of a phone (logs keep `+91…` or the bare number, the gateway `91…`), or
+ * the lower-cased email address. Null when there is nothing to compare.
+ */
+export function recipientKey(
+  channel: GatewayChannel,
+  address: unknown,
+): string | null {
+  const raw = text(address);
+  if (!raw) return null;
+  if (channel === 'email') return raw.toLowerCase();
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 6) return null;
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+/** When a log went to the gateway: its send time, else (older rows) its creation. */
+function sentAtOf(log: Pick<DeliveryLog, 'sentAt' | 'createdAt'>): number {
+  return (log.sentAt ?? log.createdAt).getTime();
+}
+
+/**
+ * The gateway-local ({@link EXCHANGE_GATEWAY_TIME_ZONE}) `YYYY-MM-DD` days a
+ * message sent at `at` may be filed under — two when the send is within
+ * {@link MATCH_TOLERANCE_MS} of midnight.
+ */
+export function gatewayDaysAround(at: number): string[] {
+  const day = (ms: number): string =>
+    toBranchLocalInstant(new Date(ms), EXCHANGE_GATEWAY_TIME_ZONE)
+      .toISOString()
+      .slice(0, 10);
+  return [
+    ...new Set([day(at - MATCH_TOLERANCE_MS), day(at + MATCH_TOLERANCE_MS)]),
+  ];
+}
+
+/** Created time of a gateway message in epoch ms, or null when unreadable. */
+function itemTime(item: ExchangeNotificationItem): number | null {
+  const iso = normaliseGatewayTimestamp(item.created_at);
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Has a page of the gateway list moved past the window `[from, to]`? The list is
+ * newest first, so once its last message is older than `from` no later page can
+ * hold a match (an oldest-first list stops once it is newer than `to`).
+ */
+function pagePassedWindow(
+  rows: ExchangeNotificationItem[],
+  from: number,
+  to: number,
+): boolean {
+  const times = rows.map(itemTime).filter((t): t is number => t != null);
+  const first = times[0];
+  const last = times[times.length - 1];
+  if (first == null || last == null || times.length < 2) return false;
+  return first >= last ? last < from : last > to;
+}
+
+/** Same text, ignoring whitespace differences. */
+function sameText(a: string, b: string): boolean {
+  return a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Pair each log with the gateway message it produced. A message qualifies when it
+ * went to the same recipient ({@link recipientKey}) and was created within
+ * {@link MATCH_TOLERANCE_MS} of the log's send time. Pairs whose message text
+ * equals the log's body win, then the closest in time; each log and each message
+ * is used at most once, so two same-second sends to one number get one message
+ * each. Logs without a qualifying message are left out.
+ * @param logs logs of one channel that the gateway accepted
+ * @param items that channel's gateway messages (already tenant/channel checked)
+ * @param channel the gateway channel of both
+ * @returns log id → its gateway message
+ */
+export function matchLogsToItems(
+  logs: Pick<
+    DeliveryLog,
+    'id' | 'toAddress' | 'body' | 'sentAt' | 'createdAt'
+  >[],
+  items: ExchangeNotificationItem[],
+  channel: GatewayChannel,
+): Map<string, ExchangeNotificationItem> {
+  interface Candidate {
+    item: ExchangeNotificationItem;
+    key: string;
+    at: number;
+    body: string | null;
+  }
+  const byRecipient = new Map<string, Candidate[]>();
+  for (const item of items) {
+    const recipient =
+      recipientKey(channel, item.context_id) ?? recipientKey(channel, item.to);
+    const at = itemTime(item);
+    if (!recipient || at == null || item.id == null) continue;
+    const parsed = parseGatewayResponse(item.response);
+    const list = byRecipient.get(recipient) ?? [];
+    list.push({
+      item,
+      key: String(item.id),
+      at,
+      body: text(parsed.msg) ?? text(item.message),
+    });
+    byRecipient.set(recipient, list);
+  }
+
+  const pairs: {
+    logId: string;
+    order: number;
+    candidate: Candidate;
+    bodyDiffers: number;
+    gap: number;
+  }[] = [];
+  logs.forEach((log, order) => {
+    const recipient = recipientKey(channel, log.toAddress);
+    if (!recipient) return;
+    const sentAt = sentAtOf(log);
+    for (const candidate of byRecipient.get(recipient) ?? []) {
+      const gap = Math.abs(candidate.at - sentAt);
+      if (gap > MATCH_TOLERANCE_MS) continue;
+      const bodyDiffers =
+        candidate.body != null && sameText(candidate.body, log.body) ? 0 : 1;
+      pairs.push({ logId: log.id, order, candidate, bodyDiffers, gap });
+    }
+  });
+  pairs.sort(
+    (a, b) =>
+      a.bodyDiffers - b.bodyDiffers ||
+      a.gap - b.gap ||
+      a.order - b.order ||
+      a.candidate.key.localeCompare(b.candidate.key),
+  );
+
+  const matched = new Map<string, ExchangeNotificationItem>();
+  const used = new Set<string>();
+  for (const pair of pairs) {
+    if (matched.has(pair.logId) || used.has(pair.candidate.key)) continue;
+    matched.set(pair.logId, pair.candidate.item);
+    used.add(pair.candidate.key);
+  }
+  return matched;
+}
+
+/** The human label of a log's feature (event), or null for ad-hoc sends. */
+function featureLabel(feature: string | null): string | null {
+  return feature ? (MESSAGING_FEATURE_LABELS[feature] ?? feature) : null;
 }
 
 /** Notification Status of a message the gateway has no record of, from the local queue. */

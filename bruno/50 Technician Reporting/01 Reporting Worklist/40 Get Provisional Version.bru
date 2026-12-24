@@ -1,0 +1,38 @@
+meta {
+  name: 40 Get Provisional Version
+  type: http
+  seq: 40
+}
+
+get {
+  url: {{baseUrl}}/lab-reports/{{labReportId}}/versions/1
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  One released Provisional version with its frozen data (the version view on screen). Needs
+  "Access to provisional".
+
+  Response: the fields of a row of `37 List Provisional Versions` plus
+  `view: { variables, results[] } | null`.
+
+  - `variables`: the header and content values as released (`patient_name`, `patient_age`,
+    `patient_gender`, `test_name`, `order_date_time`, `useful_for`, `interpretation`,
+    `limitations`, `remarks`, `references`, ...).
+  - `results[]`: `{ parameterName, groupName, observed1, observed2, unit, methodology,
+    referenceDisplay, resultNote, overallResult, isObserved1Abnormal, isObserved2Abnormal }`.
+    `observed1`, `observed2`, `resultNote` and `overallResult` are HTML: sanitise before showing.
+    A blank reading is "Result awaited".
+  - Read from the version's snapshot only, never from the live report values.
+  - `view` is null when the stored snapshot cannot be read (the version facts are still returned).
+
+  Staff only: a B2B Referring Panel session gets 403 `REFERRAL_PANEL_ACCESS_DENIED`.
+
+  404 `LAB_REPORT_VERSION_NOT_FOUND` for an unknown number (also 0, negative, above 2147483647);
+  404 `LAB_REPORT_NOT_FOUND`; 400 for a non-integer.
+}

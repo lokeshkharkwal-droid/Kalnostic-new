@@ -2,6 +2,10 @@ import { DataSource, LabTest, Prisma, TatUnit } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestService } from './lab-test.service';
+import {
+  MASTER_DATA_SYNC_ADDITIVE,
+  MASTER_DATA_SYNC_FULL,
+} from './master-data-sync-progress';
 
 /**
  * Unit coverage for the Site Admin bulk-import orchestration: per-template
@@ -47,6 +51,9 @@ describe('LabTestService.importTemplates', () => {
     service = new LabTestService(
       prismaMock as unknown as PrismaService,
       masterDataMock as unknown as MasterDataService,
+      {} as never,
+      {} as never,
+      {} as never,
     );
   });
 
@@ -218,6 +225,9 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     service = new LabTestService(
       prismaMock as unknown as PrismaService,
       masterDataMock as unknown as MasterDataService,
+      {} as never,
+      {} as never,
+      {} as never,
     );
   });
 
@@ -230,6 +240,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 1, updated: 0, deleted: 0 });
@@ -259,6 +270,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 1, deleted: 0 });
@@ -288,6 +300,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 1, updated: 0, deleted: 1 });
@@ -318,6 +331,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 1, deleted: 1 });
@@ -352,6 +366,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
       const result = await service.syncTestsIntoBranch(
         prismaMock as unknown as Prisma.TransactionClient,
         baseParams,
+        MASTER_DATA_SYNC_FULL,
       );
 
       expect(result).toMatchObject({ created: 1, updated: 1, deleted: 0 });
@@ -386,6 +401,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 2, deleted: 0 });
@@ -425,6 +441,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 1, deleted: 1 });
@@ -451,6 +468,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
       service.syncTestsIntoBranch(
         prismaMock as unknown as Prisma.TransactionClient,
         baseParams,
+        MASTER_DATA_SYNC_FULL,
       ),
     ).rejects.toMatchObject({
       status: 409,
@@ -485,6 +503,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     // Patched in place (same id, new code) — not recreated, not dropped.
@@ -514,6 +533,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
       (e) => {
         events.push(e);
       },
@@ -539,6 +559,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
       service.syncTestsIntoBranch(
         prismaMock as unknown as Prisma.TransactionClient,
         baseParams,
+        MASTER_DATA_SYNC_FULL,
         listener,
       ),
     ).rejects.toMatchObject({ status: 409 });
@@ -576,6 +597,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 3, deleted: 0 });
@@ -611,6 +633,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 1, deleted: 0 });
@@ -650,6 +673,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     const [[findArgs]] = prismaMock.branchLabTest.findMany.mock.calls as [
@@ -688,6 +712,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(prismaMock.branchLabTest.updateMany).not.toHaveBeenCalled();
@@ -706,6 +731,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 0, deleted: 1 });
@@ -750,6 +776,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result).toMatchObject({ created: 0, updated: 0, deleted: 1 });
@@ -785,6 +812,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     const result = await service.syncTestsIntoBranch(
       prismaMock as unknown as Prisma.TransactionClient,
       baseParams,
+      MASTER_DATA_SYNC_FULL,
     );
 
     expect(result.deleted).toBe(0);
@@ -793,5 +821,84 @@ describe('LabTestService.syncTestsIntoBranch', () => {
     expect(prismaMock.labTestReferenceValue.updateMany).not.toHaveBeenCalled();
     expect(prismaMock.labTestResultParam.updateMany).not.toHaveBeenCalled();
     expect(prismaMock.labTestSample.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('additive mode (Import "No") clones brand-new tests but leaves existing ones untouched', async () => {
+    const existing = test({
+      id: 'branch-x',
+      testCode: 'EX',
+      testName: 'Existing',
+      sourceMasterLabTestId: 'src-ex',
+    });
+    const srcExisting = test({
+      id: 'src-ex',
+      testCode: 'EX',
+      testName: 'Existing',
+    });
+    const srcNew = test({ id: 'src-new', testCode: 'NEW', testName: 'New' });
+    prismaMock.labTest.findMany
+      .mockResolvedValueOnce([srcExisting, srcNew]) // sourceTests
+      .mockResolvedValueOnce([existing]); // branchTests
+
+    const result = await service.syncTestsIntoBranch(
+      prismaMock as unknown as Prisma.TransactionClient,
+      baseParams,
+      MASTER_DATA_SYNC_ADDITIVE,
+    );
+
+    // Only the brand-new tenant test is cloned; the matched existing branch test
+    // (and its branch-specific config) is left completely untouched...
+    expect(result).toMatchObject({ created: 1, updated: 0, deleted: 0 });
+    expect(prismaMock.labTest.update).not.toHaveBeenCalled();
+    expect(prismaMock.labTest.create).toHaveBeenCalledTimes(1);
+    // ...but it is still mapped so a panel's membership can remap onto it.
+    expect(result.testIdMap.get('src-ex')).toBe('branch-x');
+    expect(result.testIdMap.get('src-new')).toBe('new-branch-test');
+  });
+
+  it('preserves branch-editable fields on a business-owned update (overrideBranchEditable=false)', async () => {
+    const src = test({
+      id: 'src-1',
+      testCode: 'T1',
+      testName: 'Updated name',
+      priceMsrp: 500,
+      priceMaximum: 450,
+      tatMinValue: 10,
+      reportTemplateId: 'tenant-template',
+    });
+    const branch = test({
+      id: 'branch-1',
+      testCode: 'T1',
+      testName: 'Old name',
+      sourceMasterLabTestId: 'src-1',
+      priceMsrp: 400,
+      priceMaximum: 350,
+      tatMinValue: 99,
+      reportTemplateId: 'branch-template',
+    });
+    prismaMock.labTest.findMany
+      .mockResolvedValueOnce([src])
+      .mockResolvedValueOnce([branch]);
+
+    await service.syncTestsIntoBranch(
+      prismaMock as unknown as Prisma.TransactionClient,
+      baseParams,
+      {
+        updateExisting: true,
+        overrideBranchEditable: false,
+        deleteOrphans: true,
+      },
+    );
+
+    const [updateArgs] = prismaMock.labTest.update.mock.calls[0] as [
+      { data: Record<string, unknown> },
+    ];
+    // Business-owned fields win...
+    expect(updateArgs.data.testName).toBe('Updated name');
+    expect(updateArgs.data.priceMsrp).toBe(500);
+    // ...branch-editable fields are preserved (absent from the update payload).
+    expect(updateArgs.data).not.toHaveProperty('priceMaximum');
+    expect(updateArgs.data).not.toHaveProperty('tatMinValue');
+    expect(updateArgs.data).not.toHaveProperty('reportTemplateId');
   });
 });

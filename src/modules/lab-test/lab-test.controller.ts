@@ -266,6 +266,35 @@ export class LabTestController {
   }
 
   /**
+   * Sync this Tenant Master Data lab test to every branch that already holds a
+   * copy of it (the "second API" of the Business Admin edit → sync flow, spec
+   * §1). Overwrites each branch copy's business-owned fields while preserving its
+   * branch-editable ones; when the test has been deleted, removes the copies.
+   * New tests are NOT pushed — branches pull those via "Import Master Data". Call
+   * this after the edit/delete has been saved.
+   */
+  @Post(':labTestId/sync-to-branches')
+  @RequirePermission(PERMISSION_KEYS.BA_MD_UPDATE_TEST)
+  @Audit({
+    module: AuditModule.LAB_TEST,
+    action: AuditAction.UPDATE,
+    description: 'Synchronised a lab test to all branches',
+  })
+  syncToBranches(
+    @CurrentTenant() tenantId: string,
+    @CurrentUser('person_id') personId: string,
+    @Param('masterDataId') masterDataId: string,
+    @Param('labTestId') labTestId: string,
+  ) {
+    return this.labTestService.propagateTestToAllBranches(
+      tenantId,
+      masterDataId,
+      labTestId,
+      personId,
+    );
+  }
+
+  /**
    * Append a version entry to the lab test's version history.
    */
   @Post(':labTestId/versions')

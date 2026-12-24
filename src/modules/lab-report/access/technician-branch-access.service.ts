@@ -8,6 +8,7 @@ import {
 import { PrismaService } from '../../../prisma/prisma.service';
 import { tenantContext } from '../../../prisma/tenant-context';
 import { UsersService } from '../../users/users.service';
+import { TenantTimeZoneService } from '../../tenant/tenant-timezone.service';
 import { ADMIN_BYPASS_ROLES } from '../../permissions/services/permission-check.service';
 import {
   ActiveBranchRequiredException,
@@ -72,6 +73,7 @@ export class TechnicianBranchAccessService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly usersService: UsersService,
+    private readonly tenantTimeZone: TenantTimeZoneService,
   ) {}
 
   /**
@@ -199,6 +201,28 @@ export class TechnicianBranchAccessService {
    * @throws BranchNotAccessibleException for a branch the caller may not reach
    */
   async resolveScope(
+    tenantId: string,
+    personId: string,
+    active: ActiveContext,
+    requested: string | undefined,
+    requiredKey?: string,
+  ): Promise<WorklistBranchScope> {
+    const scope = await this.resolveBranchRules(
+      tenantId,
+      personId,
+      active,
+      requested,
+      requiredKey,
+    );
+    // The lab's clock, for the worklist date range (see WorklistBranchScope.timeZone).
+    return {
+      ...scope,
+      timeZone: await this.tenantTimeZone.getTimeZone(tenantId),
+    };
+  }
+
+  /** The branch rules of {@link resolveScope} (which then adds the lab's time zone). */
+  private async resolveBranchRules(
     tenantId: string,
     personId: string,
     active: ActiveContext,

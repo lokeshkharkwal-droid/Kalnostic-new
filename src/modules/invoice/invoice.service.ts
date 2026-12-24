@@ -4,6 +4,7 @@ import {
   InvoicePartyType,
   InvoicePaymentFor,
   InvoicePaymentStatus,
+  OrderStatus,
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -16,7 +17,6 @@ import { PdfTemplateConfigService } from '../pdf-report-template/pdf-template-co
 import { TenantService } from '../tenant/tenant.service';
 import { CreateInvoiceDto } from './dto/create-invoice.dto';
 import { ReceiveInvoicePaymentDto } from './dto/receive-invoice-payment.dto';
-import { RevertInvoicePaymentDto } from './dto/revert-invoice-payment.dto';
 import { CancelInvoiceDto } from './dto/cancel-invoice.dto';
 import { ListInvoicesDto, type InvoiceSortKey } from './dto/list-invoices.dto';
 import { InvoiceSummaryQueryDto } from './dto/invoice-summary-query.dto';
@@ -35,6 +35,7 @@ import {
   InvoiceNotFoundException,
   InvoicePaymentNotFoundException,
   InvoiceOrderAlreadyInvoicedException,
+  InvoiceOrderCancelledException,
   InvoiceOrderNotFoundException,
   InvoiceOrderNotOutstandingException,
   InvoicePartyMismatchException,
@@ -56,6 +57,7 @@ import {
   type ReferralInvoicePrintBill,
 } from './utils/referral-invoice-print.util';
 import { loadLogoDataUri } from './utils/logo-data-uri.util';
+import { InvoiceAllocationService } from './invoice-allocation.service';
 
 /** The template `type` key the Referral Invoice print renders with. */
 const REFERRAL_INVOICE_TEMPLATE_TYPE = 'referral_invoice';
@@ -135,6 +137,7 @@ export class InvoiceService {
     private readonly pdfReportTemplateService: PdfReportTemplateService,
     private readonly pdfTemplateConfigService: PdfTemplateConfigService,
     private readonly tenantService: TenantService,
+    private readonly allocation: InvoiceAllocationService,
   ) {}
 
   /**
@@ -150,6 +153,7 @@ export class InvoiceService {
    * @returns the created invoice with its source orders + (empty) payment history
    * @throws InvoiceSourceOrdersEmptyException when no records are supplied
    * @throws InvoiceOrderNotFoundException when a record does not resolve
+   * @throws InvoiceOrderCancelledException when a record belongs to a cancelled order
    * @throws InvoiceOrderAlreadyInvoicedException when a record was already invoiced
    * @throws InvoicePartyMismatchException when a record lacks the chosen party
    * @throws InvoiceMixedPartyException when records span multiple parties
@@ -172,6 +176,12 @@ export class InvoiceService {
       .withTenant(
         tenantId,
         async (tx) => {
+          // Lock the source orders FIRST, in the same order the booking of cleared dues locks them (oldest first), and only
+          // then read what each owes. Without it a payment written by another save (cleared dues, a collection) between the
+          // read and the insert of the link was missed: the invoice came out for the old balance and the same money was
+          // collected twice. A save that holds an order waits here; one that comes later waits for this transaction.
+          await tx.$queryRaw`SELECT id FROM orders WHERE tenant_id = ${tenantId} AND id IN (${Prisma.join(orderIds)}) ORDER BY order_date ASC, created_at ASC, id ASC FOR UPDATE`;
+
           // Double-invoice guard: reject any order already carrying an ACTIVE invoice
           // link (a cancelled invoice soft-deletes its links, freeing the order).
           const alreadyLinked = await tx.invoiceSourceOrder.findMany({
@@ -193,6 +203,22 @@ export class InvoiceService {
           const missing = orderIds.filter((oid) => !info.has(oid));
           if (missing.length > 0) {
             throw new InvoiceOrderNotFoundException(missing);
+          }
+
+          // A cancelled order owes nothing and no receipt could ever be recorded
+          // against it, so it can never be on an invoice.
+          const cancelled = await tx.order.findMany({
+            where: {
+              id: { in: orderIds },
+              tenantId,
+              status: OrderStatus.CANCELLED,
+            },
+            select: { id: true },
+          });
+          if (cancelled.length > 0) {
+            throw new InvoiceOrderCancelledException(
+              cancelled.map((o) => o.id),
+            );
           }
 
           // Same-party validation against the chosen party type.
@@ -724,6 +750,12 @@ export class InvoiceService {
    * Record one receipt (INVOICE or TDS) against an invoice, update its paid /
    * outstanding balances, and recompute its payment + due status. Invoice and TDS
    * receipts are posted as separate calls (distinct mode / reference / audit).
+   *
+   * The invoice row is locked first and every balance is read from the receipts
+   * under that lock, so two receipts at once cannot lose or double-count money. In
+   * the same transaction the money received so far is shared out to the invoice's
+   * orders, oldest first ({@link InvoiceAllocationService}), so the orders' own
+   * Paid / Partially Paid / Not Paid status follows the invoice.
    * @param id invoice id
    * @param tenantId tenant scope
    * @param branchId active branch (from the JWT profile)
@@ -740,76 +772,113 @@ export class InvoiceService {
     actorId: string | null,
     dto: ReceiveInvoicePaymentDto,
   ): Promise<InvoiceDetail> {
-    const invoice = await this.getOne(id, tenantId);
-    if (invoice.paymentStatus === InvoicePaymentStatus.CANCELLED) {
+    // Existence / tenant / B2B-panel scope (404 or 403 before any write).
+    const scoped = await this.getOne(id, tenantId);
+    if (scoped.paymentStatus === InvoicePaymentStatus.CANCELLED) {
       throw new InvoiceAlreadyCancelledException(id);
     }
-    const outstanding =
-      dto.paymentFor === InvoicePaymentFor.INVOICE
-        ? invoice.outstandingInvoice
-        : invoice.outstandingTds;
-    if (dto.amount > outstanding) {
-      throw new InvoicePaymentExceedsOutstandingException(
-        outstanding,
-        dto.amount,
-      );
-    }
 
-    await this.prisma.withTenant(tenantId, async (tx) => {
-      await tx.invoicePayment.create({
-        data: {
-          tenantId,
-          branchId,
-          invoiceId: id,
-          paymentFor: dto.paymentFor,
-          amount: dto.amount,
-          paymentMode: dto.paymentMode,
-          reference: dto.reference,
-          attachmentUrl: dto.attachmentUrl ?? null,
-          paymentDate: dto.paymentDate ? new Date(dto.paymentDate) : new Date(),
-          notes: dto.notes ?? null,
-          createdBy: actorId,
-        },
-      });
+    await this.prisma.withTenant(
+      tenantId,
+      async (tx) => {
+        // Take the invoice's row lock FIRST. Two receipts arriving together queue here,
+        // so each one reads the other's committed receipt instead of overwriting it.
+        // (A no-op UPDATE is the lock: Prisma has no `FOR UPDATE`.)
+        await tx.invoice.update({
+          where: { id },
+          data: { updatedBy: actorId },
+        });
+        const invoice = await tx.invoice.findFirst({
+          where: { id, tenantId, deletedAt: null },
+          select: {
+            netAmount: true,
+            tdsAmount: true,
+            invoiceDueDate: true,
+            settledLate: true,
+            paymentStatus: true,
+          },
+        });
+        if (!invoice) throw new InvoiceNotFoundException(id);
+        if (invoice.paymentStatus === InvoicePaymentStatus.CANCELLED) {
+          throw new InvoiceAlreadyCancelledException(id);
+        }
 
-      const paidInvoice =
-        invoice.paidInvoice +
-        (dto.paymentFor === InvoicePaymentFor.INVOICE ? dto.amount : 0);
-      const paidTds =
-        invoice.paidTds +
-        (dto.paymentFor === InvoicePaymentFor.TDS ? dto.amount : 0);
-      const outstandingInvoice = invoice.netAmount - paidInvoice;
-      const outstandingTds = invoice.tdsAmount - paidTds;
-      const paymentStatus = this.derivePaymentStatus(
-        paidInvoice,
-        outstandingInvoice,
-      );
+        // Balances come from the receipts themselves, read under the lock, never from
+        // a figure read before it.
+        const before = await this.sumReceipts(tx, id, tenantId);
+        const outstanding =
+          dto.paymentFor === InvoicePaymentFor.INVOICE
+            ? invoice.netAmount - before.paidInvoice
+            : invoice.tdsAmount - before.paidTds;
+        if (dto.amount > outstanding) {
+          throw new InvoicePaymentExceedsOutstandingException(
+            outstanding,
+            dto.amount,
+          );
+        }
 
-      // "Settled Late": the invoice reaches COMPLETED (net fully received) after its
-      // due date. Set once on that transition; never cleared. Reporting flag only —
-      // dueStatus stays ON_TIME (there is no unpaid balance).
-      const settledLate =
-        invoice.settledLate ||
-        (paymentStatus === InvoicePaymentStatus.COMPLETED &&
-          Date.now() > invoice.invoiceDueDate.getTime());
+        await tx.invoicePayment.create({
+          data: {
+            tenantId,
+            branchId,
+            invoiceId: id,
+            paymentFor: dto.paymentFor,
+            amount: dto.amount,
+            paymentMode: dto.paymentMode,
+            reference: dto.reference,
+            attachmentUrl: dto.attachmentUrl ?? null,
+            paymentDate: dto.paymentDate
+              ? new Date(dto.paymentDate)
+              : new Date(),
+            notes: dto.notes ?? null,
+            createdBy: actorId,
+          },
+        });
 
-      await tx.invoice.update({
-        where: { id },
-        data: {
+        const paidInvoice =
+          before.paidInvoice +
+          (dto.paymentFor === InvoicePaymentFor.INVOICE ? dto.amount : 0);
+        const paidTds =
+          before.paidTds +
+          (dto.paymentFor === InvoicePaymentFor.TDS ? dto.amount : 0);
+        const outstandingInvoice = invoice.netAmount - paidInvoice;
+        const outstandingTds = invoice.tdsAmount - paidTds;
+        const paymentStatus = this.derivePaymentStatus(
           paidInvoice,
-          paidTds,
           outstandingInvoice,
-          outstandingTds,
-          paymentStatus,
-          dueStatus: this.deriveDueStatus(
-            invoice.invoiceDueDate,
+        );
+
+        // "Settled Late": the invoice reaches COMPLETED (net fully received) after its
+        // due date. Set once on that transition; never cleared. Reporting flag only —
+        // dueStatus stays ON_TIME (there is no unpaid balance).
+        const settledLate =
+          invoice.settledLate ||
+          (paymentStatus === InvoicePaymentStatus.COMPLETED &&
+            Date.now() > invoice.invoiceDueDate.getTime());
+
+        await tx.invoice.update({
+          where: { id },
+          data: {
+            paidInvoice,
+            paidTds,
             outstandingInvoice,
-          ),
-          settledLate,
-          updatedBy: actorId,
-        },
-      });
-    });
+            outstandingTds,
+            paymentStatus,
+            dueStatus: this.deriveDueStatus(
+              invoice.invoiceDueDate,
+              outstandingInvoice,
+            ),
+            settledLate,
+            updatedBy: actorId,
+          },
+        });
+
+        // Share the money out to the invoice's orders (oldest first) in the same
+        // transaction: the receipt and the orders' new status succeed or fail together.
+        await this.allocation.reallocate(tx, tenantId, id, actorId);
+      },
+      INVOICE_CREATE_TX_OPTIONS,
+    );
 
     return this.getOne(id, tenantId);
   }
@@ -839,90 +908,129 @@ export class InvoiceService {
     actorId: string | null,
     reason?: string,
   ): Promise<InvoiceDetail> {
-    const invoice = await this.getOne(id, tenantId);
-    if (invoice.paymentStatus === InvoicePaymentStatus.CANCELLED) {
+    // Existence / tenant / B2B-panel scope (404 or 403 before any write).
+    const scoped = await this.getOne(id, tenantId);
+    if (scoped.paymentStatus === InvoicePaymentStatus.CANCELLED) {
       throw new InvoiceAlreadyCancelledException(id);
     }
-    // A reverted receipt stays active, so exclude `revertedAt` rows too (can't
-    // re-revert).
-    const payment = await this.prisma.invoicePayment.findFirst({
-      where: {
-        id: paymentId,
-        invoiceId: id,
-        tenantId,
-        deletedAt: null,
-        revertedAt: null,
-      },
-      select: { id: true, amount: true },
-    });
-    if (!payment) {
-      throw new InvoicePaymentNotFoundException(paymentId);
-    }
 
-    await this.prisma.withTenant(tenantId, async (tx) => {
-      await tx.invoicePayment.update({
-        where: { id: paymentId },
-        data: {
-          revertedAt: new Date(),
-          revertedBy: actorId,
-          revertReason: reason ?? null,
-          revertedAmount: payment.amount,
-          // Zero the money but keep the row active (symmetric with direct revert).
-          amount: 0,
-        },
-      });
+    await this.prisma.withTenant(
+      tenantId,
+      async (tx) => {
+        // Same invoice row lock as a new receipt, so a revert and a receipt arriving
+        // together queue instead of overwriting each other.
+        await tx.invoice.update({
+          where: { id },
+          data: { updatedBy: actorId },
+        });
+        const invoice = await tx.invoice.findFirst({
+          where: { id, tenantId, deletedAt: null },
+          select: {
+            netAmount: true,
+            tdsAmount: true,
+            invoiceDueDate: true,
+            paymentStatus: true,
+          },
+        });
+        if (!invoice) throw new InvoiceNotFoundException(id);
+        if (invoice.paymentStatus === InvoicePaymentStatus.CANCELLED) {
+          throw new InvoiceAlreadyCancelledException(id);
+        }
 
-      // Recompute paid totals from the full set of REMAINING non-reverted receipts
-      // (a fresh sum, not a delta) so the balances can never drift.
-      const [paidInvoiceAgg, paidTdsAgg] = await Promise.all([
-        tx.invoicePayment.aggregate({
+        // A reverted receipt stays active, so exclude `revertedAt` rows too (can't
+        // re-revert).
+        const payment = await tx.invoicePayment.findFirst({
           where: {
+            id: paymentId,
             invoiceId: id,
             tenantId,
             deletedAt: null,
             revertedAt: null,
-            paymentFor: InvoicePaymentFor.INVOICE,
           },
-          _sum: { amount: true },
-        }),
-        tx.invoicePayment.aggregate({
-          where: {
-            invoiceId: id,
-            tenantId,
-            deletedAt: null,
-            revertedAt: null,
-            paymentFor: InvoicePaymentFor.TDS,
-          },
-          _sum: { amount: true },
-        }),
-      ]);
-      const paidInvoice = paidInvoiceAgg._sum.amount ?? 0;
-      const paidTds = paidTdsAgg._sum.amount ?? 0;
-      const outstandingInvoice = invoice.netAmount - paidInvoice;
-      const outstandingTds = invoice.tdsAmount - paidTds;
+          select: { id: true, amount: true },
+        });
+        if (!payment) {
+          throw new InvoicePaymentNotFoundException(paymentId);
+        }
 
-      await tx.invoice.update({
-        where: { id },
-        data: {
-          paidInvoice,
-          paidTds,
-          outstandingInvoice,
-          outstandingTds,
-          paymentStatus: this.derivePaymentStatus(
+        await tx.invoicePayment.update({
+          where: { id: paymentId },
+          data: {
+            revertedAt: new Date(),
+            revertedBy: actorId,
+            revertReason: reason ?? null,
+            revertedAmount: payment.amount,
+            // Zero the money but keep the row active (symmetric with direct revert).
+            amount: 0,
+          },
+        });
+
+        // Recompute paid totals from the full set of REMAINING non-reverted receipts
+        // (a fresh sum, not a delta) so the balances can never drift.
+        const { paidInvoice, paidTds } = await this.sumReceipts(
+          tx,
+          id,
+          tenantId,
+        );
+        const outstandingInvoice = invoice.netAmount - paidInvoice;
+        const outstandingTds = invoice.tdsAmount - paidTds;
+
+        await tx.invoice.update({
+          where: { id },
+          data: {
             paidInvoice,
+            paidTds,
             outstandingInvoice,
-          ),
-          dueStatus: this.deriveDueStatus(
-            invoice.invoiceDueDate,
-            outstandingInvoice,
-          ),
-          // `settledLate` is a one-way reporting flag — never cleared on revert.
-          updatedBy: actorId,
-        },
-      });
-    });
+            outstandingTds,
+            paymentStatus: this.derivePaymentStatus(
+              paidInvoice,
+              outstandingInvoice,
+            ),
+            dueStatus: this.deriveDueStatus(
+              invoice.invoiceDueDate,
+              outstandingInvoice,
+            ),
+            // `settledLate` is a one-way reporting flag — never cleared on revert.
+            updatedBy: actorId,
+          },
+        });
+
+        // Take the reverted receipt's share back off the orders; the remaining
+        // receipts are re-shared oldest first.
+        await this.allocation.reallocate(tx, tenantId, id, actorId);
+      },
+      INVOICE_CREATE_TX_OPTIONS,
+    );
 
     return this.getOne(id, tenantId);
+  }
+
+  /**
+   * Total of the invoice's live (non-reverted) receipts, split into INVOICE and TDS.
+   * Read inside the caller's transaction, under the invoice row lock.
+   */
+  private async sumReceipts(
+    tx: Prisma.TransactionClient,
+    invoiceId: string,
+    tenantId: string,
+  ): Promise<{ paidInvoice: number; paidTds: number }> {
+    const sum = async (paymentFor: InvoicePaymentFor): Promise<number> => {
+      const agg = await tx.invoicePayment.aggregate({
+        where: {
+          invoiceId,
+          tenantId,
+          deletedAt: null,
+          revertedAt: null,
+          paymentFor,
+        },
+        _sum: { amount: true },
+      });
+      return agg._sum.amount ?? 0;
+    };
+    return {
+      paidInvoice: await sum(InvoicePaymentFor.INVOICE),
+      paidTds: await sum(InvoicePaymentFor.TDS),
+    };
   }
 
   /**
@@ -944,16 +1052,33 @@ export class InvoiceService {
     if (invoice.paymentStatus === InvoicePaymentStatus.CANCELLED) {
       throw new InvoiceAlreadyCancelledException(id);
     }
-    // Reverted receipts stay active but no longer represent money — they must not
-    // block cancellation (a fully-reverted invoice should be cancellable).
-    const paymentCount = await this.prisma.invoicePayment.count({
-      where: { invoiceId: id, tenantId, deletedAt: null, revertedAt: null },
-    });
-    if (paymentCount > 0) {
-      throw new InvoiceCancelBlockedHasPaymentsException(id);
-    }
 
     await this.prisma.withTenant(tenantId, async (tx) => {
+      // Take the invoice's row lock FIRST, exactly like `receivePayment`, and only then look at the receipts: a
+      // receipt that arrives while this cancel is running either committed before the lock (so it is counted
+      // below and the cancel is refused) or waits for it and finds the invoice cancelled. Counting before the lock
+      // left a cancelled invoice that still held a live receipt and an order share.
+      // (A no-op UPDATE is the lock: Prisma has no `FOR UPDATE`.)
+      await tx.invoice.update({
+        where: { id },
+        data: { updatedBy: actorId },
+      });
+      const locked = await tx.invoice.findFirst({
+        where: { id, tenantId, deletedAt: null },
+        select: { paymentStatus: true },
+      });
+      if (!locked) throw new InvoiceNotFoundException(id);
+      if (locked.paymentStatus === InvoicePaymentStatus.CANCELLED) {
+        throw new InvoiceAlreadyCancelledException(id);
+      }
+      // Reverted receipts stay active but no longer represent money — they must not
+      // block cancellation (a fully-reverted invoice should be cancellable).
+      const paymentCount = await tx.invoicePayment.count({
+        where: { invoiceId: id, tenantId, deletedAt: null, revertedAt: null },
+      });
+      if (paymentCount > 0) {
+        throw new InvoiceCancelBlockedHasPaymentsException(id);
+      }
       await tx.invoice.update({
         where: { id },
         data: {

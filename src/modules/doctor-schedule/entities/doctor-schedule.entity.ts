@@ -40,7 +40,8 @@ export interface DoctorScheduleListRow {
   assignedAppointments: number;
   completedAppointments: number;
   status: DoctorStatus;
-  currentStatus: 'Active' | 'On Leave';
+  /** Inactive (doctor master status) wins over On Leave (ON_LEAVE schedule). */
+  currentStatus: 'Active' | 'Inactive' | 'On Leave';
 }
 
 /** Doctor header shown above the calendar. */

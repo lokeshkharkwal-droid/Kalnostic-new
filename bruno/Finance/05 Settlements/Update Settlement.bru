@@ -20,18 +20,14 @@ auth:bearer {
 
 body:json {
   {
-    "approvedAmount": 110000,
-    "notes": "Adjusted after review"
+    "notes": "Adjusted after review",
+    "attachmentUrl": "https://example.com/supporting.pdf"
   }
 }
 
 docs {
-  Edit a settlement (doc §7.3). `notes` / `attachmentUrl` can change at any status.
-  Changing `approvedAmount` while APPROVED / PARTIALLY_SETTLED / SETTLED resets the
-  settlement to `PENDING_APPROVAL` (re-approval rule) and clears the approval trail.
-  The approved amount can never drop below the amount already settled, nor exceed the
-  order's collected amount not already committed to OTHER non-rejected settlements
-  (so total settled ≤ collected). All edits are audited. Errors: 404
-  `SETTLEMENT_NOT_FOUND`, 422 `SETTLEMENT_EDIT_BLOCKED`,
-  422 `SETTLEMENT_APPROVED_EXCEEDS_BASIS`.
+  Edit a settlement (doc §7.3). Only `notes` / `attachmentUrl` can change, at any
+  status; the status never changes. The approved amount is fixed at creation and
+  read-only afterwards — sending `approvedAmount` → 400 `VALIDATION_ERROR`.
+  All edits are audited. Errors: 400 `VALIDATION_ERROR`, 404 `SETTLEMENT_NOT_FOUND`.
 }

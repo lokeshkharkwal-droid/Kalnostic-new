@@ -1,5 +1,12 @@
-import { IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
+import {
+  IsBoolean,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MaxLength,
+} from 'class-validator';
 import { PaginationQueryDto } from '../../../common/dto/pagination-query.dto';
+import { ToBoolean } from '../../../common/decorators/to-boolean.decorator';
 
 /**
  * Query DTO for the lightweight `GET /referral-doctors/options` endpoint (id +
@@ -21,4 +28,14 @@ export class ReferralDoctorOptionsQueryDto extends PaginationQueryDto {
   @IsOptional()
   @IsUUID()
   branchId?: string;
+
+  /**
+   * Opt-in: include inactive (but never deleted) records. Omitted/false keeps
+   * the default of active-only, so other pickers sharing this endpoint are
+   * unchanged. Used by the Order Console filters.
+   */
+  @IsOptional()
+  @ToBoolean()
+  @IsBoolean()
+  includeInactive?: boolean;
 }

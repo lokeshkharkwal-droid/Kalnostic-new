@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Param,
+  ParseIntPipe,
   Patch,
   Post,
   Query,
@@ -31,11 +32,11 @@ import { ScheduledTestService } from './scheduled-test.service';
 import { MultiStepProcessService } from './multi-step-process.service';
 import { ListLabReportsDto } from './dto/list-lab-reports.dto';
 import { LabReportCatalogueOptionsQueryDto } from './dto/lab-report-catalogue-options-query.dto';
+import { ClearGroupResultsDto } from './dto/clear-group-results.dto';
 import { UpsertResultValuesDto } from './dto/upsert-result-values.dto';
 import { ReferenceRangeQueryDto } from './dto/reference-range-query.dto';
 import { ReferenceRangeMethodsQueryDto } from './dto/reference-range-methods-query.dto';
 import { ReferenceRangeCandidatesQueryDto } from './dto/reference-range-candidates-query.dto';
-import { TrendReportQueryDto } from './dto/trend-report-query.dto';
 import { PrintReportDto } from './dto/print-report.dto';
 import {
   ShareOrderReportDto,
@@ -57,6 +58,8 @@ import {
   RequiredActionNotesDto,
 } from './dto/notes-attachments.dto';
 import { ApproveReportDto } from './dto/approve-report.dto';
+import { ReleaseProvisionalDto } from './dto/release-provisional.dto';
+import { UpdateProvisionalResultsDto } from './dto/update-provisional-results.dto';
 import { UpdateContentSectionsDto } from './dto/update-content-sections.dto';
 import { UpdateNotePrintSectionsDto } from './dto/update-note-print-sections.dto';
 import { UpdateOverallResultDto } from './dto/update-overall-result.dto';
@@ -67,6 +70,7 @@ import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
 import { TechnicianBranchAccessService } from './access/technician-branch-access.service';
+import { STATUS_ACCESS_KEYS } from './access/worklist-branch-scope';
 import {
   AllowSenderLinkRead,
   ReportBranchScope,
@@ -177,6 +181,19 @@ export class LabReportController {
       profile.branchId,
       query,
     );
+  }
+
+  /**
+   * Paginated, searchable External Ref. Center options for the Reporting Worklist's
+   * filter row: the partner labs samples were forwarded to (distinct names in use).
+   * Declared before `:id` so it isn't captured as a report id.
+   */
+  @Get('external-center-options')
+  getExternalCenterOptions(
+    @CurrentTenant() tenantId: string,
+    @Query() query: LabReportCatalogueOptionsQueryDto,
+  ) {
+    return this.labReportService.getExternalCenterOptions(tenantId, query);
   }
 
   /**
@@ -467,22 +484,6 @@ export class LabReportController {
     );
   }
 
-  @Get(':id/trend')
-  @RequirePermission(PERMISSION_KEYS.LAB_VIEW_TREND)
-  findTrend(
-    @CurrentTenant() tenantId: string,
-    @CurrentProfile() profile: ActiveProfile,
-    @Param('id') id: string,
-    @Query() query: TrendReportQueryDto,
-  ) {
-    return this.labReportService.findTrend(
-      id,
-      tenantId,
-      profile.branchId,
-      query,
-    );
-  }
-
   /** Print/Download Report (LABORATORY.docx §6.10). Streams the rendered PDF
    * back directly, matching `PdfReportTemplateController.generate`'s own
    * binary-response pattern (bypasses `ResponseInterceptor`'s JSON envelope). */
@@ -519,6 +520,33 @@ export class LabReportController {
     );
     res.setHeader('Content-Length', pdf.length);
     res.end(pdf);
+  }
+
+  /**
+   * Clear Results (CR-04 v4.0): empties every value of one result group (typed, default, analyzer and calculated) while the report
+   * is Pending, Partial Pending or Saved. Needs the same permission as entering a result.
+   */
+  @Post(':id/clear-group-results')
+  @RequirePermission(PERMISSION_KEYS.LAB_ENTER_RESULT)
+  @Audit({
+    module: AuditModule.LAB_REPORT,
+    action: AuditAction.UPDATE,
+    description: 'Cleared the results of a lab report result group',
+  })
+  clearGroupResults(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Param('id') id: string,
+    @Body() dto: ClearGroupResultsDto,
+  ) {
+    return this.labReportService.clearGroupResults(
+      id,
+      tenantId,
+      profile.branchId,
+      dto,
+      personId,
+    );
   }
 
   @Patch(':id/results')
@@ -733,6 +761,146 @@ export class LabReportController {
       personId,
       dto.notes,
     );
+  }
+
+  /**
+   * Release a Provisional Report (CR-04): validates the report on the way when it is still in
+   * Validation Pending, stores an immutable numbered version and sets the status to Provisional.
+   */
+  @Post(':id/provisional')
+  @RequirePermission(PERMISSION_KEYS.LAB_RELEASE_PROVISIONAL)
+  @Audit({
+    module: AuditModule.LAB_REPORT,
+    action: AuditAction.UPDATE,
+    description: 'Released a provisional lab report',
+  })
+  releaseProvisional(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Param('id') id: string,
+    @Body() dto: ReleaseProvisionalDto,
+  ) {
+    return this.labReportService.releaseProvisional(
+      id,
+      tenantId,
+      profile.branchId,
+      personId,
+      dto,
+      // Releasing also does the work of the report's current status, so that status's access
+      // permission is required as well (a release grant alone must not let someone validate).
+      (status) =>
+        this.permissionCheck.assert(
+          {
+            tenantId,
+            personId,
+            branchId: profile.branchId,
+            profileKey: profile.profileKey,
+          },
+          STATUS_ACCESS_KEYS[status],
+        ),
+    );
+  }
+
+  /**
+   * "Update Results" (CR-04 v4.0): correct a Provisionally Approved report in place. Same status, same version, no new release;
+   * Registration, B2B and the Order Console print the corrected copy at once. Every corrected parameter is written to the Audit
+   * Trail with its old and new value.
+   */
+  @Post(':id/update-results')
+  @RequirePermission(PERMISSION_KEYS.LAB_RELEASE_PROVISIONAL)
+  @Audit({
+    module: AuditModule.LAB_REPORT,
+    action: AuditAction.UPDATE,
+    description: 'Updated the results of a provisional lab report',
+  })
+  async updateProvisionalResults(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Param('id') id: string,
+    @Body() dto: UpdateProvisionalResultsDto,
+  ) {
+    const who = {
+      tenantId,
+      personId,
+      branchId: profile.branchId,
+      profileKey: profile.profileKey,
+    };
+    const canChangeAbnormalStyle = await this.permissionCheck.has(
+      who,
+      PERMISSION_KEYS.LAB_CHANGE_ABNORMAL_STYLE,
+    );
+    return this.labReportService.updateProvisionalResults(
+      id,
+      tenantId,
+      profile.branchId,
+      personId,
+      dto,
+      { canChangeAbnormalStyle },
+      // The Provisionally Approved tab's own access permission, as for the release and the version list.
+      (status) => this.permissionCheck.assert(who, STATUS_ACCESS_KEYS[status]),
+    );
+  }
+
+  /** The provisional versions of a report, newest first (version history table). */
+  @Get(':id/versions')
+  @RequirePermission(PERMISSION_KEYS.LAB_ACCESS_PROVISIONAL)
+  listVersions(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+  ) {
+    return this.labReportService.listVersions(id, tenantId, profile.branchId);
+  }
+
+  /** One released provisional version with its frozen result data, for the version view (staff only). */
+  @Get(':id/versions/:versionNo')
+  @RequirePermission(PERMISSION_KEYS.LAB_ACCESS_PROVISIONAL)
+  getVersion(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+    @Param('versionNo', ParseIntPipe) versionNo: number,
+  ) {
+    return this.labReportService.getVersion(
+      id,
+      versionNo,
+      tenantId,
+      profile.branchId,
+    );
+  }
+
+  /** Reprint one released provisional version exactly as it was released (staff only). */
+  @Post(':id/versions/:versionNo/print')
+  @RequirePermission(PERMISSION_KEYS.LAB_ACCESS_PROVISIONAL)
+  @Audit({
+    module: AuditModule.LAB_REPORT,
+    action: AuditAction.OTHER,
+    description: 'Reprinted a released provisional report version',
+  })
+  async printVersion(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+    @Param('versionNo', ParseIntPipe) versionNo: number,
+    @Body() dto: PrintReportDto,
+    @Res() res: Response,
+  ): Promise<void> {
+    const pdf = await this.labReportService.printVersion(
+      id,
+      versionNo,
+      tenantId,
+      profile.branchId,
+      dto.templateId,
+    );
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="lab-report-${id}-provisional-${versionNo}.pdf"`,
+    );
+    res.setHeader('Content-Length', pdf.length);
+    res.end(pdf);
   }
 
   @Post(':id/edit-report')

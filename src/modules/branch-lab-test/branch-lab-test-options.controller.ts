@@ -46,6 +46,7 @@ export class BranchLabTestOptionsController {
         limit: query.limit,
         listId: query.listId,
         preferredOnly: query.preferredOnly,
+        includeInactive: query.includeInactive,
         includeAka: query.includeAka,
         includeSampleInfo: query.includeSampleInfo,
       },

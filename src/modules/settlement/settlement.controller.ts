@@ -95,7 +95,7 @@ export class SettlementController {
     return this.settlementService.paymentHistory(id, tenantId);
   }
 
-  /** Approve a settlement (confirm/adjust the approved amount + document it). */
+  /** Approve a settlement (confirm the approved amount fixed at creation + document it). */
   @Post(':id/approve')
   @RequirePermission(PERMISSION_KEYS.FIN_SETTLE_APPROVE)
   @Audit({
@@ -153,7 +153,7 @@ export class SettlementController {
     );
   }
 
-  /** Edit a settlement (changing the approved amount forces re-approval). */
+  /** Edit a settlement's notes / attachment (the approved amount is read-only after creation). */
   @Patch(':id')
   @RequirePermission(PERMISSION_KEYS.FIN_SETTLE_CREATE)
   @Audit({

@@ -77,6 +77,16 @@ export const envValidationSchema = Joi.object({
   // Per-attempt HTTP timeout (ms) for the Exchange relay; a hung gateway fails
   // this attempt fast rather than blocking the queue worker. Default 15s.
   EXCHANGE_TIMEOUT_MS: Joi.number().integer().min(1000).default(15000),
+  // SiteAdmin "Forgot Password" OTP flow. Official recipient(s) of the OTP +
+  // request/completion notices (comma-separated). PRIVATE: never stored in the DB
+  // or attributed in the Exchange usage ledger. Optional — when blank the flow
+  // still works but no notification is sent (logged as a warning).
+  SITEADMIN_RESET_NOTIFY_EMAILS: Joi.string().allow('').default(''),
+  // peer_tenant_id for the tenant-less system send; blank = none.
+  EXCHANGE_SYSTEM_PEER_ID: Joi.string().allow('').default(''),
+  // OTP lifetime (minutes) and max wrong attempts before the challenge is burned.
+  SITEADMIN_OTP_TTL_MINUTES: Joi.number().integer().min(1).default(10),
+  SITEADMIN_OTP_MAX_ATTEMPTS: Joi.number().integer().min(1).default(5),
   // Origin of the business frontend — stamped as peer_server_url and used to
   // build links inside message bodies (and the patient-portal login URL in the
   // auto-generated credentials email).
@@ -104,4 +114,27 @@ export const envValidationSchema = Joi.object({
   SUBSCRIPTION_API_SECRET: Joi.string().allow('').optional(),
   // Per-attempt HTTP timeout (ms) for subscription calls. Default 15s.
   SUBSCRIPTION_API_TIMEOUT_MS: Joi.number().integer().min(1000).default(15000),
+  // Online payment gateway (PayU). All optional: disabled by default so the app
+  // boots without it; an initiate call then returns PAYMENT_GATEWAY_DISABLED /
+  // PAYMENT_GATEWAY_NOT_CONFIGURED rather than failing opaquely.
+  PAYMENT_GATEWAY_ENABLED: Joi.boolean().default(false),
+  // The backend's own public origin incl. the /api/v1 prefix — the gateway posts
+  // its result back here, so it is required for the integration to be configured.
+  PUBLIC_API_BASE_URL: Joi.string().uri().allow('').optional(),
+  // Per-attempt HTTP timeout (ms) for gateway verify/refund calls. Default 15s.
+  PAYMENT_GATEWAY_TIMEOUT_MS: Joi.number().integer().min(1000).default(15000),
+  // PayU merchant credentials (platform-default account) + host selector.
+  PAYU_MERCHANT_KEY: Joi.string().allow('').optional(),
+  PAYU_MERCHANT_SALT: Joi.string().allow('').optional(),
+  PAYU_MODE: Joi.string().valid('sandbox', 'production').default('sandbox'),
+  // Legacy EzHealthTrack MySQL — source of the SiteAdmin "Import from Legacy Data"
+  // migration. All optional so the app boots without them; the import endpoint
+  // returns LEGACY_IMPORT_NOT_CONFIGURED when none are set. Supply either a URL
+  // or the discrete host/port/user/password/database parts.
+  LEGACY_MYSQL_URL: Joi.string().allow('').optional(),
+  LEGACY_MYSQL_HOST: Joi.string().allow('').optional(),
+  LEGACY_MYSQL_PORT: Joi.number().port().optional(),
+  LEGACY_MYSQL_USER: Joi.string().allow('').optional(),
+  LEGACY_MYSQL_PASSWORD: Joi.string().allow('').optional(),
+  LEGACY_MYSQL_DATABASE: Joi.string().allow('').optional(),
 });

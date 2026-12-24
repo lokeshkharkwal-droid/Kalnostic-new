@@ -60,7 +60,7 @@ export class BranchLabPanelSyncController {
       this.requireBranch(profile),
       personId,
       BranchListSyncKind.LAB_PANEL,
-      dto.listId,
+      dto.listId ? [dto.listId] : undefined,
     );
   }
 

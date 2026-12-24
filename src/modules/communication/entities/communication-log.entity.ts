@@ -36,9 +36,56 @@ export type OrderNotificationView = Pick<
 
 /**
  * `notifications.verb` of a lab report shared in-app ("Send In-App" / "Send All"
- * in Share & Inform). The Communication page counts and lists these as In-App.
+ * in Order Console › Share & Inform).
  */
 export const LAB_REPORT_SHARED_IAM_VERB = 'lab_report_shared';
+
+/**
+ * `notifications.verb` of each order document shared in-app from a Share & Inform
+ * popup: bill (Billings), quotation, appointment confirmation and TRF (accession).
+ * `OrderService`'s share kinds write exactly these, so what is stored and what the
+ * Communication page counts can never drift apart.
+ */
+export const ORDER_SHARE_IAM_VERBS = {
+  bill: 'bill_shared',
+  quote: 'quotation_shared',
+  appointment: 'appointment_shared',
+  trf: 'trf_shared',
+} as const;
+
+/**
+ * Every in-app share verb (lab report + order documents). The Communication page
+ * counts and lists these as In-App — one per share made with "Send In-App" /
+ * "Send All" in any Share & Inform popup.
+ */
+export const SHARE_IAM_VERBS: readonly string[] = [
+  LAB_REPORT_SHARED_IAM_VERB,
+  ...Object.values(ORDER_SHARE_IAM_VERBS),
+];
+
+/** Per-channel counts of one Communication page card. */
+export interface ChannelCount {
+  /** Every message of the channel: queued + sent + failed + cancelled. */
+  total: number;
+  /** Accepted by the Exchange gateway (SENT); In-App: every share. */
+  sent: number;
+  /** Waiting in the queue (PENDING — includes scheduled ones). */
+  queued: number;
+  /** Not delivered: FAILED + CANCELLED (always 0 for In-App). */
+  failed: number;
+}
+
+/**
+ * The Communication page's channel cards, counted in the database over ALL of the
+ * tenant's messages (never over a page of rows): Email / SMS / WhatsApp from
+ * `communication_logs`, In-App from the in-app shares (`SHARE_IAM_VERBS`).
+ */
+export interface CommunicationSummary {
+  EMAIL: ChannelCount;
+  SMS: ChannelCount;
+  WHATSAPP: ChannelCount;
+  IN_APP: ChannelCount;
+}
 
 /** One in-app share on the Communication page's In-App list. */
 export interface InAppShareView {

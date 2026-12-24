@@ -3,8 +3,10 @@ import { EmiService } from './emi.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UploadsService } from '../uploads/uploads.service';
 import { AdapterLogsService } from '../adapter-logs/adapter-logs.service';
+import { TenantTimeZoneService } from '../tenant/tenant-timezone.service';
 import { SubmitResultBody } from './dto/submit-result.dto';
 import { BRANCH_NOT_LINKED_MESSAGE } from './entities/emi-response.entity';
+import { withReportLockFakes } from './report-lock.spec-support';
 
 /**
  * Branch-based Lab Adapter mapping (business-admin › Lab Adapter) for the three
@@ -167,19 +169,22 @@ describe('EmiService — branch-based adapter mapping', () => {
     orderSampleTest: { findFirst: jest.fn().mockResolvedValue(null) },
     adapterResult: { create: jest.fn().mockResolvedValue({}) },
     labReportResultValue: { upsert: jest.fn().mockResolvedValue({}) },
-    labReport: { update: jest.fn().mockResolvedValue({}) },
+    labReport: { updateMany: jest.fn().mockResolvedValue({}) },
   });
 
   const makeService = (tx: ReturnType<typeof buildTx>) => {
     const prisma = {
       withTenant: jest.fn((_tid: string, cb: (t: unknown) => unknown) =>
-        cb(tx),
+        cb(withReportLockFakes(tx)),
       ),
     } as unknown as PrismaService;
     return new EmiService(
       prisma,
       {} as unknown as UploadsService,
       { record: jest.fn() } as unknown as AdapterLogsService,
+      {
+        getTimeZone: jest.fn().mockResolvedValue('Asia/Kolkata'),
+      } as unknown as TenantTimeZoneService,
     );
   };
 
@@ -207,7 +212,7 @@ describe('EmiService — branch-based adapter mapping', () => {
     );
     expect(submit.test_status).toBe('1 test updated');
     expect(submitTx.labReportResultValue.upsert).toHaveBeenCalledTimes(1);
-    expect(submitTx.labReport.update).toHaveBeenCalledTimes(1);
+    expect(submitTx.labReport.updateMany).toHaveBeenCalledTimes(1);
   };
 
   /**
@@ -239,7 +244,7 @@ describe('EmiService — branch-based adapter mapping', () => {
     // Nothing is created, modified, or updated on a validation failure.
     expect(submitTx.adapterResult.create).not.toHaveBeenCalled();
     expect(submitTx.labReportResultValue.upsert).not.toHaveBeenCalled();
-    expect(submitTx.labReport.update).not.toHaveBeenCalled();
+    expect(submitTx.labReport.updateMany).not.toHaveBeenCalled();
   };
 
   describe('Case 1 — collection center linked, Branch A NOT linked', () => {

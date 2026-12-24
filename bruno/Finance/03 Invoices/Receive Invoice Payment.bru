@@ -37,4 +37,15 @@ docs {
   `"paymentFor": "TDS"`). Updates paid/outstanding and recomputes status — the
   invoice becomes COMPLETED once its net (INVOICE) balance is fully received.
   `INVOICE_ALREADY_CANCELLED` (409) if the invoice was cancelled.
+
+  **Orders follow the invoice.** In the same transaction the money received so far
+  is shared out to the invoice's orders, OLDEST ORDER FIRST (order `createdAt`), so
+  each order's Paid / Partially Paid / Not Paid status updates automatically. The
+  invoice row is locked first, so two receipts at once cannot lose or double-count
+  money. With TDS, paying the NET settles all orders (each order's TDS part is
+  recorded on its row but is not counted as cash). Paise: the order is always
+  credited its exact due (never more); the paise an invoice rounded down are
+  written off on the order once the invoice is Completed.
+  The shares are payment rows marked with `invoicePaymentId`; they are hidden from
+  `GET /finance/payments` (the receipt itself is listed there once).
 }

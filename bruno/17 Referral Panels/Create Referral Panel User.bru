@@ -37,4 +37,10 @@ docs {
   exists, and 409 `REFERRAL_PANEL_HAS_NO_BRANCH` if the panel has no branch set.
   Requires the `BR_REF_ADD_PANEL` permission. Uses `referralPanelId` captured by a
   Create Referral Panel request.
+
+  What this B2B login may do in the lab-report area (`/lab-reports`): read (GET) and
+  print/share only (`POST /lab-reports/:id/print`, `POST /lab-reports/order/:orderId/print-all`,
+  `/share`, `/share-all`). Every other write there (approve, validate, publish, resubmit,
+  release provisional, save, notes, attachments, ...) answers 403 `FORBIDDEN` "This action is
+  not available for referral-panel users." (`B2bModuleGuard`, `b2b.constants.ts`).
 }

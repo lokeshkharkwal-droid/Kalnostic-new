@@ -3,7 +3,9 @@ import { EmiService } from './emi.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UploadsService } from '../uploads/uploads.service';
 import { AdapterLogsService } from '../adapter-logs/adapter-logs.service';
+import { TenantTimeZoneService } from '../tenant/tenant-timezone.service';
 import { SubmitResultBody } from './dto/submit-result.dto';
+import { withReportLockFakes } from './report-lock.spec-support';
 
 /**
  * Regression coverage for the panel-barcode path of the EMI (lab-analyzer)
@@ -105,18 +107,20 @@ describe('EmiService — panel-member barcode', () => {
     orderSampleTest: { findFirst: jest.fn().mockResolvedValue(null) },
     adapterResult: { create: jest.fn().mockResolvedValue({}) },
     labReportResultValue: { upsert: jest.fn().mockResolvedValue({}) },
-    labReport: { update: jest.fn().mockResolvedValue({}) },
+    labReport: { updateMany: jest.fn().mockResolvedValue({}) },
   });
 
   const makeService = (tx: ReturnType<typeof makeTx>) => {
     const prisma = {
       withTenant: jest.fn((_tid: string, cb: (t: unknown) => unknown) =>
-        cb(tx),
+        cb(withReportLockFakes(tx)),
       ),
     } as unknown as PrismaService;
     const uploads = {} as unknown as UploadsService;
     const adapterLogs = { record: jest.fn() } as unknown as AdapterLogsService;
-    return new EmiService(prisma, uploads, adapterLogs);
+    return new EmiService(prisma, uploads, adapterLogs, {
+      getTimeZone: jest.fn().mockResolvedValue('Asia/Kolkata'),
+    } as unknown as TenantTimeZoneService);
   };
 
   it('getOrders returns the panel member test name + its params as ut_ids', async () => {
@@ -145,10 +149,16 @@ describe('EmiService — panel-member barcode', () => {
     expect(tx.labReportResultValue.upsert).toHaveBeenCalledTimes(1);
     // Cast `.mock.calls` to a typed shape (project pattern — see
     // accession-sample.service.spec.ts) so the assertion stays no-unsafe-any.
-    const updateCalls = tx.labReport.update.mock.calls as unknown as Array<
+    const updateCalls = tx.labReport.updateMany.mock.calls as unknown as Array<
       [{ where: { id: string }; data: { status: string } }]
     >;
-    expect(updateCalls[0]?.[0].where).toEqual({ id: 'rep1' });
+    // The status write is guarded (W7): only a still-fillable, unlocked report of this tenant is moved to Saved.
+    expect(updateCalls[0]?.[0].where).toEqual({
+      id: 'rep1',
+      tenantId: 't1',
+      status: { in: ['PENDING', 'PARTIAL_PENDING', 'SAVED'] },
+      isLocked: false,
+    });
     expect(updateCalls[0]?.[0].data.status).toBe('SAVED');
   });
 });
@@ -249,19 +259,22 @@ describe('EmiService — standalone-test barcode', () => {
     orderSampleTest: { findFirst: jest.fn().mockResolvedValue(null) },
     adapterResult: { create: jest.fn().mockResolvedValue({}) },
     labReportResultValue: { upsert: jest.fn().mockResolvedValue({}) },
-    labReport: { update: jest.fn().mockResolvedValue({}) },
+    labReport: { updateMany: jest.fn().mockResolvedValue({}) },
   });
 
   const makeService = (tx: ReturnType<typeof makeTx>) => {
     const prisma = {
       withTenant: jest.fn((_tid: string, cb: (t: unknown) => unknown) =>
-        cb(tx),
+        cb(withReportLockFakes(tx)),
       ),
     } as unknown as PrismaService;
     return new EmiService(
       prisma,
       {} as unknown as UploadsService,
       { record: jest.fn() } as unknown as AdapterLogsService,
+      {
+        getTimeZone: jest.fn().mockResolvedValue('Asia/Kolkata'),
+      } as unknown as TenantTimeZoneService,
     );
   };
 
@@ -279,6 +292,6 @@ describe('EmiService — standalone-test barcode', () => {
     };
     const res = await makeService(tx).submitResult(adapter, body, null);
     expect(res.test_status).toBe('1 test updated');
-    expect(tx.labReport.update).toHaveBeenCalledTimes(1);
+    expect(tx.labReport.updateMany).toHaveBeenCalledTimes(1);
   });
 });

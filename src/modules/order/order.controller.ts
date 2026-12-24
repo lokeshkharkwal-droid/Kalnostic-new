@@ -1,8 +1,12 @@
+import { AuditActorCtx } from '../../common/decorators/request-audit-actor.decorator';
+import type { RequestAuditActor } from '../../common/utils/audit-actor.util';
 import {
   Body,
   Controller,
   Delete,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
@@ -13,7 +17,13 @@ import {
 import { AuditAction, AuditModule, OrderStatus } from '@prisma/client';
 import type { Response } from 'express';
 import { OrderService } from './order.service';
-import { PermissionCheckService } from '../permissions/services/permission-check.service';
+import { OrderPriceSyncService } from './order-price-sync.service';
+import { ApplyPriceSyncDto } from './dto/price-sync.dto';
+import {
+  PermissionCheckService,
+  type PermissionContext,
+} from '../permissions/services/permission-check.service';
+import { BranchScopeDeniedException } from '../dashboard/exceptions/dashboard.exceptions';
 import { PermissionGuard } from '../permissions/guards/permission.guard';
 import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
 import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
@@ -50,6 +60,7 @@ export class OrderController {
   constructor(
     private readonly orderService: OrderService,
     private readonly permissionCheck: PermissionCheckService,
+    private readonly priceSync: OrderPriceSyncService,
   ) {}
 
   /**
@@ -59,16 +70,14 @@ export class OrderController {
    * order (`dto.sourceQuotationId` on a non-QUOTE save). A single route guard
    * can't tell these apart, so the required permission is resolved per-request.
    */
+  // Audited by the service (Order Audit Trail row "Created order …", linked to the
+  // order with its starting values), not by a generic @Audit row.
   @Post()
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.CREATE,
-    description: 'Created an order',
-  })
   async create(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Body() dto: CreateOrderDto,
   ) {
     const ctx = {
@@ -108,7 +117,13 @@ export class OrderController {
         await this.permissionCheck.assert(ctx, PERMISSION_KEYS.REG_ALLOW_TDS);
       }
     }
-    return this.orderService.create(tenantId, profile.branchId, personId, dto);
+    return this.orderService.create(
+      tenantId,
+      profile.branchId,
+      personId,
+      dto,
+      auditActor,
+    );
   }
 
   /**
@@ -174,13 +189,16 @@ export class OrderController {
     @CurrentUser('person_id') personId: string,
     @Query() query: ListOrdersDto,
   ) {
+    const ctx = {
+      tenantId,
+      personId,
+      branchId: profile.branchId,
+      profileKey: profile.profileKey,
+    };
+    if (query.branchId && query.branchId !== profile.branchId) {
+      await this.assertBranchListable(ctx, query.branchId, query.patientId);
+    }
     if (query.patientId && !query.isQuotation && !query.branchId) {
-      const ctx = {
-        tenantId,
-        personId,
-        branchId: profile.branchId,
-        profileKey: profile.profileKey,
-      };
       const canCrossBranch = await this.permissionCheck.has(
         ctx,
         PERMISSION_KEYS.REG_VIEW_CROSS_BRANCH_RESULTS,
@@ -195,6 +213,39 @@ export class OrderController {
       query,
       personId,
     );
+  }
+
+  /**
+   * Refuse a list for a branch the caller doesn't work in. Allowed: a tenant-level
+   * profile (no active branch), a caller with an active profile at that branch,
+   * and a single patient's history for a holder of `View cross-branch results`.
+   * @throws BranchScopeDeniedException otherwise
+   */
+  private async assertBranchListable(
+    ctx: PermissionContext,
+    branchId: string,
+    patientId?: string,
+  ): Promise<void> {
+    if (!ctx.branchId) return;
+    if (
+      await this.orderService.hasBranchProfile(
+        ctx.tenantId,
+        ctx.personId,
+        branchId,
+      )
+    ) {
+      return;
+    }
+    if (
+      patientId &&
+      (await this.permissionCheck.has(
+        ctx,
+        PERMISSION_KEYS.REG_VIEW_CROSS_BRANCH_RESULTS,
+      ))
+    ) {
+      return;
+    }
+    throw new BranchScopeDeniedException(branchId, ctx.branchId);
   }
 
   /**
@@ -227,6 +278,7 @@ export class OrderController {
       query.patientId,
       profile.branchId,
       canCrossBranch,
+      query.excludeOrderId,
     );
   }
 
@@ -636,17 +688,28 @@ export class OrderController {
     return this.orderService.findNotifications(id, tenantId, query);
   }
 
+  /**
+   * The tests the Envelope Print popup lists for an order — a panel expanded into
+   * the member tests it was ordered with — each with the `key` to send back as
+   * `testKeys` on `POST /orders/:id/print` (`type: order_envelope_print`).
+   */
+  @Get(':id/envelope-tests')
+  findEnvelopeTests(
+    @CurrentTenant() tenantId: string,
+    @Param('id') id: string,
+  ) {
+    return this.orderService.getEnvelopeTests(id, tenantId);
+  }
+
   /** Add a note to an order (append-only — never overwrites existing notes). */
+  // Audited by the service: an Order Audit Trail row (linked to the order, old → new)
+  // written with the change, instead of a generic @Audit row.
   @Post(':id/notes')
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.CREATE,
-    description: 'Added an order/sample/tech note',
-  })
   createNote(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: CreateOrderNoteDto,
   ) {
@@ -656,7 +719,20 @@ export class OrderController {
       profile.branchId,
       personId,
       dto,
+      auditActor,
     );
+  }
+
+  /**
+   * The order's Audit Trail: every recorded change (referral, order details,
+   * tests / panels added or removed, diagnostics, billing, payments, notes,
+   * patient details edited from this order), newest first, each with the user,
+   * the time and the previous → new values. Read-only — the history cannot be
+   * edited or deleted. Same access as reading the order.
+   */
+  @Get(':id/audit-trail')
+  getAuditTrail(@CurrentTenant() tenantId: string, @Param('id') id: string) {
+    return this.orderService.getAuditTrail(id, tenantId);
   }
 
   /**
@@ -683,6 +759,7 @@ export class OrderController {
       tenantId,
       dto.type,
       dto.templateId,
+      { testKeys: dto.testKeys },
     );
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
@@ -943,17 +1020,63 @@ export class OrderController {
     );
   }
 
+  /**
+   * Sync price - dry run. After an order's Referral Panel changed, shows what re-pricing
+   * it from the new panel's list would do: which lines are re-priced, which tests are not
+   * in the new list (and whether Delete is allowed for each), the new discounts and totals,
+   * any warning (Prepaid panel, patient payment on a Credit panel) and anything that would
+   * block Apply. Nothing is saved; a missing Delete / Continue choice counts as Continue.
+   * Needs the same permission as creating an order, which a B2B panel role does not hold.
+   */
+  @Post(':id/price-sync/preview')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(PERMISSION_KEYS.REG_ALLOW_CREATE_ORDER)
+  previewPriceSync(
+    @CurrentTenant() tenantId: string,
+    @Param('id') id: string,
+    @Body() dto: ApplyPriceSyncDto,
+  ) {
+    return this.priceSync.preview(tenantId, id, dto);
+  }
+
+  /**
+   * Sync price - apply. Re-prices the order's lines from its current referral context,
+   * deletes the tests the user chose to delete (only where the lab's status allows it),
+   * recomputes discounts and totals, and records one Order Audit Trail row, all in one
+   * transaction. Every off-list test needs a Delete / Continue choice.
+   */
+  // Audited by the service: an Order Audit Trail row (PRICES_SYNCED, old -> new) written in
+  // the same transaction, instead of a generic @Audit row.
+  @Post(':id/price-sync')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(PERMISSION_KEYS.REG_ALLOW_CREATE_ORDER)
+  applyPriceSync(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
+    @Param('id') id: string,
+    @Body() dto: ApplyPriceSyncDto,
+  ) {
+    return this.priceSync.apply(
+      tenantId,
+      profile.branchId,
+      personId,
+      auditActor,
+      id,
+      dto,
+    );
+  }
+
   /** Update an order (scalars, items replacement, section upserts). */
+  // Audited by the service: an Order Audit Trail row (linked to the order, old → new)
+  // written with the change, instead of a generic @Audit row.
   @Patch(':id')
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.UPDATE,
-    description: 'Updated an order',
-  })
   async update(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: UpdateOrderDto,
   ) {
@@ -1000,7 +1123,7 @@ export class OrderController {
         );
       }
     }
-    return this.orderService.update(id, tenantId, personId, dto);
+    return this.orderService.update(id, tenantId, personId, dto, auditActor);
   }
 
   /**
@@ -1064,16 +1187,14 @@ export class OrderController {
    * charge and refunds part of the paid amount (cancel-with-refund). Body is
    * optional — an empty body cancels with a 0 charge and no refund.
    */
+  // Audited by the service: an Order Audit Trail row (linked to the order, old → new)
+  // written with the change, instead of a generic @Audit row.
   @Patch(':id/cancel')
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.UPDATE,
-    description: 'Cancelled an order',
-  })
   async cancel(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: CancelOrderDto,
   ) {
@@ -1090,7 +1211,7 @@ export class OrderController {
         ? PERMISSION_KEYS.REG_CANCEL_ORDER_WITH_REFUND
         : PERMISSION_KEYS.REG_CANCEL_ORDER_WITHOUT_REFUND,
     );
-    return this.orderService.cancel(id, tenantId, personId, dto);
+    return this.orderService.cancel(id, tenantId, personId, dto, auditActor);
   }
 
   /**
@@ -1101,18 +1222,15 @@ export class OrderController {
   @Post(':id/refund')
   @UseGuards(PermissionGuard)
   @RequirePermission(PERMISSION_KEYS.REG_UPDATE_REFUND_AMOUNT)
-  @Audit({
-    module: AuditModule.ORDER,
-    action: AuditAction.UPDATE,
-    description: 'Refunded an order',
-  })
+  // Audited by the service (Order Audit Trail row, old → new), not by @Audit.
   refund(
     @CurrentTenant() tenantId: string,
     @CurrentUser('person_id') personId: string,
+    @AuditActorCtx() auditActor: RequestAuditActor,
     @Param('id') id: string,
     @Body() dto: RefundOrderDto,
   ) {
-    return this.orderService.refund(id, tenantId, personId, dto);
+    return this.orderService.refund(id, tenantId, personId, dto, auditActor);
   }
 
   /** Soft-delete an order (cascade soft-deletes items, sections, payments). */

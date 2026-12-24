@@ -35,6 +35,7 @@ import {
   MODULE_PERMISSION_CATALOG,
   roleTemplateModules,
   B2B_BASELINE_PERMISSION_KEYS,
+  derivedDefaultAllowed,
 } from '../permissions/constants/module-permissions.constant';
 import {
   isValidModuleKey,
@@ -2061,6 +2062,12 @@ export class UsersService {
       profile.authRoleId,
     );
 
+    // A dependency's effective value for a derived default (CR-04 "Release provisional report").
+    const effectiveOf = (permissionKey: string): boolean =>
+      overrideMap.get(permissionKey) ??
+      branchRoleMap.get(permissionKey) ??
+      baseline.has(permissionKey);
+
     return MODULE_PERMISSION_CATALOG.filter(
       (e) =>
         enabledModules.has(e.moduleKey) && assignedModules.has(e.moduleKey),
@@ -2077,6 +2084,7 @@ export class UsersService {
         allowed:
           overrideMap.get(e.permissionKey) ??
           branchRoleMap.get(e.permissionKey) ??
+          derivedDefaultAllowed(e.permissionKey, effectiveOf, base) ??
           base,
       };
     });
@@ -2275,13 +2283,21 @@ export class UsersService {
     const groups = new Map<string, PermissionModuleGroup>();
     const allowed: string[] = [];
 
+    // A dependency's effective value for a derived default (CR-04 "Release provisional report"):
+    // its own user override ?? branch-role override ?? baseline.
+    const effectiveOf = (permissionKey: string): boolean =>
+      overrideMap.get(permissionKey) ??
+      branchRoleMap.get(permissionKey) ??
+      baseline.has(permissionKey);
+
     for (const entry of MODULE_PERMISSION_CATALOG) {
       const moduleEnabled = moduleFilter.has(entry.moduleKey);
       const base = baseline.has(entry.permissionKey);
-      // user override ?? branch-role override ?? role baseline
+      // user override ?? branch-role override ?? derived default ?? role baseline
       const isAllowed = moduleEnabled
         ? (overrideMap.get(entry.permissionKey) ??
           branchRoleMap.get(entry.permissionKey) ??
+          derivedDefaultAllowed(entry.permissionKey, effectiveOf, base) ??
           base)
         : false;
 

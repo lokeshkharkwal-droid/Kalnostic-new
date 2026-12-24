@@ -98,6 +98,7 @@ describe('upsertResultValues — which report statuses allow a value change', ()
       [
         'VALIDATION_PENDING',
         'RESULT_DONE',
+        'PROVISIONAL',
         'APPROVED',
         'PUBLISHED',
         'ERROR_REPORTED',

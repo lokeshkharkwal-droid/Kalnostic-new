@@ -1,3 +1,4 @@
+import { reportDateWhere } from './utils/worklist-report-filters.util';
 import { LabReportStatus, OrderStatus } from '@prisma/client';
 import { LabReportService } from './lab-report.service';
 import type { WorklistBranchScope } from './access/worklist-branch-scope';
@@ -42,19 +43,19 @@ describe('LabReportService.getTatSummary', () => {
     expect(where.status).toBe(LabReportStatus.APPROVED);
   });
 
-  it('uses the worklist filters (order date, department, search)', async () => {
+  it('uses the worklist filters (collection date, department, search)', async () => {
     const where = (await run({
       dateFrom: '2026-10-06',
       dateTo: '2026-10-09',
       departmentId: 'd9',
     })) as {
-      orderItem: { order: { orderDate: unknown } };
+      AND: unknown[];
       departmentId: string;
     };
-    expect(where.orderItem.order.orderDate).toEqual({
-      gte: new Date('2026-10-06T00:00:00.000Z'),
-      lte: new Date('2026-10-09T00:00:00.000Z'),
-    });
+    // the same date rule as the list (collection day, else order date), so the TAT tab agrees with the rows
+    expect(where.AND).toEqual(
+      expect.arrayContaining([reportDateWhere('2026-10-06', '2026-10-09')]),
+    );
     // The explicit Department filter now matches the report's OWN denormalized
     // department directly (so it works for panel members too), not a join through
     // orderItem.branchLabTest.departmentId (null for panel order items).

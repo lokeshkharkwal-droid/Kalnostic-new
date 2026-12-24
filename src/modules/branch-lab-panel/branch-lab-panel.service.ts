@@ -25,6 +25,7 @@ import { BranchLabTestService } from '../branch-lab-test/branch-lab-test.service
 import { BranchLabTestListService } from '../branch-lab-test-list/branch-lab-test-list.service';
 import { BranchLabPanelListService } from '../branch-lab-panel-list/branch-lab-panel-list.service';
 import { ImportBranchLabPanelsDto } from './dto/import-branch-lab-panels.dto';
+import { BulkImportBranchLabPanelsDto } from './dto/bulk-import-branch-lab-panels.dto';
 import { SyncBranchLabPanelsDto } from './dto/sync-branch-lab-panels.dto';
 import { ListBranchLabPanelsQueryDto } from './dto/list-branch-lab-panels-query.dto';
 import { UpdateBranchLabPanelDto } from './dto/update-branch-lab-panel.dto';
@@ -48,6 +49,19 @@ import {
 /** Result of a bulk-edit: the number of branch lab panels updated. */
 export interface BranchLabPanelBulkEditResult {
   updated: number;
+}
+
+/** Per-list outcome of an "Import / Sync All List" → Import into one panel list. */
+export interface BulkImportPanelListResult {
+  listId: string;
+  copied: number;
+  skipped: number;
+}
+
+/** Aggregate outcome of importing panels into several lists of one branch. */
+export interface BulkImportPanelsIntoListsResult {
+  results: BulkImportPanelListResult[];
+  totals: { copied: number; skipped: number };
 }
 
 /** A Create-Order lab-panel option row (Diagnostic Items table). */
@@ -88,6 +102,12 @@ export interface BranchLabPanelOption {
 export interface BranchLabPanelMemberTest {
   branchLabTestId: string;
   name: string;
+  /**
+   * Whether this member test is active in the branch Lab Test List
+   * (`BranchLabTest.isActive`). `false` = **disabled**: Create Order shows a
+   * "Disabled" tag and the test does not proceed to accession/reporting.
+   */
+  isActive: boolean;
   sampleName: string | null;
   sampleType: string | null;
   isFasting: boolean;
@@ -282,7 +302,7 @@ export class BranchLabPanelService {
       tenantId,
       dto.search,
       { department: dto.department, category: dto.category },
-      targetPanelList.id,
+      [targetPanelList.id],
     );
     const matches = await this.prisma.labPanel.findMany({
       where,
@@ -325,6 +345,106 @@ export class BranchLabPanelService {
       updated += plan.panelsToUpdate.length;
     }
     return { copied, updated, skipped: 0 };
+  }
+
+  /**
+   * "Import / Sync All List" → Import: copy the chosen Master Data lab panels into
+   * several of this branch's panel lists at once. Mirrors
+   * `BranchLabTestService.bulkImportIntoLists`: each list is topped up only with
+   * the panels it is **missing**, so importing into {A, B} when a panel already
+   * lives in B creates it in A and leaves B unchanged. Member tests materialize
+   * into the branch's Walk-in test list, reused (never duplicated) across panels.
+   * @param tenantId tenant scope
+   * @param branchId resolved target branch (validated by the controller)
+   * @param actorId person id recorded as created-by (or null)
+   * @param dto the target `listIds` plus either explicit `labPanelIds` or a `filter`
+   * @returns per-list and total `{ copied, skipped }`
+   * @throws MasterDataNotMappedToBranchException if the branch has no master data
+   * @throws BranchLabPanelListNotFoundException if any `listId` isn't this branch's
+   */
+  async bulkImportIntoLists(
+    tenantId: string,
+    branchId: string,
+    actorId: string | null,
+    dto: BulkImportBranchLabPanelsDto,
+  ): Promise<BulkImportPanelsIntoListsResult> {
+    const masterData = await this.masterDataService.findByBranch(
+      branchId,
+      tenantId,
+    );
+    const lists = [...new Set(dto.listIds)];
+    // Validate every target panel list belongs to this branch up front.
+    for (const listId of lists) {
+      await this.panelListService.findById(listId, tenantId, branchId);
+    }
+
+    let sourceIds: string[];
+    if (dto.labPanelIds?.length) {
+      sourceIds = [...new Set(dto.labPanelIds)];
+    } else {
+      const where = await this.masterDataService.buildImportableLabPanelWhere(
+        masterData.id,
+        tenantId,
+        dto.filter?.search,
+        {
+          department: dto.filter?.department,
+          category: dto.filter?.category,
+        },
+        lists,
+      );
+      const matches = await this.prisma.labPanel.findMany({
+        where,
+        select: { id: true },
+      });
+      sourceIds = matches.map((m) => m.id);
+    }
+
+    if (sourceIds.length === 0) {
+      return {
+        results: lists.map((listId) => ({ listId, copied: 0, skipped: 0 })),
+        totals: { copied: 0, skipped: 0 },
+      };
+    }
+
+    // Which sources each target list already holds (matched by sourceLabPanelId).
+    const existing = await this.prisma.branchLabPanel.findMany({
+      where: {
+        tenantId,
+        branchId,
+        listId: { in: lists },
+        deletedAt: null,
+        sourceLabPanelId: { in: sourceIds },
+      },
+      select: { listId: true, sourceLabPanelId: true },
+    });
+    const membership = new Map<string, Set<string>>();
+    for (const r of existing) {
+      if (!r.listId || !r.sourceLabPanelId) continue;
+      const set = membership.get(r.listId) ?? new Set<string>();
+      set.add(r.sourceLabPanelId);
+      membership.set(r.listId, set);
+    }
+
+    const results: BulkImportPanelListResult[] = [];
+    let totalCopied = 0;
+    let totalSkipped = 0;
+    for (const listId of lists) {
+      const present = membership.get(listId) ?? new Set<string>();
+      const missing = sourceIds.filter((id) => !present.has(id));
+      let copied = 0;
+      if (missing.length > 0) {
+        const r = await this.importFromMasterData(tenantId, branchId, actorId, {
+          labPanelIds: missing,
+          listId,
+        });
+        copied = r.copied;
+      }
+      const skipped = sourceIds.length - copied;
+      results.push({ listId, copied, skipped });
+      totalCopied += copied;
+      totalSkipped += skipped;
+    }
+    return { results, totals: { copied: totalCopied, skipped: totalSkipped } };
   }
 
   /**
@@ -748,11 +868,17 @@ export class BranchLabPanelService {
 
   /**
    * List the branch's Lab Panel List (paginated + search + status).
+   * @param tenantId tenant scope
+   * @param branchId active branch
+   * @param query pagination + filters
+   * @param options `isDefaultOnly` keeps only each group's default row — the one
+   *   order creation uses (B2B Lab List view); omitted = every row (branch admin)
    */
   async findAll(
     tenantId: string,
     branchId: string,
     query: ListBranchLabPanelsQueryDto,
+    options: { isDefaultOnly?: boolean } = {},
   ): Promise<PaginatedResult<BranchLabPanelListRow>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
@@ -761,6 +887,9 @@ export class BranchLabPanelService {
       branchId,
       deletedAt: null,
     };
+    if (options.isDefaultOnly) {
+      where.isDefault = true;
+    }
     // Scope to a specific pricing list (a tab). Omitted = the branch's Walk-in list.
     where.listId =
       query.listId ?? (await this.resolveListId(tenantId, branchId));
@@ -923,6 +1052,7 @@ export class BranchLabPanelService {
       limit?: number;
       listId?: string;
       preferredOnly?: boolean;
+      includeInactive?: boolean;
     } = {},
   ): Promise<
     Array<BranchLabPanelOption> | PaginatedResult<BranchLabPanelOption>
@@ -931,11 +1061,14 @@ export class BranchLabPanelService {
       tenantId,
       branchId,
       deletedAt: null,
-      isActive: true,
       isDefault: true,
       // Scope to the resolved pricing list (Create-Order) — omitted = Walk-in.
       listId: filters.listId ?? (await this.resolveListId(tenantId, branchId)),
     };
+    // Active-only by default; `includeInactive` (Order Console) keeps non-deleted inactive rows.
+    if (!filters.includeInactive) {
+      where.isActive = true;
+    }
     const term = filters.search?.trim();
     if (term) {
       where.panelName = { contains: term, mode: 'insensitive' };
@@ -1132,6 +1265,7 @@ export class BranchLabPanelService {
         id: true,
         testName: true,
         configSnapshot: true,
+        isActive: true,
         isBillOnlyTest: true,
         samplePriorityType: true,
         scheduleDays: true,
@@ -1167,6 +1301,7 @@ export class BranchLabPanelService {
       members.push({
         branchLabTestId: t.id,
         name: t.testName,
+        isActive: t.isActive,
         sampleName: sample?.sampleName ?? null,
         sampleType: sample?.sampleType ?? null,
         isFasting: sample?.isFastingRequired ?? false,

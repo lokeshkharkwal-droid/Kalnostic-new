@@ -250,7 +250,7 @@ describe('CommunicationService.listInAppShares — In-App card + list', () => {
     );
   });
 
-  it('lists only this tenant’s live lab-report in-app shares, newest first, with the total', async () => {
+  it('lists only this tenant’s live Share & Inform in-app shares, newest first, with the total', async () => {
     findMany.mockResolvedValue([share()]);
     count.mockResolvedValue(7);
     personFindMany.mockResolvedValue([
@@ -259,9 +259,19 @@ describe('CommunicationService.listInAppShares — In-App card + list', () => {
 
     const res = await service.listInAppShares('t-1', { page: 2, limit: 5 });
 
+    // Every Share & Inform in-app verb: Order Console lab report + Billings bill
+    // + quotation / appointment / TRF.
     const where = {
       tenantId: 't-1',
-      verb: 'lab_report_shared',
+      verb: {
+        in: [
+          'lab_report_shared',
+          'bill_shared',
+          'quotation_shared',
+          'appointment_shared',
+          'trf_shared',
+        ],
+      },
       deletedAt: null,
     };
     expect(findMany).toHaveBeenCalledWith(

@@ -210,6 +210,29 @@ export class SubscriptionClient {
     return raw ? raw.replace(/\/+$/, '') : null;
   }
 
+  /**
+   * The browser-facing URL that opens the subscription server's hosted PayU
+   * checkout for a bill — the Kalnostics equivalent of the EzHealthTrack
+   * `{ez_subscription_api_url}/payment/{bill_id}?redirect={billPage}` link. The
+   * subscription server renders the checkout, runs PayU, verifies the callback,
+   * records the payment + transaction, then redirects the browser back to
+   * `redirect`. Kalnostics only builds the URL; it never touches PayU for bills.
+   * @param billId the subscription bill id
+   * @param redirect the page the server returns the browser to after payment
+   * @returns the absolute payment URL, or null when the base URL is unset
+   */
+  buildBillPaymentUrl(billId: string, redirect: string): string | null {
+    const base = this.baseUrl();
+    if (!base) return null;
+    const qs = redirect ? `?redirect=${encodeURIComponent(redirect)}` : '';
+    return `${base}/payment/${encodeURIComponent(billId)}${qs}`;
+  }
+
+  /** The configured business frontend origin (used to validate a return URL). */
+  frontendUrl(): string | null {
+    return this.config.get<string>('subscription.frontendUrl')?.trim() || null;
+  }
+
   /** The signed headers every subscription call carries. */
   private signedHeaders(peerTenantId: string): Record<string, string> {
     return {

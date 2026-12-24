@@ -3,11 +3,13 @@ import type { ImportXlsxSampleNameNotice } from '../entities/lab-test.entity';
 /**
  * Standard sample names, and matching a typed name to one of them.
  *
- * `STANDARD_SAMPLE_NAMES` mirrors the frontend's `SAMPLE_TYPES` list (Master Data → Add/Edit Sample →
- * "Sample Name" dropdown). Keep the two in step. The list is NOT enforced: `sample_name` is free text on every
- * path, and real data holds many names that are not on it (X-Ray, Urine-R, ...). It is only used by the Excel
- * import to tidy the spelling of a name that is the same as a standard one apart from capitals, spacing and
- * punctuation ("Pleural fluid" → "Pleural Fluid"). Any other name is kept exactly as typed.
+ * `STANDARD_SAMPLE_NAMES` is the default Accession Settings → Master Data → "Sample Names" list
+ * (`DEFAULT_ACCESSION_SETTINGS.MasterData_SampleNames`), which feeds the Master Data → Add/Edit Sample →
+ * "Sample Name" dropdown; a branch that saved its own list uses that instead. The list is NOT enforced:
+ * `sample_name` is free text on every path, and real data holds many names that are not on it (X-Ray, Urine-R,
+ * ...). Here it is also used by the Excel import to tidy the spelling of a name that is the same as a standard
+ * one apart from capitals, spacing and punctuation ("Pleural fluid" → "Pleural Fluid"). Any other name is kept
+ * exactly as typed.
  */
 export const STANDARD_SAMPLE_NAMES: readonly string[] = [
   'AFB-Stained Smear Slide',

@@ -1291,6 +1291,20 @@ CREATE POLICY patient_documents_tenant_isolation ON patient_documents
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());
 
+-- ── consent_form_templates ────────────────────────────────────────────────────
+ALTER TABLE consent_form_templates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE consent_form_templates FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS consent_form_templates_tenant_isolation ON consent_form_templates;
+CREATE POLICY consent_form_templates_tenant_isolation ON consent_form_templates
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- `name` unique per tenant among ACTIVE rows (a name freed by a soft-delete can
+-- be reused). Prisma can't express a partial unique index.
+CREATE UNIQUE INDEX IF NOT EXISTS consent_form_templates_name_active_unique
+  ON consent_form_templates (tenant_id, name)
+  WHERE deleted_at IS NULL;
+
 -- ── Order Management ────────────────────────────────────────────────────────────
 
 -- ── orders ──────────────────────────────────────────────────────────────────────
@@ -2291,6 +2305,21 @@ CREATE POLICY "business_subscription_report_tenant_isolation" ON "business_subsc
     USING (tenant_id = current_tenant_id())
     WITH CHECK (tenant_id = current_tenant_id());
 
+-- == payment_gateway_transactions ==============================================
+-- Async staging/audit records for ONLINE payment-gateway (PayU) transactions.
+-- Tenant-scoped + branch-level: plain tenant isolation. The merchant_txn_id is
+-- globally unique across ACTIVE rows (it is the gateway `txnid` + the callback
+-- idempotency key).
+ALTER TABLE "payment_gateway_transactions" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "payment_gateway_transactions" FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "payment_gateway_transactions_tenant_isolation" ON "payment_gateway_transactions";
+CREATE POLICY "payment_gateway_transactions_tenant_isolation" ON "payment_gateway_transactions"
+    USING (tenant_id = current_tenant_id())
+    WITH CHECK (tenant_id = current_tenant_id());
+
+CREATE UNIQUE INDEX IF NOT EXISTS "payment_gateway_transactions_merchant_txn_active_unique"
+    ON "payment_gateway_transactions" (merchant_txn_id) WHERE deleted_at IS NULL;
+
 -- ── referral_edit_logs + junctions ────────────────────────────────────────────
 -- Edit History Log of the referral registries: append-only entries plus one
 -- junction table per referral kind (panel / doctor / external / internal). Never
@@ -2323,5 +2352,25 @@ ALTER TABLE internal_referral_edit_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE internal_referral_edit_logs FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS internal_referral_edit_logs_tenant_isolation ON internal_referral_edit_logs;
 CREATE POLICY internal_referral_edit_logs_tenant_isolation ON internal_referral_edit_logs
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── lab_report_versions ───────────────────────────────────────────────────────
+-- CR-04 Provisional Report: immutable numbered versions of a released Provisional
+-- report. Tenant-scoped, never global.
+ALTER TABLE lab_report_versions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lab_report_versions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS lab_report_versions_tenant_isolation ON lab_report_versions;
+CREATE POLICY lab_report_versions_tenant_isolation ON lab_report_versions
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── lab_report_frozen_contents ────────────────────────────────────────────────
+-- W3: the test name and the five interpretation texts frozen when a report is validated.
+-- Tenant-scoped, never global; one row per report (unique lab_report_id).
+ALTER TABLE lab_report_frozen_contents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lab_report_frozen_contents FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS lab_report_frozen_contents_tenant_isolation ON lab_report_frozen_contents;
+CREATE POLICY lab_report_frozen_contents_tenant_isolation ON lab_report_frozen_contents
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());

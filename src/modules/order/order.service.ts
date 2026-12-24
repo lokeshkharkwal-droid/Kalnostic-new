@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { publicOrderQrCode } from '../lab-report/utils/print-barcode.util';
+import { escapeLike } from '../patient-portal/utils/query-input.util';
 import {
   AppointmentStatus,
   AppointmentType,
@@ -15,6 +16,7 @@ import {
   Gender,
   InvoicePaymentStatus,
   LabReportStatus,
+  SampleStatus,
   MessagingChannel,
   Order,
   OrderDateType,
@@ -25,9 +27,11 @@ import {
   Prisma,
   RecipientType,
   QuotationStatus,
+  ReferralClientType,
   RepeatIntervalUnit,
   SampleSource,
   SettlementStatus,
+  StaffStatus,
   TransactionType,
   TransferKind,
 } from '@prisma/client';
@@ -35,6 +39,13 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { paymentModeLabel } from '../finance-payments/entities/finance-payment.entity';
 import { ReferralPanelAccessDeniedException } from '../../common/exceptions/referral-panel-access.exception';
 import { getReferralPanelId } from '../../prisma/tenant-context';
+import { OrderAuditTrailService } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditActorInput } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditTrailResponse } from '../order-audit-trail/entities/order-audit-trail.entity';
+import {
+  noteAuditChange,
+  refundAuditChanges,
+} from './utils/order-audit-changes';
 import { PdfReportTemplateService } from '../pdf-report-template/pdf-report-template.service';
 import {
   ShareService,
@@ -61,7 +72,10 @@ import { UserDepartmentScopeService } from '../department/user-department-scope.
 import type { GeneratePdfDto } from '../pdf-report-template/dto/generate-pdf.dto';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
-import type { OrderNotificationView } from '../communication/entities/communication-log.entity';
+import {
+  ORDER_SHARE_IAM_VERBS,
+  type OrderNotificationView,
+} from '../communication/entities/communication-log.entity';
 import {
   addInterval,
   subtractInterval,
@@ -97,6 +111,22 @@ import { CreateOrderNoteDto } from './dto/create-order-note.dto';
 import type { OrderNoteCategoryValue } from './dto/create-order-note.dto';
 import { ListOrderNotesDto } from './dto/list-order-notes.dto';
 import { OrderItemDto } from './dto/order-item.dto';
+import { ReferralListAssignmentService } from '../referral-list/referral-list-assignment.service';
+import {
+  changedReferralFields,
+  REFERRAL_FIELD_LABEL,
+  type ReferralField,
+  SETTLEMENT_PARTY_OF_FIELD,
+  settlementsHoldingOrderPayments,
+} from './utils/settlement-lock.util';
+import { deleteEligibility, isLineSynced } from './utils/price-sync.util';
+import { patientOwedForRefund } from './utils/refund-rules.util';
+import {
+  PATIENT_DUE_ORDER_SCOPE,
+  ledgerDue,
+  patientDueScopeSql,
+} from './utils/patient-dues-scope.util';
+import { CreditPanelPaymentBlockedException } from '../../common/exceptions/credit-panel-payment-blocked.exception';
 import { OrderPaymentDto } from './dto/order-payment.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
 import { RefundOrderDto } from './dto/refund-order.dto';
@@ -137,7 +167,7 @@ import {
   deriveBillStatus,
   recomputeBillStatusInTx,
 } from './utils/bill-status';
-import { CANCEL_BLOCKING_REPORT_STATUSES } from './utils/cancel-rules.util';
+import { CANCEL_BLOCKING_REPORT_WHERE } from './utils/cancel-rules.util';
 import {
   AgeGateLine,
   AgeGateLookup,
@@ -153,6 +183,10 @@ import {
   toAgeLimit,
 } from '../../common/utils/age-restriction.util';
 import { exactBirthDate } from '../../common/utils/age-dob.util';
+import {
+  effectiveReportStatus,
+  effectiveReportStatusWhere,
+} from '../../common/utils/effective-report-status.util';
 import { BillingGroupBy } from './dto/billing-grouped-query.dto';
 import { BillingDimension } from './dto/billing-query.dto';
 import {
@@ -177,6 +211,46 @@ type BillingReport =
   | 'outstanding'
   | 'refund'
   | 'cancel';
+
+/**
+ * Registration › Reports: narrows a Finance report to the records ONE person is
+ * responsible for — the same actor the report's "… By" column shows (see
+ * `reportActorId`): Billing / Outstanding = the order creator, Collection = the
+ * payment collector (per payment), Refund = the refunder, Cancel = the
+ * canceller. Finance never passes it, so its reports are unchanged.
+ */
+export interface ReportActorScope {
+  /** The caller's `Person.id`, always taken from the JWT. */
+  personId: string;
+}
+
+/**
+ * Which receipts a Collection report counts. Every set field narrows it; a
+ * Collection view with none of them counts every receipt (no filter object at all).
+ */
+interface ReceiptFilter {
+  /** Only receipts this person collected (Registration › Reports: the caller). */
+  collectorId?: string;
+  /** Only receipts taken in this payment mode. */
+  paymentMode?: PaymentMode;
+  /** Only receipts paid on or after / on or before this day (`YYYY-MM-DD`, inclusive). */
+  dayFrom?: string;
+  dayTo?: string;
+  /** Tenant zone — gives a receipt recorded without a payment date its local day. */
+  timezone: string | null;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The five physical receipt modes the Collection report counts (WALLET excluded). */
+const COLLECTION_PHYSICAL_MODES: ReadonlySet<PaymentMode> =
+  new Set<PaymentMode>([
+    PaymentMode.CASH,
+    PaymentMode.UPI,
+    PaymentMode.BANK_TRANSFER,
+    PaymentMode.CARD,
+    PaymentMode.CREDIT,
+  ]);
 
 /**
  * Order-level (or line-level) money figures, whole rupees. The payment-mode
@@ -244,6 +318,7 @@ import {
   OrderItemNotFoundException,
   OrderBranchLabPanelNotFoundException,
   OrderBranchLabTestNotFoundException,
+  OrderPanelAllTestsDisabledException,
   OrderCodeConflictException,
   OrderIdempotencyKeyConflictException,
   OrderConsultantDoctorNotFoundException,
@@ -274,6 +349,7 @@ import {
   OrderReferralPanelNotFoundException,
   NoActiveOrderPrintTemplateException,
   AmbiguousOrderPrintTemplateException,
+  OrderEnvelopeNoTestsException,
   NotAQuotationException,
   SourceQuotationInvalidException,
   QuotationAlreadyConvertedException,
@@ -301,6 +377,8 @@ import {
   EmergencyPricingChangedException,
   OrderInventoryStockException,
   OrderInventoryConsumeFailedException,
+  OrderPtCategoryNotFoundException,
+  OrderReferralSettlementLockedException,
 } from './exceptions/order.exceptions';
 import type { RegistrationSetting } from '@prisma/client';
 // Reused so an inline order-payment overpayment raises the SAME
@@ -313,7 +391,6 @@ import {
 import {
   diffOrderItems,
   diffOrderPayments,
-  isTestDeletable,
   isDisallowedOverpayment,
   type IncomingOrderItem,
 } from './utils/order-item-diff';
@@ -324,6 +401,16 @@ import {
   type CatalogSnapshot,
 } from './utils/catalog-snapshot';
 import { assertQuoteTakesNoNewMoney } from './utils/quote-payment';
+import {
+  buildEnvelopeTestRows,
+  envelopePanelSectionRows,
+  envelopeTestSectionRows,
+  envelopeTestVariables,
+  formatPatientAddress,
+  selectEnvelopeRows,
+  type EnvelopeTestInfo,
+  type EnvelopeTestRow,
+} from './utils/envelope-tests.util';
 
 /**
  * The minimal payment shape the discount/TDS + partial-billing validators read —
@@ -409,7 +496,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     attachmentName: (c) => `bill-${c.orderCode ?? c.billId ?? c.id}.pdf`,
     allowPanel: true,
     sendBothOnAll: false,
-    iamVerb: 'bill_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.bill,
     iamSubject: 'Bill shared',
     variables: (c) => ({
       order_code: c.orderCode ?? '',
@@ -425,7 +512,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     attachmentName: (c) => `quotation-${c.orderCode ?? c.id}.pdf`,
     allowPanel: true,
     sendBothOnAll: true, // Patient AND all applicable referring panels
-    iamVerb: 'quotation_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.quote,
     iamSubject: 'Quotation shared',
     variables: (c) => ({
       order_code: c.orderCode ?? '',
@@ -444,7 +531,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     // No PDF attachment — a confirmation message only.
     allowPanel: false,
     sendBothOnAll: false,
-    iamVerb: 'appointment_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.appointment,
     iamSubject: 'Appointment',
     dateIsAppointment: true,
     variables: (c) => ({
@@ -465,7 +552,7 @@ const SHARE_KINDS: Record<ShareKind, ShareKindConfig> = {
     attachmentName: (c) => `trf-${c.orderCode ?? c.id}.pdf`,
     allowPanel: true,
     sendBothOnAll: false,
-    iamVerb: 'trf_shared',
+    iamVerb: ORDER_SHARE_IAM_VERBS.trf,
     iamSubject: 'Test requisition shared',
     variables: (c) => ({
       order_code: c.orderCode ?? '',
@@ -541,6 +628,13 @@ export class OrderService {
     // need no change; the real app always injects it (global provider). When
     // absent, inventory consumption is simply skipped.
     private readonly inventoryConsumption?: InventoryConsumptionService,
+    // Order Audit Trail (who changed what, old → new). Optional for the same
+    // reason as above: positional unit specs construct OrderService without it,
+    // and then no trail row is written.
+    private readonly orderAuditTrail?: OrderAuditTrailService,
+    // Resolves the pricing lists of an order's referral context. Optional for the same
+    // reason: positional unit specs omit it, and then no list is resolved on update.
+    private readonly referralLists?: ReferralListAssignmentService,
   ) {}
 
   /**
@@ -608,6 +702,7 @@ export class OrderService {
     branchId: string | null,
     personId: string | null,
     dto: CreateOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     // Duplicate-submission guard: a repeat of a submission that already created
     // an order (same `idempotencyKey`) gets that order back — before any
@@ -704,6 +799,14 @@ export class OrderService {
     // A quotation is an estimate, not a bill: it takes no money (collected on the
     // order after conversion instead).
     assertQuoteTakesNoNewMoney(dto.status, payPaid);
+    // An order billed to a Credit panel takes no ordinary payment: the panel pays through its invoice.
+    if (payPaid > 0 && dto.status === OrderStatus.ORDER) {
+      await this.assertNoCreditPanelPayment(
+        tenantId,
+        dto.referralPanelId,
+        null,
+      );
+    }
     // Generate Bill = No: the order records no money (the FE also disables the
     // whole Payment Details section). Reject any positive paid amount as defence
     // in depth.
@@ -762,9 +865,10 @@ export class OrderService {
     // B2B orders bypass ONLY the branch Previous-Dues + Partial-Billing rules:
     // when a referral panel is attached the order follows that panel's own credit/
     // wallet terms (enforced separately below via `referralCredit`), so the retail
-    // previous-dues / partial-billing gates must not block it. Discounts, TDS, the
-    // appointment paid-only gate, and everything else stay enforced. The frontend
-    // applies the same narrow bypass on the Create screen.
+    // previous-dues / partial-billing gates must not block it. Discounts, TDS and
+    // everything else stay enforced. (The appointment "Check-in for paid only" gate
+    // also skips a panel order, in update().) The frontend applies the same narrow
+    // bypass on the Create screen.
     const isB2bOrder = Boolean(dto.referralPanelId);
     // Fetch the branch's Registration settings once (only when finalizing a real
     // order at a branch) and share it across every rule below.
@@ -958,6 +1062,7 @@ export class OrderService {
             externalReferralId: dto.externalReferralId ?? null,
             branchLabTestListId: dto.branchLabTestListId ?? null,
             branchLabPanelListId: dto.branchLabPanelListId ?? null,
+            ptCategoryId: dto.ptCategoryId ?? null,
           },
         });
         // Order-level barcode — a separate entity from sample barcodes (own
@@ -1205,6 +1310,14 @@ export class OrderService {
         );
         // Billing Status (list badge + filter) off the final items + ledger.
         await recomputeBillStatusInTx(tx, tenantId, order.id);
+        // Order Audit Trail: the first entry, everything the order starts with.
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId, branchId },
+          orderId: order.id,
+          before: null,
+          event: 'ORDER_CREATED',
+        });
         return order.id;
       });
     } catch (e) {
@@ -1581,7 +1694,9 @@ export class OrderService {
    * Sum a patient's outstanding previous dues — the positive
    * `netAmount − paidAmount` balance across their active, non-cancelled orders
    * (`ORDER`/`APPOINTMENT`). Overpaid orders never offset others (each order is
-   * floored at 0).
+   * floored at 0). Only orders the patient is answerable for count: an order billed
+   * to a referral panel, or one on an active invoice, is left out
+   * ({@link PATIENT_DUE_ORDER_SCOPE}).
    *
    * Scoping: pass `branchId` to total only the dues owed **at that branch** — this
    * is what every *money* path uses (the Create Order "Clear Previous Dues" cap,
@@ -1609,22 +1724,26 @@ export class OrderService {
         // is a draft booking whose payment is not yet collected, so its balance
         // must never count as a due (and never as its OWN due on check-in).
         status: OrderStatus.ORDER,
+        // Only orders the patient is answerable for: not a panel's order, not an invoiced order.
+        ...PATIENT_DUE_ORDER_SCOPE,
         ...(excludeOrderId ? { id: { not: excludeOrderId } } : {}),
         ...(branchId ? { branchId } : {}),
       },
       select: {
         payments: {
           where: { deletedAt: null },
-          select: { netAmount: true, paidAmount: true },
+          select: {
+            netAmount: true,
+            paidAmount: true,
+            refundAmount: true,
+            refundCharge: true,
+          },
         },
       },
     });
     let outstanding = 0;
-    for (const o of orders) {
-      const net = o.payments.reduce((s, p) => s + toNum(p.netAmount), 0);
-      const paid = o.payments.reduce((s, p) => s + toNum(p.paidAmount), 0);
-      outstanding += Math.max(net - paid, 0);
-    }
+    // What each order owes counts money already refunded as unpaid (`ledgerDue`).
+    for (const o of orders) outstanding += ledgerDue(o.payments);
     return roundToTwoDecimalPlaces(outstanding);
   }
 
@@ -1643,6 +1762,8 @@ export class OrderService {
    * @param patientId the patient to total
    * @param currentBranchId the caller's active branch (dues collectable here)
    * @param includeAllBranches whether the caller may see other branches' dues
+   * @param excludeOrderId an order to leave out (the one open on the Update Order screen),
+   *   so its own balance is not shown as "previous dues"
    * @returns {@link PatientDuesResult} (amounts in the payment-ledger units)
    * @throws OrderPatientNotFoundException if the patient is not in the tenant
    */
@@ -1651,6 +1772,7 @@ export class OrderService {
     patientId: string,
     currentBranchId: string | null,
     includeAllBranches: boolean,
+    excludeOrderId?: string,
   ): Promise<PatientDuesResult> {
     await this.assertPatient(tenantId, patientId);
 
@@ -1664,6 +1786,10 @@ export class OrderService {
         patientId,
         deletedAt: null,
         status: OrderStatus.ORDER,
+        // Only orders the patient is answerable for: not a panel's order, not an invoiced order.
+        ...PATIENT_DUE_ORDER_SCOPE,
+        // The order being edited is not one of the patient's "previous" dues.
+        ...(excludeOrderId ? { id: { not: excludeOrderId } } : {}),
       },
       select: {
         branchId: true,
@@ -1671,7 +1797,12 @@ export class OrderService {
         createdAt: true,
         payments: {
           where: { deletedAt: null },
-          select: { netAmount: true, paidAmount: true },
+          select: {
+            netAmount: true,
+            paidAmount: true,
+            refundAmount: true,
+            refundCharge: true,
+          },
         },
       },
     });
@@ -1685,9 +1816,7 @@ export class OrderService {
     let businessWide = 0;
     let currentBranchDue = 0;
     for (const o of orders) {
-      const net = o.payments.reduce((s, p) => s + toNum(p.netAmount), 0);
-      const paid = o.payments.reduce((s, p) => s + toNum(p.paidAmount), 0);
-      const due = Math.max(net - paid, 0);
+      const due = ledgerDue(o.payments);
       if (due <= 0) continue;
       businessWide += due;
       if (o.branchId === currentBranchId) currentBranchDue += due;
@@ -1985,7 +2114,7 @@ export class OrderService {
    * @throws LineItemDiscountNotAllowedException / LineItemDiscountOutOfRangeException
    * @throws TdsNotApplicableException / TdsOutOfRangeException
    */
-  private assertDiscountAndTdsRules(params: {
+  assertDiscountAndTdsRules(params: {
     status: OrderStatus | undefined;
     branchId: string | null;
     settings: RegistrationSetting | null;
@@ -2115,7 +2244,10 @@ export class OrderService {
    * the order commit (or roll back) together.
    *
    * The caller has already validated (`assertBillingRules`) that `amount` never
-   * exceeds the outstanding balance, so any tiny rounding remainder is a no-op.
+   * exceeds the outstanding balance, so any tiny rounding remainder is a no-op. That check
+   * ran BEFORE the lock below: if another save cleared some of the same dues in between,
+   * the part of `amount` that finds nothing to pay is refused (422
+   * `PREVIOUS_DUES_OVERPAYMENT`, which rolls back the whole save), never dropped silently.
    *
    * Settlement is **branch-scoped**: the cleared amount pays down only the
    * patient's oldest outstanding orders **at `branchId`** (the branch collecting
@@ -2146,6 +2278,13 @@ export class OrderService {
     branchId: string,
   ): Promise<void> {
     if (amount <= 0) return;
+    // Lock the orders this payment can land on (those still owing something) BEFORE reading their balances,
+    // always in the same order so two settlements never wait on each other in a circle. Two orders cleared
+    // at the same moment would otherwise both read the same balance and both pay it: more than is owed.
+    // Only orders with a balance are locked: they are exactly the ones written below, so this adds no wait
+    // on orders that are merely the patient's other paid orders.
+    // The same orders as the dues total: a panel's order and an invoiced order are never paid from the patient's dues.
+    await tx.$queryRaw`SELECT o.id FROM orders o WHERE o.tenant_id = ${tenantId} AND o.patient_id = ${patientId} AND o.branch_id = ${branchId} AND o.id <> ${newOrderId} AND o.status::text = 'ORDER' AND o.deleted_at IS NULL ${patientDueScopeSql(tenantId)} AND COALESCE((SELECT SUM(p.net_amount) - GREATEST(SUM(p.paid_amount) - SUM(p.refund_amount) - SUM(p.refund_charge), 0) FROM payment_details p WHERE p.order_id = o.id AND p.deleted_at IS NULL), 0) > 0 ORDER BY o.order_date ASC, o.created_at ASC, o.id ASC FOR UPDATE OF o`;
     const orders = await tx.order.findMany({
       where: {
         tenantId,
@@ -2159,6 +2298,8 @@ export class OrderService {
         // Only finalized ORDER-status orders carry dues to settle — appointments
         // are draft bookings and are never paid down via previous-dues clearing.
         status: OrderStatus.ORDER,
+        // A panel's order and an invoiced order are never paid from the patient's dues.
+        ...PATIENT_DUE_ORDER_SCOPE,
       },
       orderBy: [{ orderDate: 'asc' }, { createdAt: 'asc' }],
       select: {
@@ -2166,7 +2307,12 @@ export class OrderService {
         branchId: true,
         payments: {
           where: { deletedAt: null },
-          select: { netAmount: true, paidAmount: true },
+          select: {
+            netAmount: true,
+            paidAmount: true,
+            refundAmount: true,
+            refundCharge: true,
+          },
         },
       },
     });
@@ -2175,7 +2321,13 @@ export class OrderService {
     for (const o of orders) {
       if (remaining <= 0) break;
       const net = o.payments.reduce((s, p) => s + toNum(p.netAmount), 0);
-      const paid = o.payments.reduce((s, p) => s + toNum(p.paidAmount), 0);
+      // What is still paid after refunds (the same rule as the dues total), so a refunded payment is owed again.
+      const paid = Math.max(
+        0,
+        o.payments.reduce((s, p) => s + toNum(p.paidAmount), 0) -
+          o.payments.reduce((s, p) => s + toNum(p.refundAmount), 0) -
+          o.payments.reduce((s, p) => s + toNum(p.refundCharge), 0),
+      );
       const balance = net - paid;
       if (balance <= 0) continue;
       const applied = Math.min(balance, remaining);
@@ -2206,6 +2358,15 @@ export class OrderService {
       await recomputeBillStatusInTx(tx, tenantId, o.id);
       remaining -= applied;
     }
+    // The caller checked `amount` against what was owed BEFORE this lock. If another save cleared some of it in the meantime,
+    // part of this amount found nothing to pay. Never drop it silently (the money would be on no order): refuse, which rolls
+    // back the whole save so staff can look again. Only a rounding crumb is allowed to remain.
+    if (remaining > 0.009) {
+      throw new PreviousDuesOverpaymentException(
+        roundToTwoDecimalPlaces(amount - remaining),
+        amount,
+      );
+    }
   }
 
   /**
@@ -2227,6 +2388,58 @@ export class OrderService {
    * @param tenantId tenant scope
    * @throws OrderNotFoundException if missing/soft-deleted/other tenant
    */
+  /**
+   * Lock the order row (`FOR UPDATE`) and return its Order Audit Trail snapshot,
+   * so the diff written at the end of the caller's transaction starts from a
+   * state no concurrent save can change underneath it.
+   */
+  private async lockedAuditSnapshot(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    id: string,
+  ) {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${tenantId} FOR UPDATE`;
+    return (await this.orderAuditTrail?.snapshot(tx, tenantId, id)) ?? null;
+  }
+
+  /**
+   * An order's Audit Trail (every recorded change, newest first). Same access
+   * rule as reading the order: tenant scope + B2B panel isolation.
+   * @throws OrderNotFoundException if the order is missing/soft-deleted/other tenant
+   * @throws ReferralPanelAccessDeniedException for another panel's order
+   */
+  async getAuditTrail(
+    id: string,
+    tenantId: string,
+  ): Promise<OrderAuditTrailResponse> {
+    const order = await this.prisma.order.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: {
+        id: true,
+        orderCode: true,
+        referralPanelId: true,
+        patient: {
+          select: { firstName: true, middleName: true, lastName: true },
+        },
+      },
+    });
+    if (!order) {
+      throw new OrderNotFoundException(id);
+    }
+    assertOrderPanelOwnership(order, getReferralPanelId());
+    const patientName =
+      [
+        order.patient?.firstName,
+        order.patient?.middleName,
+        order.patient?.lastName,
+      ]
+        .filter((p) => p?.trim())
+        .join(' ') || null;
+    const summary = { id: order.id, orderCode: order.orderCode, patientName };
+    if (!this.orderAuditTrail) return { order: summary, entries: [] };
+    return this.orderAuditTrail.list(tenantId, summary);
+  }
+
   async findById(id: string, tenantId: string): Promise<OrderWithRelations> {
     const order = await this.prisma.order.findFirst({
       where: { id, tenantId, deletedAt: null },
@@ -2241,6 +2454,10 @@ export class OrderService {
     // create, update, cancel, …), all of which funnel through here.
     const invoiceCodes = await this.invoicedOrderCodes(tenantId, [id]);
     const cancelBlocked = await this.cancelBlockedReasons(tenantId, [id]);
+    const removeBlockedItemIds = await this.removeBlockedItemIds(
+      tenantId,
+      order.items.filter((i) => !i.deletedAt).map((i) => i.id),
+    );
     // Authoritative billing rollups — the SAME derivation the Billings list uses
     // (`findAll` → `billingRollups`), so the detail response (and thus the Order
     // Overview) always matches the list. Without these, consumers fall back to a
@@ -2248,6 +2465,34 @@ export class OrderService {
     // test is added/removed.
     const { grossAmount, discountAmount, netAmount, paidAmount } =
       this.billingRollups(order.payments, order.items);
+    // "Prices not synced" notice: some priced line was last reconciled against a
+    // different list than the order's current one (a Referral Panel change left it on
+    // the old list until Sync price is run). Derived from stored data, no flag.
+    const priceSyncPending = order.items.some((i) => {
+      const kind = i.branchLabTestId
+        ? 'TEST'
+        : i.branchLabPanelId
+          ? 'PANEL'
+          : 'DIRECT';
+      return !isLineSynced({
+        kind,
+        priceReviewedListId: i.priceReviewedListId,
+        rateListId: i.rateListId,
+        rowListId: i.branchLabTest?.listId ?? i.branchLabPanel?.listId ?? null,
+        orderListId:
+          kind === 'PANEL'
+            ? order.branchLabPanelListId
+            : order.branchLabTestListId,
+      });
+    });
+    // The Patient Category the order was priced with (a logical ref, no relation): its
+    // name, so the edit form can show it and re-resolve the lists with the same category.
+    const ptCategory = order.ptCategoryId
+      ? await this.prisma.ptCategory.findFirst({
+          where: { id: order.ptCategoryId, tenantId, deletedAt: null },
+          select: { id: true, categoryName: true },
+        })
+      : null;
     return {
       ...order,
       grossAmount,
@@ -2257,6 +2502,9 @@ export class OrderService {
       hasInvoice: invoiceCodes.has(id),
       invoiceCode: invoiceCodes.get(id) ?? null,
       cancelBlockedReason: cancelBlocked.get(id) ?? null,
+      removeBlockedItemIds,
+      priceSyncPending,
+      ptCategory,
     };
   }
 
@@ -2285,17 +2533,36 @@ export class OrderService {
     branchId: string | null,
     actorId: string,
     dto: CreateOrderNoteDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderNoteView> {
     await this.assertOrderExists(id, tenantId);
-    const note = await this.prisma.orderNote.create({
-      data: {
-        tenantId,
-        branchId,
-        orderId: id,
-        category: dto.category,
-        body: dto.body,
-        createdBy: actorId,
-      },
+    // The note and its Order Audit Trail row are written together.
+    const note = await this.prisma.withTenant(tenantId, async (tx) => {
+      const created = await tx.orderNote.create({
+        data: {
+          tenantId,
+          branchId,
+          orderId: id,
+          category: dto.category,
+          body: dto.body,
+          createdBy: actorId,
+        },
+      });
+      const order = await tx.order.findFirst({
+        where: { id, tenantId },
+        select: { orderCode: true },
+      });
+      if (order) {
+        await this.orderAuditTrail?.recordInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId: actorId, branchId },
+          orderId: id,
+          orderCode: order.orderCode,
+          event: 'NOTE_ADDED',
+          changes: [noteAuditChange(dto.category, dto.body)],
+        });
+      }
+      return created;
     });
     const nameById = await this.resolveActorNames([note.createdBy]);
     return {
@@ -2666,15 +2933,19 @@ export class OrderService {
    * @param tenantId tenant scope (from JWT)
    * @param type which order document to render
    * @param templateId explicit template to use (the picker always sends one)
+   * @param options per-type extras — `testKeys` narrows an `order_envelope_print`
+   * to the tests the user selected (ignored by every other type)
    * @returns the rendered PDF bytes
    * @throws NoActiveOrderPrintTemplateException if no active template of `type` exists
    * @throws AmbiguousOrderPrintTemplateException if several exist and no `templateId` was given
+   * @throws OrderEnvelopeNoTestsException if an envelope would list no tests
    */
   async print(
     id: string,
     tenantId: string,
     type: OrderPrintType,
     templateId?: string,
+    options?: { testKeys?: string[] },
   ): Promise<Buffer> {
     const order = await this.findById(id, tenantId);
     // Bill copies may be restricted to fully-paid orders (branch setting). Guards
@@ -2684,7 +2955,12 @@ export class OrderService {
     if (BILL_DOCUMENT_PRINT_TYPES.has(type)) {
       await this.assertBillPrintable(order, tenantId);
     }
-    const context = await this.buildPrintContext(order, type, tenantId);
+    const context = await this.buildPrintContext(
+      order,
+      type,
+      tenantId,
+      options,
+    );
     const resolvedTemplateId =
       templateId ?? (await this.resolvePrintTemplateId(tenantId, type));
     return this.pdfReportTemplateService.generatePdf(
@@ -2727,6 +3003,7 @@ export class OrderService {
     order: OrderWithRelations,
     type: OrderPrintType,
     tenantId: string,
+    options?: { testKeys?: string[] },
   ): Promise<GeneratePdfDto> {
     switch (type) {
       case 'order_print':
@@ -2743,6 +3020,12 @@ export class OrderService {
         return this.buildQuotationContext(order, tenantId);
       case 'order_barcode_print':
         return this.buildOrderBarcodeContext(order, tenantId);
+      case 'order_envelope_print':
+        return this.buildOrderEnvelopeContext(
+          order,
+          tenantId,
+          options?.testKeys,
+        );
     }
   }
 
@@ -3403,6 +3686,150 @@ export class OrderService {
       },
       sections: {
         tests: testRows.map((row) => ({ ...row, status: 'REQUESTED' })),
+      },
+    };
+  }
+
+  /**
+   * The tests the Order Envelope Print popup lists for an order (a panel expanded
+   * into the member tests it was ordered with), each with its selection `key`.
+   * @param id order id
+   * @param tenantId tenant scope (from JWT)
+   * @returns the envelope rows, in order-item order
+   * @throws OrderNotFoundException / ReferralPanelAccessDeniedException via `findById`
+   */
+  async getEnvelopeTests(
+    id: string,
+    tenantId: string,
+  ): Promise<EnvelopeTestRow[]> {
+    const order = await this.findById(id, tenantId);
+    return this.loadEnvelopeTestRows(order, tenantId);
+  }
+
+  /**
+   * Build an order's envelope rows. `ORDER_INCLUDE` carries neither the display
+   * name nor the AKA, and panel members are raw FKs (no Prisma relation), so the
+   * panels' members and every involved test's name / display name / AKA are
+   * batch-loaded here — two queries per order, never one per item.
+   */
+  private async loadEnvelopeTestRows(
+    order: OrderWithRelations,
+    tenantId: string,
+  ): Promise<EnvelopeTestRow[]> {
+    const panelIds = [
+      ...new Set(
+        order.items
+          .map((it) => it.branchLabPanel?.id)
+          .filter((id): id is string => id != null),
+      ),
+    ];
+    const membersByPanel = new Map<string, string[]>();
+    if (panelIds.length > 0) {
+      const junctions = await this.prisma.branchLabPanelTest.findMany({
+        where: {
+          tenantId,
+          branchLabPanelId: { in: panelIds },
+          deletedAt: null,
+        },
+        select: { branchLabPanelId: true, branchLabTestId: true },
+        orderBy: { sortOrder: 'asc' },
+      });
+      for (const j of junctions) {
+        const list = membersByPanel.get(j.branchLabPanelId) ?? [];
+        if (!list.includes(j.branchLabTestId)) list.push(j.branchLabTestId);
+        membersByPanel.set(j.branchLabPanelId, list);
+      }
+    }
+    const testIds = [
+      ...new Set([
+        ...order.items
+          .map((it) => it.branchLabTest?.id)
+          .filter((id): id is string => id != null),
+        ...[...membersByPanel.values()].flat(),
+      ]),
+    ];
+    const tests =
+      testIds.length > 0
+        ? await this.prisma.branchLabTest.findMany({
+            where: { tenantId, id: { in: testIds } },
+            select: {
+              id: true,
+              testName: true,
+              testDisplayName: true,
+              aka: true,
+            },
+          })
+        : [];
+    const testInfoById = new Map<string, EnvelopeTestInfo>(
+      tests.map((t) => [t.id, t]),
+    );
+    return buildEnvelopeTestRows(order.items, membersByPanel, testInfoById);
+  }
+
+  /**
+   * `order_envelope_print` — the envelope a report is handed over in. Patient,
+   * order and Ref By tags, plus the selected tests: `sections.tests` for a
+   * `{{#each tests}}` loop (`sr_no`, `lab_test_name`, `lab_test_display_name`,
+   * `lab_test_aka_name`, `lab_panel_name`) and the same four tags at order level
+   * as comma-joined distinct values; `sections.panels` for a `{{#each panels}}`
+   * loop (`sr_no`, `lab_panel_name`, `lab_panel_test_names`, `lab_panel_tests` =
+   * "Panel Name : Test1, Test2") and `{lab_panel_tests}` at order level (every
+   * selected panel's line, joined with "; "). Missing values print blank — including Ref
+   * By, unlike the TRF's `Self` default (user decision for the envelope).
+   * @param testKeys the selected rows' keys; omitted = every test of the order
+   * @throws OrderEnvelopeNoTestsException if no test is left to print
+   */
+  private async buildOrderEnvelopeContext(
+    order: OrderWithRelations,
+    tenantId: string,
+    testKeys?: string[],
+  ): Promise<GeneratePdfDto> {
+    const rows = selectEnvelopeRows(
+      await this.loadEnvelopeTestRows(order, tenantId),
+      testKeys,
+    );
+    if (rows.length === 0) {
+      throw new OrderEnvelopeNoTestsException(order.id, testKeys);
+    }
+    const [{ dateFormat, timeFormat }, address] = await Promise.all([
+      this.tenantService.getLocale(tenantId),
+      this.prisma.patient.findFirst({
+        where: { id: order.patient.id, tenantId },
+        select: {
+          addressLine1: true,
+          addressLine2: true,
+          area: true,
+          city: true,
+          state: true,
+          pincode: true,
+        },
+      }),
+    ]);
+    const doctor = order.referredByDoctor;
+    return {
+      variables: {
+        ...this.patientVariables(order, dateFormat),
+        // Blank, not the shared `genderLabel` '—', when the gender was never set.
+        patient_gender: order.patient.gender
+          ? genderLabel(order.patient.gender)
+          : '',
+        patient_address: address ? formatPatientAddress(address) : '',
+        order_code: order.orderCode,
+        order_date: formatTenantDate(order.orderDate, dateFormat),
+        order_date_time: formatOrderDateTime(
+          order.orderDate,
+          order.orderTime,
+          dateFormat,
+          timeFormat,
+        ),
+        referred_by: doctor
+          ? [doctor.firstName, doctor.lastName].filter(Boolean).join(' ').trim()
+          : '',
+        ...envelopeTestVariables(rows),
+      },
+      sections: {
+        tests: envelopeTestSectionRows(rows),
+        panels: envelopePanelSectionRows(rows),
       },
     };
   }
@@ -4138,16 +4565,35 @@ export class OrderService {
       });
     }
 
-    // Quote ID takes precedence over the generic search. A bare `search`
-    // matches the order code OR any of the patient's name / mobile / UMID.
+    // Quote ID takes precedence over the generic search. A bare `search` matches
+    // the order code, the user-facing Order ID or the bill id, OR any of the
+    // patient's name (parts or full) / mobile / UMID. It is matched literally: a
+    // typed `%` or `_` is not a wildcard.
     const quoteId = query.quoteId?.trim();
-    const search = query.search?.trim();
+    const search = escapeLike(query.search?.trim() ?? '');
     if (quoteId) {
-      where.orderCode = { contains: quoteId, mode: 'insensitive' };
+      // The Quotations "Quote ID" box matches the internal order code AND the
+      // user-facing Quote ID (`externalOrderId`, the create form's "Quote ID",
+      // shown under the code in the list) — matching the code alone meant the ID
+      // the user typed on the quote could never be found.
+      and.push({
+        OR: [
+          { orderCode: { contains: quoteId, mode: 'insensitive' } },
+          { externalOrderId: { contains: quoteId, mode: 'insensitive' } },
+        ],
+      });
     } else if (search) {
       where.OR = [
         { orderCode: { contains: search, mode: 'insensitive' } },
+        // The user-facing Order ID: when set, it is what the lists show.
+        { externalOrderId: { contains: search, mode: 'insensitive' } },
         { billId: { contains: search, mode: 'insensitive' } },
+        // The linked appointment's code (APT-#####): the Appointments list shows it.
+        {
+          appointment: {
+            is: { code: { contains: search, mode: 'insensitive' } },
+          },
+        },
         {
           patient: {
             is: {
@@ -4157,6 +4603,17 @@ export class OrderService {
                 { lastName: { contains: search, mode: 'insensitive' } },
                 { mobile: { contains: search, mode: 'insensitive' } },
                 { umId: { contains: search, mode: 'insensitive' } },
+                // A full name ("Asha Sharma") spans two columns, so each of its
+                // words must match one of the name parts.
+                {
+                  AND: search.split(/\s+/).map((word) => ({
+                    OR: [
+                      { firstName: { contains: word, mode: 'insensitive' } },
+                      { middleName: { contains: word, mode: 'insensitive' } },
+                      { lastName: { contains: word, mode: 'insensitive' } },
+                    ],
+                  })),
+                },
               ],
             },
           },
@@ -4447,7 +4904,11 @@ export class OrderService {
             deletedAt: null,
             ...COLLECTION_WORKFLOW_ITEM_WHERE,
             labReports: {
-              some: { deletedAt: null, status: query.labReportStatus },
+              some: {
+                deletedAt: null,
+                // a report back in Saved with a live Provisional copy counts as PROVISIONAL here, as in the column
+                ...effectiveReportStatusWhere(query.labReportStatus),
+              },
             },
           },
         },
@@ -4475,7 +4936,11 @@ export class OrderService {
               branchLabPanel: { select: { id: true, isBillOnlyTest: true } },
               labReports: {
                 where: { deletedAt: null },
-                select: { status: true, memberBranchLabTestId: true },
+                select: {
+                  status: true,
+                  memberBranchLabTestId: true,
+                  lastReleasedVersionId: true,
+                },
               },
             },
           },
@@ -4518,11 +4983,17 @@ export class OrderService {
     if (patientName || patientMobile) {
       const patientWhere: Prisma.PatientWhereInput = {};
       if (patientName) {
-        patientWhere.OR = [
-          { firstName: { contains: patientName, mode: 'insensitive' } },
-          { middleName: { contains: patientName, mode: 'insensitive' } },
-          { lastName: { contains: patientName, mode: 'insensitive' } },
-        ];
+        // Every whitespace-separated word must match one of the name parts, so a
+        // full name ("Asha Sharma") finds the patient whose first + last name it
+        // spans. A single word behaves exactly as before.
+        const nameWords = patientName.split(/\s+/).filter(Boolean);
+        patientWhere.AND = nameWords.map((word) => ({
+          OR: [
+            { firstName: { contains: word, mode: 'insensitive' } },
+            { middleName: { contains: word, mode: 'insensitive' } },
+            { lastName: { contains: word, mode: 'insensitive' } },
+          ],
+        }));
       }
       if (patientMobile) {
         patientWhere.mobile = { contains: patientMobile, mode: 'insensitive' };
@@ -4708,6 +5179,62 @@ export class OrderService {
       default:
         return { createdAt: 'desc' };
     }
+  }
+
+  /**
+   * Move the booked section(s) along with a date-only patch (Appointments ›
+   * Reschedule sends just `appointmentAt`). The order form reads the date back
+   * from the section and saves it again, so a section left at the old date would
+   * undo the reschedule on the next save. Only sections that already carry a date
+   * move, and only that column changes. A patch carrying a section is skipped: the
+   * section upsert writes its own date.
+   * @param tx active Prisma transaction client (already tenant-scoped)
+   * @param tenantId tenant scope
+   * @param orderId the order being patched
+   * @param dto the patch
+   */
+  private async moveScheduledSectionsInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+    dto: UpdateOrderDto,
+  ): Promise<void> {
+    if (!dto.appointmentAt || dto.diagnostics || dto.opd || dto.radiology) {
+      return;
+    }
+    const scheduled = {
+      where: { orderId, tenantId, appointmentAt: { not: null } },
+      data: { appointmentAt: new Date(dto.appointmentAt) },
+    };
+    await tx.orderDiagnostics.updateMany(scheduled);
+    await tx.orderOpd.updateMany(scheduled);
+    await tx.orderRadiology.updateMany(scheduled);
+  }
+
+  /**
+   * Whether a person holds an active profile at a branch, or a tenant-level one
+   * (`branchId = null`, e.g. business admin), which covers every branch.
+   * @param tenantId tenant scope (from JWT)
+   * @param personId the caller
+   * @param branchId the branch being asked for
+   */
+  async hasBranchProfile(
+    tenantId: string,
+    personId: string,
+    branchId: string,
+  ): Promise<boolean> {
+    const profile = await this.prisma.userBranchProfile.findFirst({
+      where: {
+        tenantId,
+        personId,
+        isActive: true,
+        branchStatus: StaffStatus.ACTIVE,
+        deletedAt: null,
+        OR: [{ branchId }, { branchId: null }],
+      },
+      select: { id: true },
+    });
+    return profile !== null;
   }
 
   /**
@@ -5017,11 +5544,16 @@ export class OrderService {
     let creditCard = 0;
     let wallet = 0;
     let refundAmount = 0;
+    // TDS part of the shares the system wrote from invoice receipts: it settles the
+    // order but is not cash received, so it stays out of the payment-mode buckets.
+    let invoiceTdsShare = 0;
     for (const p of order.payments) {
       tds += toNum(p.tdsDeduction);
       // REFUND rows carry `refundAmount` (0 on PAYMENT rows) — Σ = total refunded.
       refundAmount += toNum(p.refundAmount);
-      const a = toNum(p.paidAmount);
+      const rowTdsShare = p.invoicePaymentId ? toNum(p.tdsDeduction) : 0;
+      invoiceTdsShare += rowTdsShare;
+      const a = toNum(p.paidAmount) - rowTdsShare;
       switch (p.paymentMode) {
         case PaymentMode.CASH:
           cash += a;
@@ -5044,13 +5576,35 @@ export class OrderService {
       }
     }
     const receipts = cash + upi + bankTransfer + debitCard + creditCard;
-    const paid = report === 'collection' ? receipts : receipts + wallet;
+    // Outstanding counts the invoice TDS share as paid (it settles the order);
+    // Collection counts only money actually received, but must not show that share as
+    // still due.
+    let paid =
+      report === 'collection' ? receipts : receipts + wallet + invoiceTdsShare;
+    if (report === 'outstanding' && order.status !== OrderStatus.CANCELLED) {
+      // Money already refunded (and any retained refund charge) is no longer paid, so the order owes it again:
+      // the same effective-paid rule the order's stored balance and status use. Without this, an order whose
+      // payment was refunded (for example a patient's payment returned when the order moved to a Credit panel)
+      // looks less owed than it is, and the invoice made for it comes out short. A cancelled order owes nothing
+      // and keeps its old figure.
+      let refundChargeSum = 0;
+      for (const p of order.payments) refundChargeSum += toNum(p.refundCharge);
+      paid = computeEffectivePaid(
+        paid,
+        toNum(order.cancellationCharge),
+        refundAmount,
+        refundChargeSum,
+      );
+    }
+    const settledWithoutCash = report === 'collection' ? invoiceTdsShare : 0;
     return {
       gross: totals.gross,
       discount: totals.discount,
       net: totals.net,
       paid: roundToTwoDecimalPlaces(paid),
-      due: roundToTwoDecimalPlaces(Math.max(0, totals.net - paid)),
+      due: roundToTwoDecimalPlaces(
+        Math.max(0, totals.net - paid - settledWithoutCash),
+      ),
       tds: roundToTwoDecimalPlaces(tds),
       cash: roundToTwoDecimalPlaces(cash),
       upi: roundToTwoDecimalPlaces(upi),
@@ -5230,6 +5784,8 @@ export class OrderService {
         orderId: true,
         paymentDate: true,
         createdAt: true,
+        invoicePaymentId: true,
+        tdsDeduction: true,
       },
     });
     const orderIds = [...new Set(payments.map((p) => p.orderId))];
@@ -5249,7 +5805,10 @@ export class OrderService {
       const { fig, order: o } = entry;
       // Prorate the order-level figures to this payment's share of the order's
       // total collected, so per-payment snapshots reconcile to order totals.
-      const paidAmount = toNum(p.paidAmount);
+      // A share written from an invoice receipt carries its TDS part in the same row:
+      // only the cash part was collected, matching the Collection report's `paid`.
+      const paidAmount =
+        toNum(p.paidAmount) - (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
       const factor = fig.paid > 0 ? paidAmount / fig.paid : 0;
       result.set(p.id, {
         paid: paidAmount,
@@ -5597,14 +6156,15 @@ export class OrderService {
     dimension: BillingDimension,
     report: BillingReport,
     classMap?: ClassificationFallback,
+    receipts?: ReceiptFilter,
   ): BillingFigures {
     if (this.isItemDimension(dimension)) {
-      const lines = this.allocateOrderLines(order, report, classMap).filter(
+      const lines = this.reportLines(order, report, classMap, receipts).filter(
         (l) => this.lineMatchesDimension(l, dimension),
       );
       return this.sumLineFigures(lines);
     }
-    return this.orderLevelFigures(order, report);
+    return this.reportFigures(order, report, receipts);
   }
 
   /**
@@ -5793,12 +6353,349 @@ export class OrderService {
   }
 
   /**
+   * The person a Finance report holds responsible for a record — the actor its
+   * "… By" column shows and its Userwise PDF groups by:
+   * - Billing / Outstanding → the order creator.
+   * - Collection → the payment's collector (`paymentCollectedById`, set on
+   *   per-payment rows), else the order creator (receipts recorded before the
+   *   collector was captured).
+   * - Refund → the collector of the LATEST refund entry that captured one, else
+   *   the order's last editor (the refund was applied via update / cancel).
+   * - Cancel → the order's last editor (who cancelled it).
+   * One rule for the column ({@link enrichReportRows}) and the Registration
+   * filter ({@link loadBillingOrders}), so the two can never disagree.
+   * @param report the active report
+   * @param row an order (or a per-payment Collection record row)
+   * @returns the responsible `Person.id`, or null when none was recorded
+   */
+  private reportActorId(
+    report: BillingReport,
+    row: Pick<BillingOrder, 'createdBy' | 'updatedBy' | 'payments'> & {
+      paymentCollectedById?: string | null;
+    },
+  ): string | null {
+    switch (report) {
+      case 'collection':
+        return row.paymentCollectedById ?? row.createdBy ?? null;
+      case 'refund':
+        return this.latestRefunderId(row.payments) ?? row.updatedBy ?? null;
+      case 'cancel':
+        return row.updatedBy ?? null;
+      default:
+        return row.createdBy ?? null; // billing, outstanding
+    }
+  }
+
+  /**
+   * The collector of the latest REFUND ledger entry that recorded one. Ranked by
+   * `createdAt` (the billing include has no `orderBy`); on a tie, or when a row
+   * carries no timestamp, the later array entry wins — the previous
+   * "last in array order" rule.
+   */
+  private latestRefunderId(
+    payments: Pick<
+      BillingOrder['payments'][number],
+      'entryType' | 'collectedBy' | 'createdAt'
+    >[],
+  ): string | null {
+    let latest: { by: string; at: number } | null = null;
+    for (const p of payments) {
+      if (p.entryType !== PaymentEntryType.REFUND || !p.collectedBy) continue;
+      const at = p.createdAt ? new Date(p.createdAt).getTime() : -Infinity;
+      if (!latest || at >= latest.at) latest = { by: p.collectedBy, at };
+    }
+    return latest?.by ?? null;
+  }
+
+  /**
+   * DB pre-filter for {@link ReportActorScope}. Exact for the creator (Billing /
+   * Outstanding) and the canceller (Cancel). For Refund and Collection it admits
+   * every order the person COULD be responsible for; `loadBillingOrders` then
+   * keeps only the exact matches (latest refunder / own receipts).
+   * @param report the active report
+   * @param personId the caller (from the JWT)
+   */
+  private reportActorWhere(
+    report: BillingReport,
+    personId: string,
+  ): Prisma.OrderWhereInput {
+    switch (report) {
+      case 'cancel':
+        return { updatedBy: personId };
+      case 'refund':
+        return {
+          OR: [
+            {
+              payments: {
+                some: {
+                  deletedAt: null,
+                  entryType: PaymentEntryType.REFUND,
+                  collectedBy: personId,
+                },
+              },
+            },
+            { updatedBy: personId },
+          ],
+        };
+      case 'collection': {
+        const receipt = {
+          deletedAt: null,
+          entryType: PaymentEntryType.PAYMENT,
+          paidAmount: { gt: 0 },
+        };
+        return {
+          OR: [
+            { payments: { some: { ...receipt, collectedBy: personId } } },
+            // A receipt with no recorded collector counts for the order creator.
+            {
+              createdBy: personId,
+              payments: { some: { ...receipt, collectedBy: null } },
+            },
+          ],
+        };
+      }
+      default:
+        return { createdBy: personId }; // billing, outstanding
+    }
+  }
+
+  /**
+   * An order's counted Collection receipts — PAYMENT entries in one of the five
+   * physical modes with a positive amount (WALLET / REFUND excluded, matching the
+   * Collection `paid`) — optionally only those a {@link ReceiptFilter} keeps (a
+   * receipt with no recorded collector belongs to the order creator).
+   * @param order the billing order
+   * @param receipts the receipts to keep (omit for all)
+   */
+  private collectionPayments(
+    order: BillingOrder,
+    receipts?: ReceiptFilter,
+  ): BillingOrder['payments'] {
+    return order.payments.filter((p) => {
+      if (
+        p.entryType !== PaymentEntryType.PAYMENT ||
+        !COLLECTION_PHYSICAL_MODES.has(p.paymentMode) ||
+        toNum(p.paidAmount) <= 0
+      )
+        return false;
+      if (!receipts) return true;
+      const { collectorId, paymentMode, dayFrom, dayTo, timezone } = receipts;
+      if (collectorId && (p.collectedBy ?? order.createdBy) !== collectorId)
+        return false;
+      if (paymentMode && p.paymentMode !== paymentMode) return false;
+      if (dayFrom || dayTo) {
+        const day = this.receiptDay(p, timezone);
+        if ((dayFrom && day < dayFrom) || (dayTo && day > dayTo)) return false;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * The day (`YYYY-MM-DD`) a receipt was paid. An operator-entered `paymentDate`
+   * is date-only (UTC midnight), so its UTC day IS the day; a payment stamped with
+   * a real instant, or recorded without a date, counts on its tenant-local day.
+   */
+  private receiptDay(
+    p: Pick<BillingOrder['payments'][number], 'paymentDate' | 'createdAt'>,
+    timezone: string | null,
+  ): string {
+    const at = p.paymentDate ?? p.createdAt;
+    const dateOnly = p.paymentDate && p.paymentDate.getTime() % DAY_MS === 0;
+    return (dateOnly ? at : toBranchLocalInstant(at, timezone))
+      .toISOString()
+      .slice(0, 10);
+  }
+
+  /**
+   * The receipts a Collection view counts, from its filters: the collector (the
+   * caller, on Registration › Reports), the payment mode and the PAYMENT date
+   * range. Undefined when nothing narrows them, and for every other report (whose
+   * mode / date filters select orders in {@link buildOrderWhere}).
+   */
+  private async receiptFilterOf(
+    tenantId: string,
+    report: BillingReport,
+    query: ListOrdersDto,
+    actor?: ReportActorScope,
+  ): Promise<ReceiptFilter | undefined> {
+    if (report !== 'collection') return undefined;
+    const { paymentMode, dateFrom, dateTo } = query;
+    if (!actor && !paymentMode && !dateFrom && !dateTo) return undefined;
+    // The zone only matters for the date range.
+    const timezone =
+      dateFrom || dateTo
+        ? (await this.tenantService.getLocale(tenantId)).timezone
+        : null;
+    return {
+      collectorId: actor?.personId,
+      paymentMode,
+      dayFrom: dateFrom?.slice(0, 10),
+      dayTo: dateTo?.slice(0, 10),
+      timezone,
+    };
+  }
+
+  /**
+   * DB clause for the orders with at least one receipt a Collection view counts.
+   * The date bounds are one day wide on each side — a stored instant's UTC day can
+   * differ from its tenant-local day — and `collectionPayments` then matches the
+   * exact day in-app.
+   */
+  private receiptWhere(receipts?: ReceiptFilter): Prisma.OrderWhereInput {
+    const range: Prisma.DateTimeFilter = {};
+    if (receipts?.dayFrom)
+      range.gte = new Date(Date.parse(receipts.dayFrom) - DAY_MS);
+    if (receipts?.dayTo)
+      range.lt = new Date(Date.parse(receipts.dayTo) + 2 * DAY_MS);
+    return {
+      payments: {
+        some: {
+          deletedAt: null,
+          entryType: PaymentEntryType.PAYMENT,
+          paidAmount: { gt: 0 },
+          ...(receipts?.paymentMode
+            ? { paymentMode: receipts.paymentMode }
+            : {}),
+          ...(range.gte || range.lt
+            ? {
+                OR: [
+                  { paymentDate: range },
+                  { paymentDate: null, createdAt: range },
+                ],
+              }
+            : {}),
+        },
+      },
+    };
+  }
+
+  /**
+   * The figures an order contributes to a report at order level: its own, or — on
+   * a Collection view narrowed to some receipts — the share those receipts carry.
+   */
+  private reportFigures(
+    order: BillingOrder,
+    report: BillingReport,
+    receipts?: ReceiptFilter,
+  ): BillingFigures {
+    return receipts
+      ? this.collectionShareFigures(order, receipts)
+      : this.orderLevelFigures(order, report);
+  }
+
+  /**
+   * {@link allocateOrderLines}, narrowed like {@link reportFigures}: with a
+   * {@link ReceiptFilter} each line carries only the counted receipts' share of
+   * its money, split across those receipts' own payment modes.
+   */
+  private reportLines(
+    order: BillingOrder,
+    report: BillingReport,
+    classMap?: ClassificationFallback,
+    receipts?: ReceiptFilter,
+  ): AllocatedBillingLine[] {
+    const lines = this.allocateOrderLines(order, report, classMap);
+    if (!receipts) return lines;
+    const whole = this.orderLevelFigures(order, 'collection');
+    const part = this.collectionShareFigures(order, receipts);
+    if (part.paid >= whole.paid) return lines;
+    const share = (n: number) =>
+      roundToTwoDecimalPlaces(n * (part.paid / whole.paid));
+    return lines.map((l) => {
+      const net = share(l.net);
+      const discount = share(l.discount);
+      const paid = share(l.paid);
+      const split = this.allocateProportional(
+        paid,
+        [
+          part.cash,
+          part.upi,
+          part.bankTransfer,
+          part.debitCard,
+          part.creditCard,
+        ],
+        part.paid,
+      );
+      return {
+        ...l,
+        gross: roundToTwoDecimalPlaces(net + discount),
+        discount,
+        net,
+        paid,
+        due: share(l.due),
+        tds: share(l.tds),
+        cash: split[0] ?? 0,
+        upi: split[1] ?? 0,
+        bankTransfer: split[2] ?? 0,
+        debitCard: split[3] ?? 0,
+        creditCard: split[4] ?? 0,
+        refundAmount: share(l.refundAmount),
+        cancelAmount: share(l.cancelAmount),
+      };
+    });
+  }
+
+  /**
+   * The Collection figures of the part of an order some receipts carry — one
+   * person's, one payment mode's or one period's: `paid` and the mode buckets are
+   * those receipts; gross / discount / net / TDS / due (and refund / cancel
+   * amounts) are the order's figures prorated by their share of the order's
+   * collected amount — the same proration as the per-payment records. When every
+   * counted receipt is kept the order's own figures are returned unchanged, so an
+   * unfiltered total equals Finance's.
+   * @param order the billing order
+   * @param receipts the receipts to count
+   */
+  private collectionShareFigures(
+    order: BillingOrder,
+    receipts: ReceiptFilter,
+  ): BillingFigures {
+    const fig = this.orderLevelFigures(order, 'collection');
+    const mine = this.collectionPayments(order, receipts);
+    // The cash of a receipt: the TDS part of a share the system wrote from an invoice receipt settles the order but was
+    // never received, so (like `orderLevelFigures`) it is not counted as paid or in a payment-mode bucket.
+    const cashOf = (p: BillingOrder['payments'][number]) =>
+      toNum(p.paidAmount) - (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
+    const myPaid = mine.reduce((s, p) => s + cashOf(p), 0);
+    if (myPaid >= fig.paid) return fig;
+    const factor = fig.paid > 0 ? myPaid / fig.paid : 0;
+    const share = (n: number) => roundToTwoDecimalPlaces(n * factor);
+    const mode = (m: PaymentMode) =>
+      roundToTwoDecimalPlaces(
+        mine
+          .filter((p) => p.paymentMode === m)
+          .reduce((s, p) => s + cashOf(p), 0),
+      );
+    return {
+      gross: share(fig.gross),
+      discount: share(fig.discount),
+      net: share(fig.net),
+      paid: roundToTwoDecimalPlaces(myPaid),
+      due: share(fig.due),
+      tds: share(fig.tds),
+      cash: mode(PaymentMode.CASH),
+      upi: mode(PaymentMode.UPI),
+      bankTransfer: mode(PaymentMode.BANK_TRANSFER),
+      debitCard: mode(PaymentMode.CARD),
+      creditCard: mode(PaymentMode.CREDIT),
+      refundAmount: share(fig.refundAmount),
+      cancelAmount: share(fig.cancelAmount),
+    };
+  }
+
+  /**
    * The single scoped dataset for a report + dimension + filters — the source
    * both the summary/cards and the detailed records consume (newest-first). A
-   * `collection` report additionally scopes to orders with a collected payment;
-   * an `outstanding` report keeps only orders whose due balance is > 0; a
+   * `collection` report additionally scopes to orders with a collected payment
+   * (its payment-mode and date filters select RECEIPTS, by their own mode and
+   * payment date — the returned `receipts` narrows every figure the same way);
+   * an `outstanding` report keeps only live orders whose due balance is > 0 (a
+   * cancelled order owes nothing); a
    * `refund` report keeps only orders with a REFUND ledger entry; a `cancel`
-   * report keeps only CANCELLED orders.
+   * report keeps only CANCELLED orders. With an `actor` (Registration ›
+   * Reports) it further keeps only the orders that person is responsible for —
+   * see {@link ReportActorScope}.
    */
   private async loadBillingOrders(
     tenantId: string,
@@ -5806,9 +6703,18 @@ export class OrderService {
     dimension: BillingDimension,
     query: ListOrdersDto,
     report: BillingReport,
-  ): Promise<BillingOrder[]> {
+    actor?: ReportActorScope,
+  ): Promise<{ orders: BillingOrder[]; receipts?: ReceiptFilter }> {
+    const receipts = await this.receiptFilterOf(tenantId, report, query, actor);
     const { where } = await this.buildOrderWhere(
-      query,
+      report === 'collection'
+        ? {
+            ...query,
+            paymentMode: undefined,
+            dateFrom: undefined,
+            dateTo: undefined,
+          }
+        : query,
       tenantId,
       activeBranchId,
       // Classification (dept/cat/subcat) filters are relaxed to a coarse "has a
@@ -5819,21 +6725,9 @@ export class OrderService {
     );
     let scoped = this.applyDimensionScope(where, dimension);
     if (report === 'collection') {
-      // Realization view: only orders that actually collected money.
-      scoped = {
-        AND: [
-          scoped,
-          {
-            payments: {
-              some: {
-                deletedAt: null,
-                entryType: PaymentEntryType.PAYMENT,
-                paidAmount: { gt: 0 },
-              },
-            },
-          },
-        ],
-      };
+      // Realization view: only orders that actually collected money (in the
+      // filtered mode / period).
+      scoped = { AND: [scoped, this.receiptWhere(receipts)] };
     }
     if (report === 'refund') {
       // Refund view: only orders with a refund ledger entry.
@@ -5851,9 +6745,34 @@ export class OrderService {
         ],
       };
     }
+    if (report === 'outstanding') {
+      // A cancelled APPOINTMENT keeps the order status APPOINTMENT (the Appointments
+      // screen cancels only the appointment), so it is left out by its appointment status.
+      scoped = {
+        AND: [
+          scoped,
+          { NOT: { appointment: { is: { status: 'CANCELLED' } } } },
+        ],
+      };
+      // Outstanding view: a cancelled order owes nothing (as in patient dues). The order amount is not zeroed when it is
+      // cancelled, so its old balance would still read as due, and a cancellation charge only ever comes out of money
+      // already paid, so there is no unpaid charge to chase. Left out whatever `statuses` the caller sends (the Finance
+      // screen used to ask for CANCELLED on purpose). Also what the dashboard Outstandings figure already does.
+      scoped = {
+        AND: [scoped, { status: { not: OrderStatus.CANCELLED } }],
+      };
+    }
     if (report === 'cancel') {
       // Cancel view: only cancelled orders (enforced regardless of `statuses`).
       scoped = { AND: [scoped, { status: OrderStatus.CANCELLED }] };
+    }
+    if (actor) {
+      // Registration › Reports: only the caller's own records. Exact for
+      // creator / canceller; a pre-filter for refunder / collector, finished
+      // in-app below (both depend on the ledger, which a `where` can't rank).
+      scoped = {
+        AND: [scoped, this.reportActorWhere(report, actor.personId)],
+      };
     }
     // `id` breaks `createdAt` ties: every records page re-runs this query and
     // slices it in memory, so the order must be identical across requests or a
@@ -5893,6 +6812,20 @@ export class OrderService {
       // reconcile off this single dataset.
       orders = orders.filter(
         (o) => this.orderLevelFigures(o, 'collection').paid > 0,
+      );
+      // Exact receipt match: at least one receipt by this collector, in this mode
+      // and period (the order's other receipts are dropped per row / share).
+      if (receipts) {
+        orders = orders.filter(
+          (o) => this.collectionPayments(o, receipts).length > 0,
+        );
+      }
+    }
+    if (actor && report === 'refund') {
+      // Exact actor match for a ledger-derived actor: the refunder the Refund
+      // report shows.
+      orders = orders.filter(
+        (o) => this.reportActorId('refund', o) === actor.personId,
       );
     }
     // A master-classification fallback is needed when the active dimension is a
@@ -5941,7 +6874,7 @@ export class OrderService {
         ),
       );
     }
-    return orders;
+    return { orders, receipts };
   }
 
   /**
@@ -6021,7 +6954,7 @@ export class OrderService {
       where: {
         tenantId,
         deletedAt: null,
-        status: { in: CANCEL_BLOCKING_REPORT_STATUSES },
+        ...CANCEL_BLOCKING_REPORT_WHERE,
         orderItem: { orderId: { in: orderIds } },
       },
       select: { orderItem: { select: { orderId: true } } },
@@ -6030,6 +6963,141 @@ export class OrderService {
       reasons.set(r.orderItem.orderId, 'RESULT_DONE');
     }
     return reasons;
+  }
+
+  /**
+   * What decides whether an order line may still be removed: the effective status of every
+   * live report on it and the status of every live sample carrying it (a panel line: every
+   * member's). A live provisional copy counts even if Edit Report sent the working copy back
+   * to Saved. One loader for the edit-form lock list and both update guards, so they never
+   * disagree.
+   * @param client the Prisma client or the open transaction
+   * @param tenantId tenant scope
+   * @param itemIds the order item ids to look at
+   */
+  private async loadRemovalFacts(
+    client: Pick<Prisma.TransactionClient, 'labReport' | 'orderSampleTest'>,
+    tenantId: string,
+    itemIds: string[],
+  ): Promise<
+    Map<
+      string,
+      { reportStatuses: LabReportStatus[]; sampleStatuses: SampleStatus[] }
+    >
+  > {
+    const [reports, links] = await Promise.all([
+      client.labReport.findMany({
+        where: { orderItemId: { in: itemIds }, tenantId, deletedAt: null },
+        select: {
+          orderItemId: true,
+          status: true,
+          lastReleasedVersionId: true,
+        },
+      }),
+      client.orderSampleTest.findMany({
+        where: {
+          orderItemId: { in: itemIds },
+          tenantId,
+          deletedAt: null,
+          sample: { deletedAt: null },
+        },
+        select: { orderItemId: true, sample: { select: { status: true } } },
+      }),
+    ]);
+    const facts = new Map<
+      string,
+      { reportStatuses: LabReportStatus[]; sampleStatuses: SampleStatus[] }
+    >();
+    const slot = (id: string) => {
+      let f = facts.get(id);
+      if (!f) {
+        f = { reportStatuses: [], sampleStatuses: [] };
+        facts.set(id, f);
+      }
+      return f;
+    };
+    for (const r of reports) {
+      // A released Provisional version still out blocks the removal even when Edit Report
+      // sent the working copy back to Saved (CR-04, decision B6-a).
+      slot(r.orderItemId).reportStatuses.push(effectiveReportStatus(r));
+    }
+    for (const l of links)
+      slot(l.orderItemId).sampleStatuses.push(l.sample.status);
+    return facts;
+  }
+
+  /**
+   * The order lines that can no longer be removed on Update Order. Same rule as the Delete
+   * choice in Sync price (`deleteEligibility`): refused once the lab has started on the line,
+   * that is an accepted sample, or any live report (even a Saved or Validation Pending one),
+   * and always once a report is approved or published. A test not collected, or collected but
+   * not yet accepted, can still be removed. Exposed on the get-one response so the edit form
+   * can lock the remove button instead of failing on submit.
+   * @param tenantId tenant scope
+   * @param orderItemIds live order item ids of the order
+   * @returns the ids of the lines whose removal the server would refuse
+   */
+  private async removeBlockedItemIds(
+    tenantId: string,
+    orderItemIds: string[],
+  ): Promise<string[]> {
+    if (orderItemIds.length === 0) return [];
+    const facts = await this.loadRemovalFacts(
+      this.prisma,
+      tenantId,
+      orderItemIds,
+    );
+    return orderItemIds.filter(
+      (itemId) =>
+        !deleteEligibility(
+          facts.get(itemId) ?? { reportStatuses: [], sampleStatuses: [] },
+        ).canDelete,
+    );
+  }
+
+  /**
+   * Guard for Update Order: throw if any of the lines being removed has lab work behind it
+   * (see `removeBlockedItemIds` for the rule). Called twice by `update`: first without a lock
+   * (fail fast), then inside the transaction after the lines' reports are locked `FOR UPDATE`.
+   * @param client the Prisma client or the open transaction
+   * @param tenantId tenant scope
+   * @param removeIds the order item ids the update removes
+   * @throws TestNotDeletableAfterReportException (422) the first removed line that is locked
+   */
+  private async assertRemovedItemsDeletable(
+    client: Pick<
+      Prisma.TransactionClient,
+      'labReport' | 'orderItem' | 'orderSampleTest'
+    >,
+    tenantId: string,
+    removeIds: string[],
+  ): Promise<void> {
+    const facts = await this.loadRemovalFacts(client, tenantId, removeIds);
+    for (const removedId of removeIds) {
+      const verdict = deleteEligibility(
+        facts.get(removedId) ?? { reportStatuses: [], sampleStatuses: [] },
+      );
+      if (!verdict.canDelete) {
+        const li = await client.orderItem.findFirst({
+          where: { id: removedId, tenantId },
+          select: {
+            branchLabTest: { select: { testName: true } },
+            branchLabPanel: { select: { panelName: true } },
+            direct: true,
+          },
+        });
+        const name =
+          li?.branchLabTest?.testName ??
+          li?.branchLabPanel?.panelName ??
+          li?.direct ??
+          null;
+        throw new TestNotDeletableAfterReportException(
+          removedId,
+          name,
+          verdict.reason,
+        );
+      }
+    }
   }
 
   /**
@@ -6043,10 +7111,10 @@ export class OrderService {
    * @param action which operation is being attempted (drives the message)
    * @throws OrderAlreadyInvoicedException (409) when an active invoice link exists
    */
-  private async assertNotInvoiced(
+  async assertNotInvoiced(
     tenantId: string,
     orderId: string,
-    action: 'update' | 'cancel',
+    action: 'update' | 'cancel' | 'refund',
   ): Promise<void> {
     const invoiced = await this.prisma.invoiceSourceOrder.findFirst({
       where: {
@@ -6080,6 +7148,8 @@ export class OrderService {
    * @param activeBranchId active branch (from the JWT profile)
    * @param dimension the active Billing tab
    * @param query filters + pagination
+   * @param actor Registration › Reports only: keep just this person's records
+   *   (on Collection, just the receipts they collected) — see {@link ReportActorScope}
    */
   async billingRecords(
     tenantId: string,
@@ -6087,18 +7157,20 @@ export class OrderService {
     report: BillingReport,
     dimension: BillingDimension,
     query: ListOrdersDto,
+    actor?: ReportActorScope,
   ): Promise<PaginatedResult<BillingRecordRow>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     // Tenant timezone drives the report's "Date & Time" column so a stored
     // UTC/midnight value renders as the correct branch-local wall clock.
     const { timezone } = await this.tenantService.getLocale(tenantId);
-    const orders = await this.loadBillingOrders(
+    const { orders, receipts } = await this.loadBillingOrders(
       tenantId,
       activeBranchId,
       dimension,
       query,
       report,
+      actor,
     );
 
     if (this.isItemDimension(dimension)) {
@@ -6111,7 +7183,7 @@ export class OrderService {
         : undefined;
       const rows: BillingRecordRow[] = [];
       for (const o of orders) {
-        const allocated = this.allocateOrderLines(o, report, classMap);
+        const allocated = this.reportLines(o, report, classMap, receipts);
         for (let k = 0; k < allocated.length; k++) {
           const l = allocated[k]!;
           if (!this.lineMatchesDimension(l, dimension)) continue;
@@ -6145,16 +7217,9 @@ export class OrderService {
     // COLLECTED PAYMENT: each physical receipt is an independently selectable /
     // settleable record. Every other report stays one row per order.
     if (report === 'collection') {
-      const physicalModes = new Set<PaymentMode>([
-        PaymentMode.CASH,
-        PaymentMode.UPI,
-        PaymentMode.BANK_TRANSFER,
-        PaymentMode.CARD,
-        PaymentMode.CREDIT,
-      ]);
       // Flatten matched orders → their qualifying payment rows (PAYMENT entry,
       // physical mode, positive amount — WALLET/REFUND excluded, matching the
-      // Collection `paid` definition).
+      // Collection `paid` definition), narrowed to the filtered receipts.
       const payRows: {
         order: BillingOrder;
         payment: BillingOrder['payments'][number];
@@ -6163,10 +7228,13 @@ export class OrderService {
       }[] = [];
       for (const o of orders) {
         const fig = this.orderLevelFigures(o, 'collection');
-        for (const p of o.payments) {
-          if (p.entryType !== PaymentEntryType.PAYMENT) continue;
-          if (!physicalModes.has(p.paymentMode)) continue;
-          if (toNum(p.paidAmount) <= 0) continue;
+        for (const p of this.collectionPayments(o, receipts)) {
+          // The TDS part of a share written from an invoice receipt is not cash: a share that is only TDS is not a
+          // collected receipt, so it is not listed.
+          const cash =
+            toNum(p.paidAmount) -
+            (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
+          if (cash <= 0) continue;
           payRows.push({ order: o, payment: p, orderPaid: fig.paid, fig });
         }
       }
@@ -6178,19 +7246,23 @@ export class OrderService {
         pageRows.map((r) => r.payment.id),
       );
       const data = pageRows.map(({ order: o, payment: p, orderPaid, fig }) => {
-        // Prorate order figures by this payment's share of the order's collected.
-        const paidAmount = toNum(p.paidAmount);
+        // Prorate order figures by this payment's share of the order's collected
+        // (cash only: the TDS part of an invoice-written share was not received).
+        const paidAmount =
+          toNum(p.paidAmount) -
+          (p.invoicePaymentId ? toNum(p.tdsDeduction) : 0);
         const factor = orderPaid > 0 ? paidAmount / orderPaid : 0;
         const settlementSettled = reserved.get(p.id) ?? 0;
         const modeAmt = (m: PaymentMode) =>
           p.paymentMode === m ? paidAmount : 0;
         return {
           ...o,
-          grossAmount: Math.round(fig.gross * factor),
-          discountAmount: Math.round(fig.discount * factor),
-          netAmount: Math.round(fig.net * factor),
-          tdsAmount: Math.round(fig.tds * factor),
-          dueAmount: Math.round(fig.due * factor),
+          // To the paisa, like the cards, so the rows add up to them.
+          grossAmount: roundToTwoDecimalPlaces(fig.gross * factor),
+          discountAmount: roundToTwoDecimalPlaces(fig.discount * factor),
+          netAmount: roundToTwoDecimalPlaces(fig.net * factor),
+          tdsAmount: roundToTwoDecimalPlaces(fig.tds * factor),
+          dueAmount: roundToTwoDecimalPlaces(fig.due * factor),
           paidAmount,
           cash: modeAmt(PaymentMode.CASH),
           upi: modeAmt(PaymentMode.UPI),
@@ -6207,6 +7279,7 @@ export class OrderService {
           paymentMode: p.paymentMode,
           paymentReference: p.reference,
           paymentDate: p.paymentDate ?? p.createdAt,
+          paymentRecordedAt: p.createdAt,
           paymentCollectedById: p.collectedBy ?? null,
         };
       });
@@ -6275,23 +7348,9 @@ export class OrderService {
     rows: BillingRecordRow[],
     timezone: string | null,
   ): Promise<void> {
-    const actorIdOf = (r: BillingRecordRow): string | null => {
-      if (report === 'collection') {
-        return r.paymentCollectedById ?? r.createdBy ?? null;
-      }
-      if (report === 'refund') {
-        // The actor of the latest refund ledger entry that captured one, else
-        // the order's last editor (the refund was applied via update/cancel).
-        const refunder = [...r.payments]
-          .reverse()
-          .find(
-            (p) => p.entryType === PaymentEntryType.REFUND && p.collectedBy,
-          );
-        return refunder?.collectedBy ?? r.updatedBy ?? null;
-      }
-      if (report === 'cancel') return r.updatedBy ?? null;
-      return r.createdBy ?? null; // billing, outstanding
-    };
+    // The same rule the Registration › Reports actor filter uses.
+    const actorIdOf = (r: BillingRecordRow): string | null =>
+      this.reportActorId(report, r);
 
     // One batched lookup covers BOTH the report's responsible actor AND every
     // row's order creator (`createdBy`), so "Order Created By" is resolved for
@@ -6327,7 +7386,9 @@ export class OrderService {
               {
                 orderDate: r.paymentDate ?? r.createdAt,
                 orderTime: null,
-                createdAt: r.createdAt,
+                // The payment's own instant, not the order's (item-level rows
+                // carry no single payment and keep the order's).
+                createdAt: r.paymentRecordedAt ?? r.createdAt,
               },
               timezone,
             ).local
@@ -6357,6 +7418,8 @@ export class OrderService {
    * @param activeBranchId active branch (from the JWT profile)
    * @param dimension the active Billing tab (defaults to `all`)
    * @param query the Billing filter set (same DTO as the list)
+   * @param actor Registration › Reports only: total just this person's records
+   *   (on Collection, just their share of each order) — see {@link ReportActorScope}
    * @returns gross/discount/net/paid/due/tds totals (minor units)
    */
   async billingSummary(
@@ -6365,13 +7428,15 @@ export class OrderService {
     report: BillingReport,
     dimension: BillingDimension,
     query: ListOrdersDto,
+    actor?: ReportActorScope,
   ): Promise<BillingSummary> {
-    const orders = await this.loadBillingOrders(
+    const { orders, receipts } = await this.loadBillingOrders(
       tenantId,
       activeBranchId,
       dimension,
       query,
       report,
+      actor,
     );
     const classMap = this.needsClassificationFallback(dimension)
       ? await this.buildClassificationFallback(orders)
@@ -6380,7 +7445,7 @@ export class OrderService {
     for (const o of orders) {
       this.addFigures(
         summary,
-        this.dimensionFiguresForOrder(o, dimension, report, classMap),
+        this.dimensionFiguresForOrder(o, dimension, report, classMap, receipts),
       );
     }
     return summary;
@@ -6395,6 +7460,9 @@ export class OrderService {
    * @param tenantId tenant scope (from JWT)
    * @param activeBranchId active branch (from the JWT profile)
    * @param query the Billing filter set (same DTO as the list)
+   * @param actor Registration › Reports only: a single row for this person,
+   *   totalled exactly like {@link billingSummary} with the same actor (so the
+   *   row equals the cards), or none when they have no records
    * @returns one aggregate row per creating user
    */
   async billingSummaryByUser(
@@ -6402,15 +7470,36 @@ export class OrderService {
     activeBranchId: string | null,
     report: BillingReport,
     query: ListOrdersDto,
+    actor?: ReportActorScope,
   ): Promise<BillingSummaryByUserRow[]> {
     // User-wise = the whole scoped dataset (no dimension scope) grouped by creator.
-    const orders = await this.loadBillingOrders(
+    const { orders, receipts } = await this.loadBillingOrders(
       tenantId,
       activeBranchId,
       'userwise',
       query,
       report,
+      actor,
     );
+
+    if (actor) {
+      // Every order here is the caller's (by the report's own actor rule), so
+      // the panel is one row: the caller, with the same totals as the cards.
+      if (orders.length === 0) return [];
+      const totals = this.zeroFigures();
+      for (const o of orders) {
+        this.addFigures(totals, this.reportFigures(o, report, receipts));
+      }
+      const names = await this.resolveActorNames([actor.personId]);
+      return [
+        {
+          userId: actor.personId,
+          userName: names.get(actor.personId) ?? 'Unknown',
+          orderCount: orders.length,
+          ...totals,
+        },
+      ];
+    }
 
     type Acc = Omit<BillingSummaryByUserRow, 'userId' | 'userName'>;
     const byUser = new Map<string, Acc>();
@@ -6426,7 +7515,7 @@ export class OrderService {
     for (const o of orders) {
       const acc = ensure(o.createdBy ?? '');
       acc.orderCount += 1;
-      this.addFigures(acc, this.orderLevelFigures(o, report));
+      this.addFigures(acc, this.reportFigures(o, report, receipts));
     }
 
     const names = await this.resolveActorNames([...byUser.keys()]);
@@ -6435,6 +7524,39 @@ export class OrderService {
       userName: userId ? (names.get(userId) ?? userId) : 'Unknown',
       ...acc,
     }));
+  }
+
+  /**
+   * The scope every Registration › Reports route enforces for the caller: their
+   * own records (by person) at their active branch. Shown read-only in the
+   * page's User and Branch fields.
+   * @param tenantId tenant scope (from JWT)
+   * @param personId the caller (from JWT)
+   * @param branchId the caller's active branch (from the JWT profile)
+   */
+  async registrationReportScope(
+    tenantId: string,
+    personId: string,
+    branchId: string,
+  ): Promise<{
+    userId: string;
+    userName: string | null;
+    branchId: string;
+    branchName: string | null;
+  }> {
+    const [names, branch] = await Promise.all([
+      this.resolveActorNames([personId]),
+      this.prisma.branch.findFirst({
+        where: { id: branchId, tenantId, deletedAt: null },
+        select: { name: true },
+      }),
+    ]);
+    return {
+      userId: personId,
+      userName: names.get(personId) ?? null,
+      branchId,
+      branchName: branch?.name ?? null,
+    };
   }
 
   /**
@@ -6467,7 +7589,7 @@ export class OrderService {
   ): Promise<BillingGroupRow[]> {
     // Same scoped dataset as billingSummary(groupBy) — so grouped rows sum back
     // to the cards for that tab.
-    const orders = await this.loadBillingOrders(
+    const { orders, receipts } = await this.loadBillingOrders(
       tenantId,
       activeBranchId,
       groupBy,
@@ -6509,6 +7631,7 @@ export class OrderService {
         orders,
         groupBy,
         report,
+        receipts,
       );
     }
 
@@ -6520,7 +7643,7 @@ export class OrderService {
         ? await this.buildClassificationFallback(orders)
         : undefined;
       for (const o of orders) {
-        for (const l of this.allocateOrderLines(o, report, classMap)) {
+        for (const l of this.reportLines(o, report, classMap, receipts)) {
           const id = this.lineGroupId(l, groupBy);
           if (!id) continue;
           // Classification names are resolved by id below; test/panel names are
@@ -6570,7 +7693,7 @@ export class OrderService {
         if (!id) continue;
         const row = ensure(id, name || id);
         row.orders.add(o.id);
-        add(row, this.orderLevelFigures(o, report));
+        add(row, this.reportFigures(o, report, receipts));
       }
     }
 
@@ -6594,12 +7717,14 @@ export class OrderService {
    * @param orders the already dimension-scoped orders (from {@link loadBillingOrders})
    * @param groupBy `internal-referral` | `external-referral` | `outsource`
    * @param report billing | collection | outstanding (drives the money model)
+   * @param receipts Collection only: the receipts the view counts
    */
   private async billingSummaryGroupedByReferralTransfer(
     tenantId: string,
     orders: BillingOrder[],
     groupBy: 'internal-referral' | 'external-referral' | 'outsource',
     report: BillingReport,
+    receipts?: ReceiptFilter,
   ): Promise<BillingGroupRow[]> {
     const kind =
       groupBy === 'internal-referral'
@@ -6701,13 +7826,50 @@ export class OrderService {
         byGroup.set(dest.id, row);
       }
       row.orders.add(o.id);
-      this.addFigures(row, this.orderLevelFigures(o, report));
+      this.addFigures(row, this.reportFigures(o, report, receipts));
     }
 
     return [...byGroup.values()].map(({ orders, ...r }) => ({
       ...r,
       orderCount: orders.size,
     }));
+  }
+
+  /**
+   * Refuse a change of a referral field (panel, referred-by doctor, internal or external
+   * referral) while a settlement made for THAT field's party holds a payment of the order.
+   * The payout goes to the party saved on the settlement, so the order must keep naming it;
+   * a settlement for another party type does not lock the field. A field the patch does not
+   * mention, or saves with the value the order already has, is not a change.
+   * @param client the Prisma client, or the open transaction when called inside one
+   * @param tenantId tenant scope
+   * @param id the order
+   * @param dto the incoming patch
+   * @param current the order as stored
+   * @throws OrderReferralSettlementLockedException (409) the first locked field
+   */
+  private async assertReferralChangesNotSettled(
+    client: Pick<Prisma.TransactionClient, 'settlementSourcePayment'>,
+    tenantId: string,
+    id: string,
+    dto: UpdateOrderDto,
+    current: Record<ReferralField, string | null>,
+  ): Promise<void> {
+    for (const field of changedReferralFields(dto, current)) {
+      const holding = await settlementsHoldingOrderPayments(
+        client,
+        tenantId,
+        id,
+        SETTLEMENT_PARTY_OF_FIELD[field],
+      );
+      if (holding.length > 0) {
+        throw new OrderReferralSettlementLockedException(
+          id,
+          REFERRAL_FIELD_LABEL[field],
+          holding,
+        );
+      }
+    }
   }
 
   /**
@@ -6726,13 +7888,14 @@ export class OrderService {
    * @throws OrderNotFoundException / reference 422s
    * @throws OrderAlreadyCancelledException (409) if the order is cancelled
    * @throws OrderAlreadyInvoicedException (409) if an invoice exists for the order
-   * @throws TestNotDeletableAfterReportException (422) removing a test whose report is filled/generated
+   * @throws TestNotDeletableAfterReportException (422) removing a test the lab has already started on (accepted sample or live report)
    */
   async update(
     id: string,
     tenantId: string,
     personId: string | null,
     dto: UpdateOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     const current = await this.findById(id, tenantId);
     // A cancelled order is terminal — reject any update. Updating one would revive
@@ -6771,7 +7934,7 @@ export class OrderService {
         dto.orderDate ?? current.orderDate,
       );
     }
-    await this.assertReferrals(tenantId, dto);
+    await this.assertReferrals(tenantId, dto, current.ptCategoryId ?? null);
     if (dto.diagnostics) {
       await this.assertDiagnostics(tenantId, dto.diagnostics);
     }
@@ -6782,6 +7945,21 @@ export class OrderService {
       await this.assertRadiology(tenantId, dto.radiology);
     }
     this.assertAppointmentSection(dto.status, dto);
+
+    // A payment already reserved in a settlement belongs to the party the settlement was
+    // made for (panel, referred-by doctor, internal or external referral). Changing the
+    // matching referral field would leave that payout pointing at a party the order no
+    // longer names. Only the field of the SAME party type is locked: a doctor settlement
+    // does not stop a panel change. Reject the settlement first.
+    // Fast refusal before any other work. Repeated inside the write transaction below, under
+    // the order lock, because a settlement created at the same moment is not visible here.
+    await this.assertReferralChangesNotSettled(
+      this.prisma,
+      tenantId,
+      id,
+      dto,
+      current,
+    );
 
     const now = new Date();
     // Existing order: branch (sections/items inherit it), current status, any
@@ -6828,6 +8006,13 @@ export class OrderService {
         ? dto.referralPanelId
         : (existing?.referralPanelId ?? null);
     const isB2bOrder = Boolean(effectiveReferralPanelId);
+
+    // Taking the panel OFF an order: from here on the branch's payment rules apply to it (a
+    // panel order is exempt). On a PLACED order that is the one re-save where the "Clear
+    // Previous Dues" amount is booked, exactly once, like the moment an order is first placed.
+    const panelRemoved = Boolean(
+      existing?.referralPanelId && !effectiveReferralPanelId,
+    );
 
     // A Check-In (Appointments → Create Order → Confirm) commits the appointment
     // into the active, billable workflow even though the order keeps
@@ -7023,6 +8208,20 @@ export class OrderService {
     if (dto.payments !== undefined) {
       assertQuoteTakesNoNewMoney(effectiveStatus, payPaid, storedPaidTotal);
     }
+    // NEW money on an order billed to a Credit panel is refused (the panel pays through its invoice). Money already on
+    // the order is untouched: a re-sent unchanged ledger, or a walk-in order with a payment being moved onto the panel,
+    // adds nothing (`payPaid - storedPaidTotal` is 0) and is allowed.
+    if (
+      dto.payments !== undefined &&
+      roundToTwoDecimalPlaces(payPaid - storedPaidTotal) > 0 &&
+      (effectiveStatus === OrderStatus.ORDER || isActiveOrder)
+    ) {
+      await this.assertNoCreditPanelPayment(
+        tenantId,
+        effectiveReferralPanelId,
+        id,
+      );
+    }
     // Generate Bill = No (either set by this patch or already stored): the order
     // may not carry a positive paid amount. Only bites when the ledger is part of
     // this patch — a non-payment edit leaves the stored totals untouched.
@@ -7199,10 +8398,15 @@ export class OrderService {
       // partially-paid appointment; its mutually-exclusive counterpart (or
       // neither flag) permits it. Enforced ONLY on the Check-In action
       // (`dto.checkIn`) — plain appointment creation is never blocked by payment
-      // (see create()). Enforced for B2B orders too. Uses the effective ledger
-      // (incoming rows, else the stored ones) so the status reflects reality.
+      // (see create()). NOT enforced for a panel order (`isB2bOrder`, the panel of the
+      // request or, if it sends none, the stored one): a panel pays through its own
+      // terms (a Credit panel by invoice, and it can take no counter payment at all),
+      // like the previous-dues and partial-billing rules below. A walk-in appointment
+      // still has to be fully paid. Uses the effective ledger (incoming rows, else the
+      // stored ones) so the status reflects reality.
       if (
         dto.checkIn === true &&
+        !isB2bOrder &&
         settings.Appointment_AllowCheckInForPaidAppointmentsOnly
       ) {
         const net = roundToTwoDecimalPlaces(
@@ -7281,45 +8485,92 @@ export class OrderService {
         dto.items as IncomingOrderItem[],
       );
       if (itemDiff.removeIds.length > 0) {
-        const reports = await this.prisma.labReport.findMany({
-          where: {
-            orderItemId: { in: itemDiff.removeIds },
-            tenantId,
-            deletedAt: null,
-          },
-          select: { orderItemId: true, status: true },
-        });
-        const byItem = new Map<string, LabReportStatus[]>();
-        for (const r of reports) {
-          const list = byItem.get(r.orderItemId) ?? [];
-          list.push(r.status);
-          byItem.set(r.orderItemId, list);
-        }
-        for (const removedId of itemDiff.removeIds) {
-          if (!isTestDeletable(byItem.get(removedId) ?? [])) {
-            const li = await this.prisma.orderItem.findFirst({
-              where: { id: removedId, tenantId },
-              select: {
-                branchLabTest: { select: { testName: true } },
-                branchLabPanel: { select: { panelName: true } },
-                direct: true,
-              },
-            });
-            const name =
-              li?.branchLabTest?.testName ??
-              li?.branchLabPanel?.panelName ??
-              li?.direct ??
-              null;
-            throw new TestNotDeletableAfterReportException(removedId, name);
-          }
-        }
+        // Early, cheap check so a refused removal fails before any price loading. It reads
+        // without a lock, so the same check runs again inside the update transaction below,
+        // after the removed lines' reports are locked (a technician's Approve or Release can
+        // commit in the gap between the two).
+        await this.assertRemovedItemsDeletable(
+          this.prisma,
+          tenantId,
+          itemDiff.removeIds,
+        );
       }
     }
 
     // Tenant timezone for re-classifying the order date (see classifyOrderDate).
     const { timezone } = await this.tenantService.getLocale(tenantId);
 
+    // The referral (or Patient Category) decides which pricing lists the order follows. The form sends the
+    // lists it resolved; when a caller names a referral / category but sends NO lists, resolve them here, so
+    // the stored lists always match the referral that is written with them (they drive "Prices not synced").
+    // "Named", not "changed": two saves racing each other must not leave one save's panel with the other's
+    // lists. Resolved BEFORE the transaction: the resolver uses its own connection (RLS-blind inside).
+    const referralContextChanged =
+      dto.referralPanelId !== undefined ||
+      dto.referredByDoctorId !== undefined ||
+      dto.internalReferralId !== undefined ||
+      dto.externalReferralId !== undefined ||
+      dto.ptCategoryId !== undefined;
+    const resolvedLists =
+      this.referralLists &&
+      branchId &&
+      referralContextChanged &&
+      dto.branchLabTestListId === undefined &&
+      dto.branchLabPanelListId === undefined
+        ? await this.referralLists.resolve(tenantId, branchId, {
+            referralPanelId: effectiveReferralPanelId ?? undefined,
+            referredByDoctorId:
+              (dto.referredByDoctorId !== undefined
+                ? dto.referredByDoctorId
+                : current.referredByDoctorId) ?? undefined,
+            internalReferralId:
+              (dto.internalReferralId !== undefined
+                ? dto.internalReferralId
+                : current.internalReferralId) ?? undefined,
+            externalReferralId:
+              (dto.externalReferralId !== undefined
+                ? dto.externalReferralId
+                : current.externalReferralId) ?? undefined,
+            ptCategoryId:
+              (dto.ptCategoryId !== undefined
+                ? dto.ptCategoryId
+                : current.ptCategoryId) ?? undefined,
+          })
+        : null;
+
     await this.prisma.withTenant(tenantId, async (tx) => {
+      // Re-check the removal rule under a row lock: lock the removed lines' reports (the same
+      // lock a technician's Approve / Release / Validate takes), then read their status. A
+      // lab write that is mid-commit makes this wait and then see its result; one that starts
+      // after is refused by the lab side because the line is removed (assertReportWritable).
+      if (itemDiff && itemDiff.removeIds.length > 0) {
+        await tx.$queryRaw`SELECT lr.id FROM lab_reports lr WHERE lr.order_item_id IN (${Prisma.join(itemDiff.removeIds)}) AND lr.tenant_id = ${tenantId} AND lr.deleted_at IS NULL FOR UPDATE OF lr`;
+        await this.assertRemovedItemsDeletable(
+          tx,
+          tenantId,
+          itemDiff.removeIds,
+        );
+      }
+      // Order Audit Trail: lock the order row now (the order update below takes the
+      // same lock a moment later anyway), so two saves of one order run one after the
+      // other and each diff starts from what the previous save committed.
+      const auditBefore = this.orderAuditTrail
+        ? await this.lockedAuditSnapshot(tx, tenantId, id)
+        : null;
+      // Settlement lock, authoritative copy: take the order row lock (a no-op when the audit
+      // snapshot above already holds it) and look again. Creating a settlement links its
+      // payments to this order row, which waits on this lock; so a settlement that was
+      // being created while the early check ran has committed by now and is seen here.
+      if (changedReferralFields(dto, current).length > 0) {
+        await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${tenantId} FOR UPDATE`;
+        await this.assertReferralChangesNotSettled(
+          tx,
+          tenantId,
+          id,
+          dto,
+          current,
+        );
+      }
       // Collects the ids of newly-created order items so the sample reconciler
       // knows which items to add samples for when the order is already accessioned.
       const addedItemIds: string[] = [];
@@ -7426,8 +8677,15 @@ export class OrderService {
           b2bClient: dto.b2bClient,
           internalReferralId: dto.internalReferralId,
           externalReferralId: dto.externalReferralId,
-          branchLabTestListId: dto.branchLabTestListId,
-          branchLabPanelListId: dto.branchLabPanelListId,
+          branchLabTestListId:
+            dto.branchLabTestListId ??
+            resolvedLists?.branchLabTestListId ??
+            undefined,
+          branchLabPanelListId:
+            dto.branchLabPanelListId ??
+            resolvedLists?.branchLabPanelListId ??
+            undefined,
+          ptCategoryId: dto.ptCategoryId,
         },
       });
 
@@ -7538,6 +8796,7 @@ export class OrderService {
         }
       }
 
+      await this.moveScheduledSectionsInTx(tx, tenantId, id, dto);
       if (dto.diagnostics) {
         const data = this.diagnosticsData(
           dto.diagnostics,
@@ -7898,14 +9157,16 @@ export class OrderService {
         id,
       );
 
-      // Cross-order settlement — applied only on the TRANSITION into the active
-      // workflow: a draft finalized to ORDER, or an appointment checked in
-      // (`dto.checkIn`, sent once on Confirm). Never on re-saving an already-active
-      // order, so the cleared amount is settled exactly once.
+      // Cross-order settlement — applied only on a TRANSITION, so the cleared amount is
+      // settled exactly once: a draft finalized to ORDER, an appointment checked in
+      // (`dto.checkIn`, sent once on Confirm), or the panel taken off a placed order (the
+      // moment the branch's previous-dues rule starts to apply to it, and demands the
+      // amount). Never on any other re-save of an already-active order.
       if (
         ((existing?.status !== OrderStatus.ORDER &&
           effectiveStatus === OrderStatus.ORDER) ||
-          dto.checkIn === true) &&
+          dto.checkIn === true ||
+          (panelRemoved && isActiveOrder)) &&
         branchId &&
         existing?.patientId &&
         effectiveBillGenerated &&
@@ -7923,6 +9184,18 @@ export class OrderService {
           personId,
           branchId,
         );
+      }
+
+      // Order Audit Trail: one row for this save, old → new for every tracked field
+      // and every added / removed / edited line (written with the save, atomically).
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId, branchId },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_UPDATED',
+        });
       }
     });
 
@@ -8107,6 +9380,7 @@ export class OrderService {
     tenantId: string,
     actorId: string | null,
     dto: CancelOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     const existing = await this.findById(id, tenantId);
     if (existing.status === OrderStatus.CANCELLED) {
@@ -8199,6 +9473,12 @@ export class OrderService {
       // copy on an order that was cancelled a moment earlier). The lock order is
       // always order row, then its reports, so the two paths cannot deadlock.
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${tenantId} FOR UPDATE`;
+      // Order Audit Trail: the order as it is before the cancellation (row locked above).
+      const auditBefore = await this.orderAuditTrail?.snapshot(
+        tx,
+        tenantId,
+        id,
+      );
       // Lab rule next, with the order's reports locked, so nothing can be
       // validated between this check and the status flip below.
       await this.assertLabAllowsCancel(tx, tenantId, id);
@@ -8346,6 +9626,19 @@ export class OrderService {
           reservation.at,
         );
       }
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? {
+            personId: actorId,
+            branchId: existing.branchId,
+          },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_CANCELLED',
+          extraChanges: refundAuditChanges(dto.refund),
+        });
+      }
     });
     // Fire-and-forget: inform the patient the order was cancelled (mentioning the
     // refund when one was issued). Handled by ClinicalEventListener.
@@ -8383,7 +9676,7 @@ export class OrderService {
       where: {
         tenantId,
         deletedAt: null,
-        status: { in: CANCEL_BLOCKING_REPORT_STATUSES },
+        ...CANCEL_BLOCKING_REPORT_WHERE,
         orderItem: { orderId },
       },
       select: { id: true },
@@ -8392,12 +9685,55 @@ export class OrderService {
   }
 
   /**
+   * Whether the order's referral panel is a Credit (postpaid) panel - the panel's own
+   * client type is the source of truth, the same field Create Order uses to label the
+   * order. False for an order with no panel or a Cash / Prepaid panel.
+   * @param tenantId tenant scope
+   * @param referralPanelId the order's panel, or null
+   */
+  private async isCreditPanelOrder(
+    tenantId: string,
+    referralPanelId: string | null,
+  ): Promise<boolean> {
+    if (!referralPanelId) return false;
+    // A panel that was deleted after the order was made is still the order's panel, and a Credit panel stays a
+    // Credit panel for the order (the payment check and the refund rule must agree), so deleted rows are read too.
+    const panel = await this.prisma.referralPanel.findFirst({
+      where: { id: referralPanelId, tenantId },
+      select: { clientType: true },
+    });
+    return panel?.clientType === ReferralClientType.POSTPAID;
+  }
+
+  /**
+   * Refuse to take new money on an order billed to a Credit (postpaid) panel: the panel's payment is recorded on its
+   * invoice, not as an ordinary payment on the order. Called BEFORE any transaction starts (a lookup made inside
+   * `withTenant` on this service's own connection would see no rows under enforced row-level security).
+   * @param tenantId tenant scope
+   * @param referralPanelId the order's (effective) panel, or null/undefined for a walk-in
+   * @param orderId the order being paid, null for an order that does not exist yet (Create Order)
+   * @throws CreditPanelPaymentBlockedException when the panel is a Credit panel
+   */
+  private async assertNoCreditPanelPayment(
+    tenantId: string,
+    referralPanelId: string | null | undefined,
+    orderId: string | null,
+  ): Promise<void> {
+    if (await this.isCreditPanelOrder(tenantId, referralPanelId ?? null)) {
+      throw new CreditPanelPaymentBlockedException(orderId, 'order');
+    }
+  }
+
+  /**
    * Refund part of an order's paid amount **without** cancelling it (the standalone
    * "Refund Without Cancellation" action). Writes a REFUND ledger row and recomputes
    * `paymentStatus` off the new effective paid amount. Supports partial/multiple
    * refunds and also tops up refunds on an already-cancelled order. The refund plus
    * any `refundCharge` is capped at the order's current refundable balance
-   * (`paid − cancellationCharge − refunds already made`).
+   * (`paid − cancellationCharge − refunds already made`, beyond what the patient still
+   * owes). On a Credit panel's order the panel owes the amount, so the patient's whole
+   * payment is refundable (the user enters the amount, since the ledger does not record
+   * who paid); afterwards the panel's receivable is the full order amount again.
    * @param id order id
    * @param tenantId tenant scope
    * @param actorId acting person id (recorded as `updatedBy`), may be null
@@ -8412,8 +9748,12 @@ export class OrderService {
     tenantId: string,
     actorId: string | null,
     dto: RefundOrderDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<OrderWithRelations> {
     const existing = await this.findById(id, tenantId);
+    // An invoiced order's money is managed by the invoice: no refund until the invoice
+    // is cancelled.
+    await this.assertNotInvoiced(tenantId, id, 'refund');
     // Branch settings gate the flow. Null when the order has no branch → permissive.
     const settings = existing.branchId
       ? await this.registrationSettingsService.getForBranch(
@@ -8437,7 +9777,16 @@ export class OrderService {
           )
         : 0
       : (dto.refundCharge ?? 0);
+    const creditPanelPayer = await this.isCreditPanelOrder(
+      tenantId,
+      existing.referralPanelId,
+    );
     await this.prisma.withTenant(tenantId, async (tx) => {
+      // Order Audit Trail: lock the order row and take its state before the refund,
+      // so two refunds of one order are recorded one after the other.
+      const auditBefore = this.orderAuditTrail
+        ? await this.lockedAuditSnapshot(tx, tenantId, id)
+        : null;
       const agg = await tx.paymentDetails.aggregate({
         where: { orderId: id, tenantId, deletedAt: null },
         _sum: {
@@ -8467,7 +9816,13 @@ export class OrderService {
       // refundable (the documented refund top-up on a cancelled order) — using
       // the un-zeroed ledger net here made every such top-up throw
       // NothingToRefund.
-      const owed = existing.status === OrderStatus.CANCELLED ? 0 : netSum;
+      // On a Credit panel's order the panel owes the amount, not the patient: what the
+      // patient paid is refundable (see `patientOwedForRefund`).
+      const owed = patientOwedForRefund({
+        cancelled: existing.status === OrderStatus.CANCELLED,
+        creditPanelPayer,
+        net: netSum,
+      });
       const refundable = roundToTwoDecimalPlaces(
         Math.max(0, effectivePaidNow - owed),
       );
@@ -8539,6 +9894,19 @@ export class OrderService {
         },
       });
       await recomputeBillStatusInTx(tx, tenantId, id);
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? {
+            personId: actorId,
+            branchId: existing.branchId,
+          },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_REFUNDED',
+          extraChanges: refundAuditChanges(dto),
+        });
+      }
     });
     // Fire-and-forget: confirm the refund to the patient. Handled by ClinicalEventListener.
     void this.eventEmitter.emitAsync('order.refunded', {
@@ -8924,6 +10292,10 @@ export class OrderService {
     await Promise.all([
       this.assertBranchLabTests(tenantId, testIds),
       this.assertBranchLabPanels(tenantId, panelIds),
+      // A panel whose every member test is disabled has nothing to process and
+      // must be removed from the order (runs for every panel line, not only
+      // partial ones).
+      this.assertPanelsHaveEnabledMembers(tenantId, panelIds),
     ]);
     await Promise.all(
       items
@@ -8979,23 +10351,45 @@ export class OrderService {
       );
     }
 
-    // At least one member must remain on the order.
-    if (selected.length === 0) {
+    // Disabled members (BranchLabTest.isActive = false) are forcibly excluded
+    // from processing, so they are NOT part of the selectable universe — the gates
+    // below apply only to the ENABLED members. (Otherwise dropping a disabled
+    // member would wrongly count as a partial-billing removal on a mixed panel.)
+    const memberIds = members.map((m) => m.branchLabTestId);
+    const activeIds = new Set(
+      (
+        await this.prisma.branchLabTest.findMany({
+          where: {
+            id: { in: memberIds },
+            tenantId,
+            deletedAt: null,
+            isActive: true,
+          },
+          select: { id: true },
+        })
+      ).map((t) => t.id),
+    );
+    const enabled = members.filter((m) => activeIds.has(m.branchLabTestId));
+    const selectedEnabled = selected.filter((id) => activeIds.has(id));
+
+    // At least one ENABLED member must remain on the order. (An all-disabled
+    // panel is already rejected by assertPanelsHaveEnabledMembers.)
+    if (selectedEnabled.length === 0) {
       throw new InvalidPanelMemberSelectionException(
-        'at least one member test must be selected',
+        'at least one active member test must be selected',
         { panelId },
       );
     }
 
-    // Selecting every member is always allowed — no removal, no gating.
-    if (selected.length === members.length) {
+    // Selecting every enabled member is always allowed — no removal, no gating.
+    if (selectedEnabled.length === enabled.length) {
       return;
     }
 
-    // Partial selection: a strict subset. Validate the dropped members against
-    // the panel's partial-billing controls.
-    const selectedSet = new Set(selected);
-    const removed = members.filter((m) => !selectedSet.has(m.branchLabTestId));
+    // Partial selection: a strict subset of the enabled members. Validate the
+    // dropped members against the panel's partial-billing controls.
+    const selectedSet = new Set(selectedEnabled);
+    const removed = enabled.filter((m) => !selectedSet.has(m.branchLabTestId));
     if (!panel.isAllowPartialBilling) {
       throw new InvalidPanelMemberSelectionException(
         'this panel does not allow partial billing (all member tests must be selected)',
@@ -9025,6 +10419,63 @@ export class OrderService {
           maxTestsRemovable: panel.maxTestsRemovable,
         },
       );
+    }
+  }
+
+  /**
+   * Reject any lab panel on the order whose member tests are ALL disabled (every
+   * member's `BranchLabTest.isActive = false`) — there's nothing that can be
+   * processed, so the panel must be removed. Runs for every panel line (full or
+   * partial selection). A mixed panel (≥1 enabled member) passes; its disabled
+   * members are excluded from sample generation downstream
+   * (`AccessionSampleService.panelConstituentTests`). A genuinely member-less
+   * panel is left alone (unchanged behaviour).
+   * @throws OrderPanelAllTestsDisabledException naming the offending panel
+   */
+  private async assertPanelsHaveEnabledMembers(
+    tenantId: string,
+    panelIds: string[],
+  ): Promise<void> {
+    const unique = [...new Set(panelIds)];
+    if (unique.length === 0) {
+      return;
+    }
+    const [panels, junctions] = await Promise.all([
+      this.prisma.branchLabPanel.findMany({
+        where: { id: { in: unique }, tenantId, deletedAt: null },
+        select: { id: true, panelName: true },
+      }),
+      this.prisma.branchLabPanelTest.findMany({
+        where: { branchLabPanelId: { in: unique }, tenantId, deletedAt: null },
+        select: { branchLabPanelId: true, branchLabTestId: true },
+      }),
+    ]);
+    const memberIds = [...new Set(junctions.map((j) => j.branchLabTestId))];
+    const activeIds = new Set(
+      memberIds.length
+        ? (
+            await this.prisma.branchLabTest.findMany({
+              where: {
+                id: { in: memberIds },
+                tenantId,
+                deletedAt: null,
+                isActive: true,
+              },
+              select: { id: true },
+            })
+          ).map((t) => t.id)
+        : [],
+    );
+    const hasMembers = new Set<string>();
+    const hasActive = new Set<string>();
+    for (const j of junctions) {
+      hasMembers.add(j.branchLabPanelId);
+      if (activeIds.has(j.branchLabTestId)) hasActive.add(j.branchLabPanelId);
+    }
+    for (const p of panels) {
+      if (hasMembers.has(p.id) && !hasActive.has(p.id)) {
+        throw new OrderPanelAllTestsDisabledException(p.id, p.panelName);
+      }
     }
   }
 
@@ -9094,7 +10545,20 @@ export class OrderService {
   private async assertReferrals(
     tenantId: string,
     dto: CreateOrderDto | UpdateOrderDto,
+    storedPtCategoryId?: string | null,
   ): Promise<void> {
+    // The Patient Category the pricing lists were resolved with. Checked when it is NEW (Create, or an
+    // Update that changes it): an order whose category was deleted later can still be saved with the
+    // value it already has.
+    if (dto.ptCategoryId && dto.ptCategoryId !== storedPtCategoryId) {
+      const category = await this.prisma.ptCategory.findFirst({
+        where: { id: dto.ptCategoryId, tenantId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!category) {
+        throw new OrderPtCategoryNotFoundException(dto.ptCategoryId);
+      }
+    }
     if (dto.referredByDoctorId) {
       await this.assertReferralDoctor(tenantId, dto.referredByDoctorId);
     }

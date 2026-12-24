@@ -15,14 +15,32 @@ auth:bearer {
 }
 
 docs {
-  Result Done → Approved (LABORATORY.docx §2.2, §6.6).
+  Result Done | Provisional → Approved (LABORATORY.docx §2.2, §6.6; CR-04).
+
+  Approving a PROVISIONAL report uses the same dialog and signatory selection. Any live released
+  version is marked SUPERSEDED_BY_FINAL and the pointer is cleared, so Registration / B2B print the
+  final report. The final report offers the sentence "This final report supersedes provisional report(s) issued on ..."
+  as the print-template tag `{supersedes_provisional_text}` (empty on other reports); the backend no longer adds it to the
+  print by itself, so a template shows it where it wants, or not at all.
 
   If "09 Validate" deferred this report (`reportingDeferredUntil` set, in the
   future), Approve is blocked until that time passes — 422
   `REPORTING_WINDOW_CLOSED` with the unlock instant in the message (SRS
   §5.4/§5.5). `reportingDeferredUntil` is cleared on a successful approve.
 
+  **Signatories are frozen here (the day of signing).** In the same transaction Approve copies what the
+  printed signature block and the `{report_approved_by_*}` tags show (name, designation, registration number,
+  qualification, certifications and the signature image's file path, in slot order; the approving Doctor
+  behind the tags) into the report's frozen-content row (`lab_report_frozen_contents.signatories`,
+  `approver`, `signatories_frozen_at`). A finished report (Result Done / Provisional / Approved / Published)
+  prints that copy, so a later change to the doctor (new designation or signature, or the doctor deleted)
+  never rewrites the report. The image itself is not copied: uploads get a unique key and nothing replaces or
+  deletes one, so the saved path keeps pointing at the signature valid that day. Written ONLY onto an existing
+  row: a report finished before the frozen-content table has no row, is not back-filled, and keeps resolving its
+  signatories live. Edit Report / Reject / Error Reported / Re-run / return clear the row; the next Validate
+  revives it with no signatories, and the next Approve freezes them again. No request or response change.
+
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409
-  `INVALID_LAB_REPORT_TRANSITION` if the report isn't Result Done. 422
+  `INVALID_LAB_REPORT_TRANSITION` if the report isn't Result Done or Provisional. 422
   `REPORTING_WINDOW_CLOSED` if still deferred to a later Reporting session.
 }

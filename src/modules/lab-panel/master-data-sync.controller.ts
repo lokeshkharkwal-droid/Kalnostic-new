@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  Body,
   Controller,
   Get,
   HttpCode,
@@ -12,6 +13,11 @@ import {
 import { AuditAction, AuditModule } from '@prisma/client';
 import { LabPanelService } from './lab-panel.service';
 import { MasterDataImportJobService } from './master-data-import-job.service';
+import { ImportMasterDataDto } from './dto/import-master-data.dto';
+import {
+  MASTER_DATA_SYNC_ADDITIVE,
+  MASTER_DATA_SYNC_FULL,
+} from '../lab-test/master-data-sync-progress';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
@@ -35,8 +41,11 @@ export class MasterDataSyncController {
 
   /**
    * Sync the tenant's Tenant Master Data into the caller's active Branch Master
-   * Data (full overwrite of tests + panels). The branch comes from the JWT
-   * (`active_branch_id`) — 400 for a tenant-level role with no active branch.
+   * Data. `overrideBranchEditable` drives the Yes/No modal: `true` = full
+   * overwrite incl. branch-editable fields + orphan removal; `false` (default) =
+   * additive only (create new, leave existing rows untouched). The branch comes
+   * from the JWT (`active_branch_id`) — 400 for a tenant-level role with no
+   * active branch.
    */
   @Post('import-from-tenant')
   @UseGuards(PermissionGuard)
@@ -53,6 +62,7 @@ export class MasterDataSyncController {
     @CurrentTenant() tenantId: string,
     @CurrentUser('active_branch_id') branchId: string | null,
     @CurrentUser('person_id') personId: string,
+    @Body() dto: ImportMasterDataDto,
   ) {
     if (!branchId) {
       throw new BadRequestException('No active branch in the current context');
@@ -61,6 +71,9 @@ export class MasterDataSyncController {
       tenantId,
       branchId,
       personId,
+      dto.overrideBranchEditable
+        ? MASTER_DATA_SYNC_FULL
+        : MASTER_DATA_SYNC_ADDITIVE,
     );
   }
 
@@ -88,11 +101,13 @@ export class MasterDataSyncController {
     @CurrentTenant() tenantId: string,
     @CurrentUser('active_branch_id') branchId: string | null,
     @CurrentUser('person_id') personId: string,
+    @Body() dto: ImportMasterDataDto,
   ) {
     return this.importJobService.start(
       tenantId,
       this.requireBranch(branchId),
       personId,
+      dto.overrideBranchEditable ?? false,
     );
   }
 

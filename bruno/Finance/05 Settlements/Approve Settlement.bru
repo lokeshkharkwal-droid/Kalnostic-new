@@ -20,7 +20,6 @@ auth:bearer {
 
 body:json {
   {
-    "approvedAmount": 115000,
     "notes": "Verified against collection report",
     "attachmentUrl": "https://example.com/approval.pdf"
   }
@@ -28,12 +27,12 @@ body:json {
 
 docs {
   Approve a settlement (doc §7.2). Allowed from `PENDING_APPROVAL` or `REJECTED`
-  (resubmit). `approvedAmount` is an optional override (defaults to the proposed
-  amount set at creation = the collected basis); it can never be below the amount
-  already settled, and cannot exceed the order's collected amount not already
-  committed to OTHER non-rejected settlements (so total settled ≤ collected).
+  (resubmit). Confirms the approved amount fixed at creation — it is read-only
+  after creation, so the body takes NO `approvedAmount` (sending it → 400
+  `VALIDATION_ERROR`). The payments' collected amount not already committed to
+  OTHER non-rejected settlements must still cover it (so total settled ≤ collected).
   Records the approver, timestamp, notes and attachment; status → `APPROVED` (or
   `PARTIALLY_SETTLED`/`SETTLED` if payouts already exist).
-  Errors: 404 `SETTLEMENT_NOT_FOUND`, 409 `SETTLEMENT_INVALID_STATUS`,
-  422 `SETTLEMENT_EDIT_BLOCKED`, 422 `SETTLEMENT_APPROVED_EXCEEDS_BASIS`.
+  Errors: 400 `VALIDATION_ERROR`, 404 `SETTLEMENT_NOT_FOUND`,
+  409 `SETTLEMENT_INVALID_STATUS`, 422 `SETTLEMENT_APPROVED_EXCEEDS_BASIS`.
 }

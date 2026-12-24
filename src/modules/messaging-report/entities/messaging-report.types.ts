@@ -107,7 +107,11 @@ export const LOCAL_NOTIFICATION_STATUS_LABELS: Readonly<
   [CommunicationStatus.CANCELLED]: 'Cancelled',
 };
 
-/** Where a {@link CommunicationDelivery}'s values came from. */
+/**
+ * Where a {@link CommunicationDelivery}'s values came from: `gateway` = the log was
+ * matched to its message in the gateway's message list (`/notifications/items`);
+ * `local` = no such message (or no gateway answer), so the local queue's values.
+ */
 export type CommunicationDeliverySource = 'gateway' | 'local';
 
 /**
@@ -120,7 +124,7 @@ export interface CommunicationDelivery {
   /** The communication log id. */
   id: string;
   source: CommunicationDeliverySource;
-  /** Template / event name; null when unknown. */
+  /** The log's event label; the gateway template name only when the log has none; null when unknown. */
   template: string | null;
   /** Gateway acceptance (Pending / Success / Retry / Error), or the local queue status. */
   notificationStatus: string | null;

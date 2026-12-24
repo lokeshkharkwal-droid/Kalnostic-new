@@ -20,7 +20,6 @@ import {
 } from './entities/settlement.entity';
 import {
   SettlementApprovedExceedsBasisException,
-  SettlementEditBlockedException,
   SettlementInvalidStatusException,
   SettlementMixedPartyException,
   SettlementNotApprovedException,
@@ -62,6 +61,8 @@ interface ResolvedParty {
  * financial basis is the COLLECTED (paid) amount. Reuses {@link OrderService} (via
  * DI, rule #3) so a settlement's figures match the Collection report exactly.
  * Lifecycle: Pending Approval → Approved/Rejected → Partially Settled → Settled.
+ * The approved amount is set (editable) only at creation and is read-only after:
+ * approve/edit never change it.
  */
 @Injectable()
 export class SettlementService {
@@ -390,11 +391,13 @@ export class SettlementService {
 
   /**
    * Approve a settlement (doc §7.2). Allowed from PENDING_APPROVAL or REJECTED
-   * (resubmit). Confirms/adjusts the approved amount and records the approver,
+   * (resubmit). Confirms the approved amount fixed at creation — it is read-only
+   * after creation and is never changed here — and records the approver,
    * timestamp, notes and attachment.
    * @throws SettlementNotFoundException if the settlement does not resolve
    * @throws SettlementInvalidStatusException if not awaiting a decision
-   * @throws SettlementEditBlockedException if approvedAmount < already settled
+   * @throws SettlementApprovedExceedsBasisException if the payments were committed
+   *   to other settlements meanwhile (e.g. re-raised while this one was rejected)
    */
   async approve(
     id: string,
@@ -413,13 +416,8 @@ export class SettlementService {
         'approved',
       );
     }
-    const approvedAmount = dto.approvedAmount ?? settlement.approvedAmount;
-    if (approvedAmount < settlement.settledAmount) {
-      throw new SettlementEditBlockedException(
-        settlement.settledAmount,
-        approvedAmount,
-      );
-    }
+    // Fixed at creation — read-only for the rest of the lifecycle.
+    const approvedAmount = settlement.approvedAmount;
     const paymentIds = settlement.sourcePayments.map((s) => s.paymentId);
     const status = this.deriveSettleStatus(
       approvedAmount,
@@ -427,9 +425,11 @@ export class SettlementService {
     );
 
     await this.prisma.withTenant(tenantId, async (tx) => {
-      // Cap at the payment(s)' collected amount NOT already committed to OTHER
-      // non-rejected settlements, so Σ Approved(payment) can never exceed paid
-      // (→ total settled can never exceed collected).
+      // The payment(s)' collected amount NOT already committed to OTHER
+      // non-rejected settlements must still cover this settlement, so Σ
+      // Approved(payment) can never exceed paid (→ total settled ≤ collected) —
+      // matters when resubmitting a rejected settlement whose payments were
+      // re-raised in another settlement meanwhile.
       const maxApproved = await this.maxApprovableForPayments(
         tx,
         tenantId,
@@ -445,7 +445,6 @@ export class SettlementService {
       await tx.settlement.update({
         where: { id },
         data: {
-          approvedAmount,
           status,
           approvedBy: actorId,
           approvedAt: new Date(),
@@ -560,12 +559,10 @@ export class SettlementService {
   }
 
   /**
-   * Edit a settlement (doc §7.3). Notes/attachment can change at any status.
-   * Changing the approved amount while APPROVED/PARTIALLY_SETTLED resets the
-   * settlement to PENDING_APPROVAL (re-approval rule) and clears the approval
-   * trail. The approved amount can never drop below the amount already settled.
+   * Edit a settlement (doc §7.3). Only notes and the supporting-document URL can
+   * change, at any status; the status never changes. The approved amount is fixed
+   * at creation and read-only afterwards (the DTO has no such field).
    * @throws SettlementNotFoundException if the settlement does not resolve
-   * @throws SettlementEditBlockedException if approvedAmount < already settled
    */
   async update(
     id: string,
@@ -573,57 +570,14 @@ export class SettlementService {
     actorId: string | null,
     dto: UpdateSettlementDto,
   ): Promise<SettlementDetail> {
-    const settlement = await this.getOne(id, tenantId);
+    await this.getOne(id, tenantId);
 
-    const paymentIds = settlement.sourcePayments.map((s) => s.paymentId);
     const data: Prisma.SettlementUpdateInput = { updatedBy: actorId };
     if (dto.notes !== undefined) data.notes = dto.notes;
     if (dto.attachmentUrl !== undefined)
       data.decisionAttachmentUrl = dto.attachmentUrl;
 
-    let approvedToCap: number | null = null;
-    if (
-      dto.approvedAmount !== undefined &&
-      dto.approvedAmount !== settlement.approvedAmount
-    ) {
-      const newApproved = dto.approvedAmount;
-      if (newApproved < settlement.settledAmount) {
-        throw new SettlementEditBlockedException(
-          settlement.settledAmount,
-          newApproved,
-        );
-      }
-      data.approvedAmount = newApproved;
-      approvedToCap = newApproved;
-      // A financially significant change after approval forces re-approval.
-      if (
-        settlement.status === SettlementStatus.APPROVED ||
-        settlement.status === SettlementStatus.PARTIALLY_SETTLED ||
-        settlement.status === SettlementStatus.SETTLED
-      ) {
-        data.status = SettlementStatus.PENDING_APPROVAL;
-        data.approvedBy = null;
-        data.approvedAt = null;
-      }
-    }
-
     await this.prisma.withTenant(tenantId, async (tx) => {
-      // Cap at the payment(s)' collected amount NOT already committed to OTHER
-      // non-rejected settlements, so Σ Approved(payment) can never exceed paid.
-      if (approvedToCap !== null) {
-        const maxApproved = await this.maxApprovableForPayments(
-          tx,
-          tenantId,
-          paymentIds,
-          id,
-        );
-        if (approvedToCap > maxApproved) {
-          throw new SettlementApprovedExceedsBasisException(
-            maxApproved,
-            approvedToCap,
-          );
-        }
-      }
       await tx.settlement.update({ where: { id }, data });
     });
     return this.getOne(id, tenantId);

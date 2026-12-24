@@ -1,0 +1,55 @@
+meta {
+  name: Initiate Payment (Staff)
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/payment-gateway/initiate
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "orderId": "{{orderId}}",
+    "provider": "PAYU"
+  }
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().data;
+  if (data && data.merchantTxnId) {
+    bru.setEnvVar("merchantTxnId", data.merchantTxnId);
+  }
+}
+
+docs {
+  Start an online payment against an order on behalf of a logged-in staff user
+  ("pay by link" from Billings). Tenant + actor come from the JWT — never the body.
+
+  ## Body
+  - `orderId` (required, UUID) — the order (a finalised `ORDER`) to collect against.
+  - `provider` (required) — `PAYU`.
+  - `amount` (optional, number ≤ 2dp) — a partial amount; defaults to the full
+    outstanding balance. Validated against the pending balance server-side.
+
+  ## Response `data`
+  - `merchantTxnId` — our transaction id (the PayU `txnid`); use it for status polling.
+  - `provider` — `PAYU`.
+  - `redirect` — `{ method: "POST", action, fields }`. The frontend builds a hidden
+    form from `fields` and submits it to `action` (the PayU host).
+
+  ## Errors
+  - `503 PAYMENT_GATEWAY_DISABLED` — `PAYMENT_GATEWAY_ENABLED` is not `true`.
+  - `503 PAYMENT_GATEWAY_NOT_CONFIGURED` — merchant key/salt or `PUBLIC_API_BASE_URL` missing.
+  - `422 PAYMENT_GATEWAY_NOTHING_TO_PAY` — the bill has no outstanding balance.
+}

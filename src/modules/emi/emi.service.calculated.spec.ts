@@ -3,7 +3,9 @@ import { EmiService } from './emi.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UploadsService } from '../uploads/uploads.service';
 import { AdapterLogsService } from '../adapter-logs/adapter-logs.service';
+import { TenantTimeZoneService } from '../tenant/tenant-timezone.service';
 import { SubmitResultBody } from './dto/submit-result.dto';
+import { withReportLockFakes } from './report-lock.spec-support';
 
 /**
  * A machine's result must recalculate the report's calculated (formula) parameters.
@@ -197,7 +199,7 @@ describe("EmiService.submitResult — calculated parameters follow the machine's
           },
         ),
       },
-      labReport: { update: jest.fn().mockResolvedValue({}) },
+      labReport: { updateMany: jest.fn().mockResolvedValue({}) },
     };
     return {
       tx,
@@ -209,12 +211,17 @@ describe("EmiService.submitResult — calculated parameters follow the machine's
 
   const makeService = (tx: unknown) => {
     const prisma = {
-      withTenant: jest.fn((_t: string, cb: (t: unknown) => unknown) => cb(tx)),
+      withTenant: jest.fn((_t: string, cb: (t: unknown) => unknown) =>
+        cb(withReportLockFakes(tx)),
+      ),
     } as unknown as PrismaService;
     return new EmiService(
       prisma,
       {} as unknown as UploadsService,
       { record: jest.fn() } as unknown as AdapterLogsService,
+      {
+        getTimeZone: jest.fn().mockResolvedValue('Asia/Kolkata'),
+      } as unknown as TenantTimeZoneService,
     );
   };
   const send = (
@@ -300,7 +307,7 @@ describe("EmiService.submitResult — calculated parameters follow the machine's
     });
     const res = await send(makeService(m.tx), [['P1', '50']]);
     expect(res.s).toBe('200');
-    const updates = m.tx.labReport.update.mock.calls as unknown as Array<
+    const updates = m.tx.labReport.updateMany.mock.calls as unknown as Array<
       [{ where: { id: string }; data: { status: string } }]
     >;
     expect(updates).toHaveLength(1);
@@ -558,7 +565,11 @@ describe("EmiService.submitResult — calculated parameters follow the machine's
     const m = makeTx({ params: [P1, P2] });
     await send(makeService(m.tx), [['P1', '50']]);
     expect(m.tx.labReportResultValue.upsert).toHaveBeenCalledTimes(1);
-    expect(m.tx.labReportResultValue.findMany).not.toHaveBeenCalled();
+    // The only read is the W7 look-up of values a technician typed by hand (for the history line), never a recalculation read.
+    const reads = m.tx.labReportResultValue.findMany.mock
+      .calls as unknown as Array<[{ where: { source?: string } }]>;
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.[0].where.source).toBe('MANUAL');
   });
 
   it('a machine value that is not an input of any formula changes no calculated value', async () => {
@@ -744,9 +755,8 @@ describe("EmiService.submitResult — calculated parameters follow the machine's
           observed1: '700',
           source: 'CALCULATED',
         });
-        const updates = m.tx.labReport.update.mock.calls as unknown as Array<
-          [{ data: { status: string } }]
-        >;
+        const updates = m.tx.labReport.updateMany.mock
+          .calls as unknown as Array<[{ data: { status: string } }]>;
         expect(updates[0]![0].data.status).toBe('SAVED');
       },
     );

@@ -14,16 +14,10 @@ import { PaginationQueryDto } from '../../../common/dto/pagination-query.dto';
 import { ToBoolean } from '../../../common/decorators/to-boolean.decorator';
 import { ToStringArray } from '../../../common/decorators/to-string-array.decorator';
 import type { CollectionProgress } from '../../../common/utils';
-import type { OrderReportStatus } from '../../../common/utils/derive-report-status.util';
-
-/** The Order Console's "Order Status" values (see `deriveReportStatus`). */
-const ORDER_REPORT_STATUSES: OrderReportStatus[] = [
-  'PENDING',
-  'PARTIALLY_COMPLETED',
-  'COMPLETED',
-  'APPROVED',
-  'PUBLISHED',
-];
+import {
+  ORDER_REPORT_STATUSES,
+  type OrderReportStatus,
+} from '../../../common/utils/derive-report-status.util';
 
 /**
  * The filters that mean the same thing on every accession listing - the In-House

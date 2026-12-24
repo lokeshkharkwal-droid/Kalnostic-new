@@ -108,6 +108,7 @@ export class ReferralDoctorService {
     filters: {
       search?: string;
       branchId?: string;
+      includeInactive?: boolean;
       page?: number;
       limit?: number;
     } = {},
@@ -118,10 +119,13 @@ export class ReferralDoctorService {
     const where: Prisma.ReferralDoctorWhereInput = {
       tenantId,
       deletedAt: null,
-      // Only active doctors are selectable for new orders (server-side
-      // enforcement — inactive ones never reach the create-order dropdown).
-      status: ReferralDoctorStatus.ACTIVE,
     };
+    // Only active doctors are selectable for new orders (server-side
+    // enforcement) unless the caller opts in via `includeInactive` (Order
+    // Console filter, which must still list deactivated doctors).
+    if (!filters.includeInactive) {
+      where.status = ReferralDoctorStatus.ACTIVE;
+    }
     if (filters.branchId) {
       where.branchId = filters.branchId;
     }

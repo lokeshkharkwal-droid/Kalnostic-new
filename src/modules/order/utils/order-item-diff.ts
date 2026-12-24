@@ -100,14 +100,17 @@ export function diffOrderPayments<T extends IncomingOrderPayment>(
 }
 
 /**
- * Report statuses at which a test can no longer be removed from an order — the
- * result has been finalised (same window as order cancel: Result Done onward).
- * Removal stays allowed while a report is PENDING / PARTIAL_PENDING / SAVED /
- * VALIDATION_PENDING / RESULT_REJECTED; a removed test's report is then kept but
+ * Report statuses at which a whole order can no longer be cancelled, and the floor for
+ * removing a single test: the result has been finalised (Result Done onward).
+ * NOTE: removing a test on Update Order is now stricter than this list (an accepted sample
+ * or ANY live report also blocks it; see `deleteEligibility`, the same rule as the Delete
+ * choice in Sync price). This list stays as the Cancel Order window; the invariants spec
+ * keeps "removal is at least as strict as cancel" true. A removed test's report is kept but
  * frozen (see `isItemRemovedReport`-style guards), not deleted.
  */
 export const BLOCKING_REPORT_STATUSES: readonly LabReportStatus[] = [
   LabReportStatus.RESULT_DONE,
+  LabReportStatus.PROVISIONAL,
   LabReportStatus.APPROVED,
   LabReportStatus.PUBLISHED,
   LabReportStatus.ERROR_REPORTED,

@@ -141,10 +141,11 @@ export function dobInAgeBand(
   dob: Date,
   onDay: Date,
   band: {
-    ageFrom: number;
-    ageFromUnit: AgeUnit;
-    ageTo: number;
-    ageToUnit: AgeUnit;
+    // null = "no age restriction" on that side (all ages).
+    ageFrom: number | null;
+    ageFromUnit: AgeUnit | null;
+    ageTo: number | null;
+    ageToUnit: AgeUnit | null;
   },
 ): boolean | null {
   const done = completedAge(dob, onDay);
@@ -156,8 +157,8 @@ export function dobInAgeBand(
         ? done.months
         : done.years;
   return (
-    inUnit(band.ageFromUnit) >= band.ageFrom &&
-    inUnit(band.ageToUnit) <= band.ageTo
+    inUnit(band.ageFromUnit ?? AgeUnit.YEARS) >= (band.ageFrom ?? 0) &&
+    inUnit(band.ageToUnit ?? AgeUnit.YEARS) <= (band.ageTo ?? 999)
   );
 }
 

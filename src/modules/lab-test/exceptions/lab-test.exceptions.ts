@@ -13,6 +13,23 @@ export class LabTestNotFoundException extends KaltrosException {
   }
 }
 
+/**
+ * 403 — a Branch Admin tried to re-activate an inactive lab test in Branch
+ * Master Data. Only Business Admin controls activation; a branch may deactivate
+ * a test but never reactivate it (spec §3). Reactivation reaches branches only
+ * via the Business Admin edit → sync propagation.
+ */
+export class BranchTestReactivationForbiddenException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'BRANCH_TEST_REACTIVATION_FORBIDDEN',
+      'An inactive test can only be re-activated by Business Admin',
+      { id },
+      HttpStatus.FORBIDDEN,
+    );
+  }
+}
+
 /** 409 — another active lab test in this master data already uses this name. */
 export class LabTestNameConflictException extends KaltrosException {
   constructor(testName: string) {
@@ -52,6 +69,23 @@ export class LabTestCodeConflictException extends KaltrosException {
       'LAB_TEST_CODE_CONFLICT',
       'A lab test with this code already exists in this master data',
       { testCode },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — adopting a SITE_ADMIN template lab test into a tenant had to copy its
+ * department / category / sub-category template into the tenant, and that copy
+ * clashes with a different tenant row (e.g. the same short name). Without this,
+ * the unique violation would be misreported as a lab-test name clash.
+ */
+export class LabTestClassificationConflictException extends KaltrosException {
+  constructor(label: 'department' | 'category' | 'sub-category') {
+    super(
+      'LAB_TEST_CLASSIFICATION_CONFLICT',
+      `Could not add this test's ${label} to the business: a ${label} with the same name or short name already exists`,
+      { classification: label },
       HttpStatus.CONFLICT,
     );
   }

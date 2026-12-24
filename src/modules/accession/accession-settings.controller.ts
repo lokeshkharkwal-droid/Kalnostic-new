@@ -59,6 +59,22 @@ export class AccessionSettingsController {
     return this.settings.getForBranch(tenantId, profile.branchId ?? '');
   }
 
+  /**
+   * The Sample Names and Sample Types of all the tenant's branches combined —
+   * read by Business Admin's Tenant Master Data → Add/Edit Sample, which is
+   * tenant-wide and has no active branch (Branch Master Data reads its own
+   * branch's lists from `effective`). A value stays offered while any branch's
+   * Accession Settings has it.
+   *
+   * Login-only, like `effective`: the settings permissions guard the Accession
+   * Settings page, not the dropdowns that use the saved lists. Tenant comes
+   * only from the JWT; read-only.
+   */
+  @Get('sample-lists')
+  getSampleLists(@CurrentTenant() tenantId: string) {
+    return this.settings.getTenantSampleLists(tenantId);
+  }
+
   /** Save (upsert) the active branch's accession settings. */
   @Put()
   @RequirePermission(PERMISSION_KEYS.ACC_SETTINGS_UPDATE)

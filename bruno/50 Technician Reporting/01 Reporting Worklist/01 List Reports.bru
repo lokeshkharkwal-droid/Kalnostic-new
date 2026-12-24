@@ -22,6 +22,12 @@ params:query {
   ~departmentId: {{departmentId}}
   ~branchLabPanelId: {{branchLabPanelId}}
   ~branchLabTestId: {{branchLabTestId}}
+  ~categoryId: {{categoryId}}
+  ~subCategoryId: {{subCategoryId}}
+  ~internalCenterId: {{internalCenterId}}
+  ~externalCenterName: {{externalCenterName}}
+  ~outsourceCenterId: {{outsourceCenterId}}
+  ~orderStatus: COMPLETED
   ~orderId: {{orderId}}
   ~sampleStatus: COLLECTED
   ~outsource: true
@@ -49,8 +55,39 @@ docs {
   `GET /orders`; omit to default to the caller's active branch), `source`
   (`ALL`|`IN_HOUSE`|`OUTSOURCE`), `search`, `dateFrom`/`dateTo`,
   `referredByDoctorId`, `referralPanelId`, `departmentId`, `branchLabPanelId`,
-  `branchLabTestId`, `orderId`, `sampleStatus`, `outsource`, `urgent`,
-  `homeCollection`, `page`/`limit` (default 25).
+  `branchLabTestId`, `categoryId`, `subCategoryId`, `internalCenterId`,
+  `externalCenterName`, `outsourceCenterId`, `orderStatus`, `orderId`, `sampleStatus`,
+  `outsource`, `urgent`, `homeCollection`, `page`/`limit` (default 25).
+
+  **Date range** (`dateFrom` / `dateTo`, `YYYY-MM-DD`, both ends inclusive): the day the report's sample was
+  COLLECTED (`order_samples.collected_at`). A plain day is that day on the LAB's clock (the tenant's time zone, for
+  example Asia/Kolkata), so a 00:30 collection stays on its own day. A day that does not exist (`2026-02-30`) is refused
+  with 400 `VALIDATION_ERROR`. A report made from several samples matches when ANY live sample was collected in the
+  range). A report with no collected sample (for example a bill-only line) falls back to its ORDER date
+  (`orders.order_date`), so it never disappears from a date-filtered list. Not the report's own `createdAt`. The
+  status counts, the TAT summary and the five special worklists use the same rule.
+
+  **Category / Sub-category / Ref. Center / Outsource Center / Order Status filters** (all optional; they combine with
+  every other filter, and the status counts, `GET /lab-reports/counts`, and the TAT summary follow them):
+  - `categoryId` / `subCategoryId`: reports whose test sits in that category / sub-category. The tenant test's or a
+    branch copy's classification counts (the same rule as the Accession lists). A report inside a lab panel is judged
+    by its own member test. A category with no test returns no reports.
+  - `internalCenterId` (UUID) - "Internal Ref. Center": the collection-centre branch the report came from. A report
+    matches when its order was registered at that branch, OR one of its samples was sent from it on an INTERNAL
+    transfer. Options: `GET /branches/options?branchType=COLLECTION_CENTER`.
+  - `externalCenterName` (text, up to 255) - "External Ref. Center": the partner lab a sample of the report was
+    forwarded to on a CURRENT EXTERNAL transfer, matched as a whole name ignoring upper / lower case, edge spaces and
+    accent encoding (`%`, `_` and `\` are ordinary characters, not wildcards; a blank value is no filter). A transfer
+    the partner rejected or asked to repeat no longer counts (same for Outsource Center and Internal Ref. Center:
+    the filter means where the sample is now). Options: `GET /lab-reports/external-center-options` (the distinct partner names in use).
+  - `outsourceCenterId` (UUID) - "Outsource Center": the Outsource Center chosen on the order line, OR the one a
+    sample was outsourced to later from Accession (an OUTSOURCE transfer). Options: `GET /outsource-centers`.
+  - `orderStatus`: the ORDER's overall reporting progress, the Order Console's "Order Status": `PENDING` |
+    `PARTIALLY_COMPLETED` | `COMPLETED` | `APPROVED` | `PUBLISHED`, derived from every test of the order. Not the
+    same as `status`, which is one report's own status. With `dateFrom` / `dateTo` set, only orders that have a
+    report in that date range (the rule above) are examined. Any other value is refused with 400 `VALIDATION_ERROR`.
+    When the date range covers more than about 60,000 orders the filter answers 400 `WORKLIST_ORDER_STATUS_RANGE_TOO_WIDE`:
+    choose a shorter range. `limit` is at most 200 (400 above that).
 
   `orderId` narrows to a single order's reports **regardless of status** (via
   `OrderItem.orderId`) — used by the Patient Entry modal to load every test of

@@ -1,0 +1,24 @@
+meta {
+  name: Transaction Status (Public)
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{baseUrl}}/public/payments/PAYU/status/{{tenantId}}/{{merchantTxnId}}
+  body: none
+  auth: none
+}
+
+docs {
+  Poll a gateway transaction's status from the public `/payment/result` page (no
+  login). The tenant comes from the URL (same trust model as the public order page).
+
+  ## Path
+  `/public/payments/:provider/status/:tenantId/:merchantTxnId`
+
+  ## Response `data`
+  `{ merchantTxnId, provider, status, amount, orderId, providerPaymentId,
+  providerReference, failureReason }`. `404 GATEWAY_TRANSACTION_NOT_FOUND` when
+  unknown for this tenant.
+}

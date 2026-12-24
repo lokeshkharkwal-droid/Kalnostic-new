@@ -1,18 +1,27 @@
 import { Injectable } from '@nestjs/common';
+import { RegistrationSettingsService } from '../registration-settings/registration-settings.service';
 import { TechnicianSettingsService } from '../technician-settings/technician-settings.service';
+import { SaveRegistrationBranchSettingsDto } from './dto/save-registration-branch-settings.dto';
 import { SaveReportPrintingSettingsDto } from './dto/save-report-printing-settings.dto';
+import { RegistrationBranchSettings } from './entities/registration-branch-settings.entity';
 import { ReportPrintingSettings } from './entities/report-printing-settings.entity';
 
 /**
- * Branch-wide settings a Branch Admin owns. Today: the report-printing switches
- * (may the technician choose which Notes sections print). The values live in the
- * branch's `technician_settings` row, which the print code already reads; this
- * service is only the Branch Admin's way to read and change them, so lab staff
- * who can edit Technician settings cannot change them.
+ * Branch-wide settings a Branch Admin owns, each stored in the table of the module
+ * that applies it; this service is only the Branch Admin's way to read and change
+ * them, so staff who can edit that module's own settings page cannot change them:
+ *  - Report Printing (may the technician choose which Notes sections print): the
+ *    branch's `technician_settings` row, which the print code reads.
+ *  - Registration ("Use Branch Address for Patient"): the branch's
+ *    `registration_settings` row, which Create Patient / Create Order read through
+ *    `GET /registration-settings/patient-address-default`.
  */
 @Injectable()
 export class BranchSettingsService {
-  constructor(private readonly technicianSettings: TechnicianSettingsService) {}
+  constructor(
+    private readonly technicianSettings: TechnicianSettingsService,
+    private readonly registrationSettings: RegistrationSettingsService,
+  ) {}
 
   /**
    * The branch's report-printing settings (both ON when it has never saved any).
@@ -49,6 +58,46 @@ export class BranchSettingsService {
         },
       ),
     );
+  }
+
+  /**
+   * The branch's Registration switches (OFF when it has never saved any).
+   * @param branchId the active branch from the token
+   * @throws BranchNotFoundException if the branch is missing/other tenant
+   */
+  async getRegistration(
+    tenantId: string,
+    branchId: string,
+  ): Promise<RegistrationBranchSettings> {
+    return {
+      useBranchAddressForPatient:
+        await this.registrationSettings.getUseBranchAddressForPatient(
+          tenantId,
+          branchId,
+        ),
+    };
+  }
+
+  /**
+   * Save the branch's Registration switches; a switch left out of `dto` keeps its
+   * value. Applies to the next new-patient form opened on this branch; no existing
+   * patient is changed.
+   * @param branchId the active branch from the token
+   * @throws BranchNotFoundException if the branch is missing/other tenant
+   */
+  async saveRegistration(
+    tenantId: string,
+    branchId: string,
+    dto: SaveRegistrationBranchSettingsDto,
+  ): Promise<RegistrationBranchSettings> {
+    return {
+      useBranchAddressForPatient:
+        await this.registrationSettings.saveUseBranchAddressForPatient(
+          tenantId,
+          branchId,
+          dto.useBranchAddressForPatient,
+        ),
+    };
   }
 }
 

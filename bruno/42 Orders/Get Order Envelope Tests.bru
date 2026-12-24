@@ -1,0 +1,39 @@
+meta {
+  name: Get Order Envelope Tests
+  type: http
+  seq: 11
+}
+
+get {
+  url: {{baseUrl}}/orders/{{orderId}}/envelope-tests
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The tests the Order Console "Envelope Print" popup lists for an order, in item
+  order. A lab panel is expanded into the member tests it was ordered with (a
+  partially-ordered panel lists only its selected members); bill-only tests and
+  panels are left out; a direct (free-text) line is listed by its text.
+
+  ## Response `data` — array of
+  - `key` — selection key to send back in `testKeys` on
+    `POST /orders/:id/print` (`type: order_envelope_print`): the order item id for
+    a test/direct line, `<orderItemId>:<branchLabTestId>` for a panel member.
+  - `orderItemId` — the order item the test belongs to.
+  - `branchLabTestId` — the branch test id; `null` for a direct line or a panel
+    whose member tests can't be resolved.
+  - `testName` — lab test name.
+  - `displayName` — lab test display name (`""` when not set).
+  - `akaName` — lab test AKA name (`""` when not set).
+  - `panelName` — the panel the test was ordered through (`""` for a standalone
+    test).
+
+  ## Errors
+  - 404 `ORDER_NOT_FOUND` — order missing / soft-deleted / other tenant.
+  - 403 — a B2B referral-panel user asking for another panel's order.
+}

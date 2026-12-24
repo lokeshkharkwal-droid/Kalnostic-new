@@ -1,4 +1,11 @@
-import { IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
+import {
+  IsArray,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MaxLength,
+} from 'class-validator';
+import { Transform } from 'class-transformer';
 import { PaginationQueryDto } from '../../../common/dto/pagination-query.dto';
 
 /**
@@ -48,4 +55,24 @@ export class ImportFromMasterDataQueryDto extends PaginationQueryDto {
   @IsOptional()
   @IsUUID()
   excludeListId?: string;
+
+  /**
+   * "Import / Sync All List" picker: several target lists at once. A source is
+   * excluded only when it already exists in **every** listed list (union
+   * availability) — so it stays available while missing from at least one.
+   * Accepts a comma-separated string or repeated query params. Takes precedence
+   * over `excludeListId` when both are given.
+   */
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string'
+      ? value
+          .split(',')
+          .map((v) => v.trim())
+          .filter(Boolean)
+      : value,
+  )
+  @IsArray()
+  @IsUUID('4', { each: true })
+  excludeListIds?: string[];
 }

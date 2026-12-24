@@ -1,0 +1,48 @@
+meta {
+  name: 41 Trend Report Results
+  type: http
+  seq: 41
+}
+
+get {
+  url: {{baseUrl}}/lab-reports/{{labReportId}}/trend-report/results
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Trend Report on Test Entry, part 2: the history. Needs "View trend report". Same access rules and
+  errors as `trend-report/template`.
+
+  History = every Approved or Published report of the SAME branch copy of the test, for the same patient,
+  at the active branch. The OPENED report may also be Result Done or Provisionally Approved (CR-04 v4.0): it is shown as
+  the "This order" column, but it never becomes history for another report. Deleted reports, removed order items and cancelled or deleted orders are left out.
+  The opened report is always one column. Version 1 does not mix in other branches or sent cases.
+
+  Units: a result's unit is the unit saved with it; a result saved with no unit takes the unit of the range
+  saved with it; with neither its unit is unknown (`unit` null), never today's parameter unit, so it is not
+  drawn next to results in a unit (`plotNote` DIFFERENT_UNIT). A saved range that belongs to another parameter,
+  or whose lower limit is above its upper limit, is ignored (no flag, no band).
+
+  Returns `{ reportId, thisOrderStatus, columns, parameters }`. `thisOrderStatus` is the opened report's status
+  (`RESULT_DONE`, `PROVISIONAL`, `APPROVED` or `PUBLISHED`): the screen tags the "This order" column when it is not final.
+  - `columns` (newest first): `{ reportId, isThisOrder, date, dateSource, orderCode, approvedAt }`.
+    `date` is the earliest sample collection time (`dateSource` COLLECTED), else the order date (ORDER_DATE),
+    ISO 8601; show it on the lab's time zone (see the template response).
+  - `parameters`: `{ resultParamId, band, bandNote, cells }`. `band` = `{ lower, upper, unit }` is the range
+    saved with the OPENED report's result (drawn only when its unit matches); otherwise null with
+    `bandNote` NO_RANGE or UNIT_MISMATCH. `cells` is keyed by report id; a column with no result for the
+    parameter has no entry.
+  - cell: `{ observed1, observed2, unit, referenceDisplay, flag, flagNote, manual, plot, plotNote,
+    rangeDiffers }`. `flag` is LOW / HIGH / NORMAL against that result's OWN saved range, or null with
+    `flagNote` (NO_RANGE, UNIT_MISMATCH, NOT_A_NUMBER, SIGNED_VALUE, TEXT_TYPE). Units are never converted.
+    `manual` is HIGHLIGHT / NOT_HIGHLIGHT (the technician's choice, a tag only, never changes `flag`).
+    `plot` = `{ value, bound }` is the number to draw (a signed value like `<0.5` is drawn at its bound,
+    `bound` = `<`, `>`, `<=` or `>=`), or null with `plotNote` (TEXT_TYPE, NOT_NUMERIC, DIFFERENT_UNIT).
+    `rangeDiffers` is true when this result's saved range has other limits or another unit than the opened
+    report's.
+}

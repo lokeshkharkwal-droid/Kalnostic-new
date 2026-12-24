@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import {
   AbnormalFlag,
   AgeUnit,
@@ -31,6 +31,9 @@ import {
   ValidationException,
 } from '../../common/exceptions/kaltros.exception';
 import { MasterDataService } from '../master-data/master-data.service';
+import { DepartmentService } from '../department/department.service';
+import { CategoryService } from '../category/category.service';
+import { SubCategoryService } from '../sub-category/sub-category.service';
 import { CreateLabTestDto } from './dto/create-lab-test.dto';
 import { UpdateLabTestDto } from './dto/update-lab-test.dto';
 import {
@@ -112,7 +115,9 @@ import { SyncLabTestTemplatesDto } from './dto/sync-lab-test-templates.dto';
 import {
   CircularFormulaDependencyException,
   InvalidFormulaException,
+  LabTestClassificationConflictException,
   LabTestCodeConflictException,
+  BranchTestReactivationForbiddenException,
   LabTestImportValidationException,
   LabTestNameConflictException,
   LabTestNotFoundException,
@@ -124,6 +129,7 @@ import {
 import { FormulaParam, validateFormulaSet } from '../../common/utils/formula';
 import {
   MASTER_DATA_SYNC_BATCH_SIZE,
+  MasterDataSyncOptions,
   MasterDataSyncProgressListener,
 } from './master-data-sync-progress';
 import {
@@ -235,21 +241,114 @@ const META_KEYS = [
 ];
 
 /**
- * Classification / mandatory-test refs that are real FKs to tenant-scoped
- * catalogue tables (departments / categories / sub_categories). A SITE_ADMIN
- * global template belongs to no tenant, so it cannot reference them — these are
- * forced NULL (and `isMandatoryTest` forced false) when creating/updating a
- * template, so they are intentionally absent from the template write payload.
+ * The `LabTest` scalar columns a BRANCH may customise on its own Branch Master
+ * Data copy — pricing overrides, TAT/schedule/processing/approval/reporting
+ * windows, templates, and workflow flags. The master-data **sync engine**
+ * PRESERVES these (does not overwrite the branch's value) when a Business Admin
+ * edit auto-propagates (`propagateTestToAllBranches`) or when a branch imports
+ * with "override branch-editable fields?" = **No**. They are overwritten with the
+ * tenant value only on Import = **Yes** (`overrideBranchEditable`). Everything
+ * NOT listed here is business-owned and always wins. `isActive` is intentionally
+ * business-owned (not listed) — Business Admin controls activation (spec §3).
+ * Fields named in the spec with no column today (B2B price, CPT, outsource
+ * price, pregnancy/gender/high-risk restriction) are simply absent.
  */
-const TEMPLATE_NULLED_REFS = {
-  departmentId: null,
-  categoryId: null,
-  subCategoryId: null,
+export const BRANCH_EDITABLE_TEST_KEYS = [
+  // (a) Branch Details
+  'reportTemplateId',
+  'pdfSettingsId',
+  'imageSettingsId',
+  'approvalWorkflow',
+  // (b) Pricing
+  'priceMaximum',
+  'priceMinimum',
+  'priceOriginal',
+  'emergencyPrice',
+  'discountCapPct',
+  'isAllowPriceOverride',
+  // (c) TAT
+  'tatMinValue',
+  'tatMinUnit',
+  'tatMaxValue',
+  'tatMaxUnit',
+  // (d) Branch Schedule
+  'scheduleDays',
+  'scheduleFrom',
+  'scheduleTo',
+  // (e) Timings — processing / approval / reporting windows + durations
+  'processingTimeFrom',
+  'processingTimeTo',
+  'procTimeMinValue',
+  'procTimeMinUnit',
+  'procTimeMaxValue',
+  'procTimeMaxUnit',
+  'approvalTimeFrom',
+  'approvalTimeTo',
+  'approvalDurationMinValue',
+  'approvalDurationMinUnit',
+  'approvalDurationMaxValue',
+  'approvalDurationMaxUnit',
+  'reportingTimeFrom',
+  'reportingTimeTo',
+  // (f) Flags and Restrictions
+  'isEnableCms',
+  'isMandatoryTest',
+  'mandatoryDeptId',
+  'mandatoryCatId',
+  'mandatorySubcatId',
+  'isAllowDiscounts',
+  'isBillOnlyTest',
+  'isOutsource',
+] as const;
+
+/**
+ * Mandatory-test refs (FKs to departments / categories / sub_categories) are a
+ * per-tenant ordering rule, so a SITE_ADMIN global template never carries them:
+ * they are forced NULL (and `isMandatoryTest` forced false) when creating /
+ * updating a template. The test's own classification (`departmentId` /
+ * `categoryId` / `subCategoryId`) is NOT nulled — a template may reference the
+ * SITE_ADMIN department / category / sub-category templates (validated by
+ * `assertCatalogueRefs(null, …)`), and those refs are re-pointed at the tenant's
+ * own rows when the template is adopted (`adoptTemplateClassification`).
+ */
+const TEMPLATE_NULLED_MANDATORY_REFS = {
   mandatoryDeptId: null,
   mandatoryCatId: null,
   mandatorySubcatId: null,
   isMandatoryTest: false,
 } as const;
+
+/** The classification catalogue tables a lab test references. */
+type CatalogueModel = 'department' | 'category' | 'subCategory';
+
+/**
+ * The subset of a catalogue table's Prisma delegate used when adopting a
+ * SITE_ADMIN template into a tenant (see `adoptCatalogueTemplate`). The three
+ * tables share these columns, so one structural type serves them all.
+ */
+interface CatalogueTemplateDelegate {
+  findFirst(args: {
+    where: Record<string, unknown>;
+    select: Record<string, true>;
+  }): Promise<{
+    id?: string;
+    name?: string;
+    clonedFromId?: string | null;
+    departmentId?: string | null;
+    categoryId?: string | null;
+  } | null>;
+  update(args: {
+    where: { id: string };
+    data: { clonedFromId: string };
+  }): Promise<unknown>;
+}
+
+/** Which parent columns each catalogue table has (category → department; sub-category → department or category). */
+const CATALOGUE_PARENT_SELECT: Record<CatalogueModel, Record<string, true>> = {
+  department: {},
+  category: { departmentId: true },
+  subCategory: { departmentId: true, categoryId: true },
+};
 
 /**
  * Lab-test configuration management. Tenant-scoped + branch-level; every test
@@ -263,20 +362,72 @@ const TEMPLATE_NULLED_REFS = {
 interface PreviousRangeSettings {
   method: string | null;
   gender: ReferenceGender;
-  ageFrom: number;
-  ageFromUnit: AgeUnit;
-  ageTo: number;
-  ageToUnit: AgeUnit;
+  // Nullable since reference-range age bounds became nullable ("all ages" = NULL).
+  ageFrom: number | null;
+  ageFromUnit: AgeUnit | null;
+  ageTo: number | null;
+  ageToUnit: AgeUnit | null;
   unit: string | null;
   isDefault: boolean;
 }
 
+/**
+ * Refreshes a branch's Lab Test List rows (`BranchLabTest`) from a Branch Master
+ * Data test that a Business Admin edit just propagated into. Registered by
+ * `BranchLabTestService` (which owns the list snapshot logic and already depends
+ * on this service — a direct injection here would be circular).
+ */
+export type BranchListRefresher = (params: {
+  tenantId: string;
+  branchId: string;
+  branchMasterDataId: string;
+  /** The Branch Master Data test (already updated) whose list copies to refresh. */
+  branchTestId: string;
+  /** The Branch Master Data test as it was BEFORE this propagation. */
+  prevCopy: LabTest;
+  actorId: string | null;
+}) => Promise<number>;
+
+/**
+ * The new `testDisplayName` for an update that renames a test whose display name
+ * was only a mirror of its name; `undefined` = leave the display name as sent.
+ */
+export function mirroredDisplayName(
+  existing: { testName: string; testDisplayName: string | null },
+  dto: { testName?: string; testDisplayName?: string },
+): string | undefined {
+  const norm = (v: string | null | undefined) => (v ?? '').trim().toLowerCase();
+  if (dto.testName === undefined || norm(dto.testName) === norm(existing.testName)) {
+    return undefined; // not a rename
+  }
+  if (norm(existing.testDisplayName) !== norm(existing.testName)) {
+    return undefined; // customised (or empty → falls back to the name anyway)
+  }
+  if (dto.testDisplayName !== undefined && norm(dto.testDisplayName) !== norm(existing.testDisplayName)) {
+    return undefined; // the editor explicitly changed it
+  }
+  return dto.testName.trim();
+}
+
 @Injectable()
 export class LabTestService {
+  private readonly logger = new Logger(LabTestService.name);
+  private branchListRefresher: BranchListRefresher | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly masterDataService: MasterDataService,
+    // Used only to adopt a template's SITE_ADMIN classification into a tenant
+    // (`adoptCatalogueTemplate`), reusing each module's clone + code minting.
+    private readonly departmentService: DepartmentService,
+    private readonly categoryService: CategoryService,
+    private readonly subCategoryService: SubCategoryService,
   ) {}
+
+  /** Wire the Lab Test List refresh step into the Tenant→Branch propagation. */
+  registerBranchListRefresher(refresher: BranchListRefresher): void {
+    this.branchListRefresher = refresher;
+  }
 
   /**
    * Create a lab test inside a master data, with its samples and result
@@ -811,6 +962,9 @@ export class LabTestService {
           id: t.id,
           testName: t.testName,
           testCode: t.testCode,
+          // The Default tab can show any Basic Details column the user stars
+          // (incl. AKA), so it needs the stored AKA as-is — null when unset.
+          aka: t.aka,
           departmentName: this.nameOf(deptNames, t.departmentId),
           priceMsrp: t.priceMsrp,
           tatMaxValue: t.tatMaxValue,
@@ -904,6 +1058,7 @@ export class LabTestService {
           testName: t.testName,
           isHideInOrderScreen: t.isHideInOrderScreen,
           isEnableCms: t.isEnableCms,
+          allowProvisionalReport: t.allowProvisionalReport,
           isPreferenceTest: t.isPreferenceTest,
           isOutsource: t.isOutsource,
           isBillOnlyTest: t.isBillOnlyTest,
@@ -1047,9 +1202,26 @@ export class LabTestService {
           references: t.references,
         }));
 
-      case LabTestListView.VERSION_CONTROL:
-        return tests.map((t) => {
-          const history = this.readVersionHistory(t.versionHistory);
+      case LabTestListView.VERSION_CONTROL: {
+        // `modifiedBy`/`approvedBy` are stored as `Person.id`s; the listing shows
+        // names. One batched lookup for the whole page. An id with no person (or
+        // a blank name) becomes null, which the grid shows as "—".
+        const stored = tests.map((t) => ({
+          t,
+          history: this.readVersionHistory(t.versionHistory),
+        }));
+        const personIds = new Set<string>();
+        for (const v of stored.flatMap((s) => s.history)) {
+          if (v.modifiedBy) personIds.add(v.modifiedBy);
+          if (v.approvedBy) personIds.add(v.approvedBy);
+        }
+        const personNames = await this.personNamesById([...personIds]);
+        return stored.map(({ t, history: raw }) => {
+          const history = raw.map((v) => ({
+            ...v,
+            modifiedBy: this.nameOf(personNames, v.modifiedBy),
+            approvedBy: this.nameOf(personNames, v.approvedBy),
+          }));
           const current = this.currentVersion(history);
           return {
             id: t.id,
@@ -1060,6 +1232,7 @@ export class LabTestService {
             versionHistory: history,
           };
         });
+      }
 
       case LabTestListView.OVERVIEW: {
         const [deptNames, sampleCounts, paramCounts] = await Promise.all([
@@ -1088,11 +1261,14 @@ export class LabTestService {
   }
 
   /**
-   * Resolve a set of classification ids to a `id → name` map (tenant-scoped).
-   * Used to denormalise department/category/sub-category names into list rows.
+   * Resolve a set of classification ids to a `id → name` map, scoped to the
+   * tests' own tenant — a TENANT test's tenant, or `null` for SITE_ADMIN
+   * templates (whose classification references the NULL-tenant catalogue
+   * templates). Used to denormalise department/category/sub-category names into
+   * list rows.
    */
   private async resolveNames(
-    model: 'department' | 'category' | 'subCategory',
+    model: CatalogueModel,
     tenantId: string | null,
     idsRaw: (string | null)[],
   ): Promise<Map<string, string>> {
@@ -1101,11 +1277,7 @@ export class LabTestService {
     if (ids.length === 0) {
       return map;
     }
-    // Classification tables are tenant-scoped (non-null tenantId). We only get
-    // here with ids when projecting a TENANT test (templates have null
-    // classification → empty ids → early return above), so tenantId is a real
-    // string; `?? undefined` just satisfies their non-nullable where type.
-    const where = { id: { in: ids }, tenantId: tenantId ?? undefined };
+    const where = { id: { in: ids }, tenantId };
     const select = { id: true, name: true };
     const rows =
       model === 'department'
@@ -1308,6 +1480,17 @@ export class LabTestService {
     dto: UpdateLabTestDto,
   ): Promise<LabTestWithChildren> {
     const existing = await this.findCoreById(labTestId, masterDataId, tenantId);
+    // Branch Admin may deactivate a test but never reactivate it — only Business
+    // Admin controls activation (spec §3). A branch Master Data row carries a
+    // non-null `branchId`; the tenant catalogue (branchId null) and the
+    // server-side sync propagation are unaffected.
+    if (
+      existing.branchId !== null &&
+      dto.isActive === true &&
+      existing.isActive === false
+    ) {
+      throw new BranchTestReactivationForbiddenException(labTestId);
+    }
     // Samples may be omitted (left unchanged), but never cleared to empty — a
     // lab test must always keep at least one sample.
     if (dto.samples !== undefined && dto.samples.length < 1) {
@@ -1342,6 +1525,14 @@ export class LabTestService {
     const ageRestriction = resolveAgeRestriction(dto, existing);
 
     const { samples, resultParams, ...scalars } = dto;
+    // A display name that merely mirrored the test name must follow a rename —
+    // otherwise every screen that prefers `testDisplayName` (Lab Test List,
+    // reports) keeps showing the OLD name while Master Data shows the new one.
+    // The editor re-sends the stored display name on every save, so "not
+    // explicitly changed" = absent or equal to the stored value. A customised
+    // display name (differs from the old test name) is never touched.
+    const nextDisplay = mirroredDisplayName(existing, dto);
+    if (nextDisplay !== undefined) scalars.testDisplayName = nextDisplay;
     const now = new Date();
     try {
       await this.prisma.withTenant(tenantId, async (tx) => {
@@ -1581,12 +1772,19 @@ export class LabTestService {
       branchMasterDataId: string;
       actorId: string | null;
     },
+    options: MasterDataSyncOptions,
     onProgress?: MasterDataSyncProgressListener,
   ): Promise<{
     testIdMap: Map<string, string>;
     created: number;
     updated: number;
     deleted: number;
+    /**
+     * Branch Master Data tests overwritten by this sync, with their pre-update
+     * state. The caller MUST pass these to {@link refreshBranchListCopies} AFTER
+     * its transaction commits, so the Lab Test List copies (name, code, …) follow.
+     */
+    listRefreshes: { branchTestId: string; prevCopy: LabTest }[];
   }> {
     const {
       tenantId,
@@ -1649,15 +1847,21 @@ export class LabTestService {
     );
     const orphanIds = new Set(orphans.map((t) => t.id));
 
-    // Pre-flight: the end state must not have two active tests sharing a name
-    // or code (the partial unique indexes would reject it mid-way). Fail with
-    // a readable 409 before any write instead of a raw P2002 → 500.
-    const finalRows = [
-      ...branchTests.filter(
-        (t) => !matchedIds.has(t.id) && !orphanIds.has(t.id),
-      ),
-      ...sourceTests,
-    ];
+    // Pre-flight: the end state must not have two active tests sharing a name or
+    // code (the partial unique indexes would reject it mid-way). Fail with a
+    // readable 409 before any write instead of a raw P2002 → 500. The surviving
+    // set depends on the mode: a FULL import renames matched rows to the tenant
+    // values and deletes orphans; an ADDITIVE import (Import "No") leaves every
+    // existing branch row as-is and only adds the unmatched tenant tests.
+    const survivors = branchTests.filter(
+      (t) =>
+        !(options.updateExisting && matchedIds.has(t.id)) &&
+        !(options.deleteOrphans && orphanIds.has(t.id)),
+    );
+    const incoming = options.updateExisting
+      ? sourceTests
+      : sourceTests.filter((s) => !matches.has(s.id));
+    const finalRows = [...survivors, ...incoming];
     const conflicts: { field: 'name' | 'code'; value: string }[] = [];
     for (const field of ['name', 'code'] as const) {
       const seen = new Set<string>();
@@ -1673,30 +1877,32 @@ export class LabTestService {
     await onProgress?.({
       type: 'tests-planned',
       total: sourceTests.length,
-      toUpdate: matches.size,
+      toUpdate: options.updateExisting ? matches.size : 0,
       toCreate: sourceTests.length - matches.size,
     });
 
     // Orphans are soft-deleted BEFORE any update or create, so one still
     // holding a name/code can't trip the partial unique indexes when another
-    // test is renamed/re-coded onto it.
+    // test is renamed/re-coded onto it. Skipped entirely in additive mode
+    // (Import "No" leaves existing branch data untouched).
+    const orphansToDelete = options.deleteOrphans ? orphans : [];
     await onProgress?.({
       type: 'phase',
       phase: 'REMOVING',
-      count: orphans.length,
+      count: orphansToDelete.length,
     });
     const now = new Date();
     let deleted = 0;
-    for (const orphan of orphans) {
+    for (const orphan of orphansToDelete) {
       await this.cascadeDeleteTest(tx, orphan.id, tenantId, now);
       deleted += 1;
     }
-    if (orphans.length) {
+    if (orphansToDelete.length) {
       await this.cascadeDeleteBranchLabTestCopies(
         tx,
         tenantId,
         branchId,
-        orphans.map((o) => o.id),
+        orphansToDelete.map((o) => o.id),
         now,
       );
     }
@@ -1709,6 +1915,7 @@ export class LabTestService {
     }[] = [];
     let created = 0;
     let updated = 0;
+    const listRefreshes: { branchTestId: string; prevCopy: LabTest }[] = [];
     const toCreate: LabTest[] = [];
     // Progress is reported per batch of tests processed (updated or cloned);
     // everything stays inside the caller's transaction.
@@ -1723,36 +1930,47 @@ export class LabTestService {
 
     // Matched rows that must move OFF a name/code another matched row is
     // moving ONTO (e.g. two tenant tests swapped names) first get a unique
-    // placeholder, so the per-row updates below can't collide mid-way.
-    const wantedNames = new Set<string>();
-    const wantedCodes = new Set<string>();
-    for (const src of sourceTests) {
-      const target = matches.get(src.id);
-      if (!target) continue;
-      if (src.testName !== target.testName) wantedNames.add(src.testName);
-      if (src.testCode !== target.testCode) wantedCodes.add(src.testCode);
-    }
-    for (const src of sourceTests) {
-      const target = matches.get(src.id);
-      if (!target) continue;
-      const freeName =
-        src.testName !== target.testName && wantedNames.has(target.testName);
-      const freeCode =
-        src.testCode !== target.testCode && wantedCodes.has(target.testCode);
-      if (freeName || freeCode) {
-        await tx.labTest.update({
-          where: { id: target.id },
-          data: {
-            ...(freeName && { testName: `__import__${target.id}` }),
-            ...(freeCode && { testCode: `__import__${target.id}` }),
-          },
-        });
+    // placeholder, so the per-row updates below can't collide mid-way. Only
+    // relevant when we actually update matched rows (skipped in additive mode).
+    if (options.updateExisting) {
+      const wantedNames = new Set<string>();
+      const wantedCodes = new Set<string>();
+      for (const src of sourceTests) {
+        const target = matches.get(src.id);
+        if (!target) continue;
+        if (src.testName !== target.testName) wantedNames.add(src.testName);
+        if (src.testCode !== target.testCode) wantedCodes.add(src.testCode);
+      }
+      for (const src of sourceTests) {
+        const target = matches.get(src.id);
+        if (!target) continue;
+        const freeName =
+          src.testName !== target.testName && wantedNames.has(target.testName);
+        const freeCode =
+          src.testCode !== target.testCode && wantedCodes.has(target.testCode);
+        if (freeName || freeCode) {
+          await tx.labTest.update({
+            where: { id: target.id },
+            data: {
+              ...(freeName && { testName: `__import__${target.id}` }),
+              ...(freeCode && { testCode: `__import__${target.id}` }),
+            },
+          });
+        }
       }
     }
 
     for (const src of sourceTests) {
       const target = matches.get(src.id);
       if (target) {
+        // Additive mode (Import "No"): leave the existing branch row and its
+        // branch-specific config completely untouched — but still map it so a
+        // panel's membership remaps onto the existing branch copy.
+        if (!options.updateExisting) {
+          testIdMap.set(src.id, target.id);
+          continue;
+        }
+        listRefreshes.push({ branchTestId: target.id, prevCopy: target });
         tatChanges.push({
           branchTestId: target.id,
           prev: pickTat(target),
@@ -1771,11 +1989,21 @@ export class LabTestService {
           modifiedBy: actorId,
           approvedBy: null,
         });
-        // Full overwrite: tenant test scalars win; identity/scope preserved.
+        // Tenant test scalars win; identity/scope preserved. Branch-editable
+        // columns are preserved unless `overrideBranchEditable` (Import "Yes").
+        const syncData = this.buildBranchSyncData(
+          src,
+          options.overrideBranchEditable,
+        );
+        this.clampBranchPrices(
+          syncData,
+          target,
+          options.overrideBranchEditable,
+        );
         await tx.labTest.update({
           where: { id: target.id },
           data: {
-            ...this.stripMeta(src),
+            ...syncData,
             sourceMasterLabTestId: src.id,
             versionHistory: history as unknown as Prisma.InputJsonValue,
           },
@@ -1825,7 +2053,245 @@ export class LabTestService {
       await onProgress?.({ type: 'tests-processed', processed });
     }
 
-    return { testIdMap, created, updated, deleted };
+    return { testIdMap, created, updated, deleted, listRefreshes };
+  }
+
+  /**
+   * Carry Branch Master Data tests that a Tenant→Branch "Import Master Data"
+   * sync just overwrote on into the branch's Lab Test List copies (every list),
+   * via the registered refresher — the same step the Business Admin edit
+   * propagation runs. Without it the import only moved TAT, leaving a renamed /
+   * re-coded test stale in the Lab Test List. Call AFTER the sync transaction
+   * commits (the refresher reads and writes in its own transactions). Failures
+   * are isolated per test and logged; they never fail the import.
+   * @returns how many list rows were updated
+   */
+  async refreshBranchListCopies(
+    params: {
+      tenantId: string;
+      branchId: string;
+      branchMasterDataId: string;
+      actorId: string | null;
+    },
+    refreshes: { branchTestId: string; prevCopy: LabTest }[],
+  ): Promise<number> {
+    if (!this.branchListRefresher) return 0;
+    let total = 0;
+    for (const r of refreshes) {
+      try {
+        total += await this.branchListRefresher({ ...params, ...r });
+      } catch (e) {
+        this.logger.error(
+          `Lab Test List refresh failed for branch ${params.branchId}, test ${r.branchTestId}: ${(e as Error).message}`,
+        );
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Propagate a Business Admin (Tenant Master Data) lab-test change to EVERY
+   * branch that already holds a copy of it — the "sync to all branches" step
+   * (spec §1). For each live branch whose Branch Master Data has a matching copy
+   * (by `sourceMasterLabTestId`, then `testCode`):
+   * - an edited source overwrites the copy's BUSINESS-OWNED fields while
+   *   preserving the branch's branch-editable fields (see
+   *   {@link BRANCH_EDITABLE_TEST_KEYS}) and rebuilds its children;
+   * - a soft-deleted source (a Business Admin delete) soft-deletes the branch
+   *   copy (delete propagates across all branches, per product decision).
+   * Brand-new tests are NOT pushed — a branch pulls those in via "Import Master
+   * Data". Each branch runs in its OWN `withTenant` transaction, so one branch's
+   * failure doesn't roll back the others. Call this right AFTER the Tenant Master
+   * Data edit/delete has been saved.
+   * @param tenantId tenant scope
+   * @param masterDataId the Tenant Master Data the edited test belongs to
+   * @param tenantLabTestId the edited/removed Tenant Master Data lab-test id
+   * @param actorId person recorded on the branch copy's version bump (or null)
+   * @returns branch copy counts: how many were updated vs removed
+   * @throws LabTestNotFoundException if the test isn't in that master data/tenant
+   */
+  async propagateTestToAllBranches(
+    tenantId: string,
+    masterDataId: string,
+    tenantLabTestId: string,
+    actorId: string | null,
+  ): Promise<{
+    branchesUpdated: number;
+    branchesDeleted: number;
+    listCopiesUpdated: number;
+    listRefreshFailures: number;
+  }> {
+    // Look the source up INCLUDING soft-deleted so a Business Admin delete can
+    // cascade; scoped to the given (tenant-level) master data.
+    const source = await this.prisma.labTest.findFirst({
+      where: { id: tenantLabTestId, masterDataId, tenantId },
+    });
+    if (!source) {
+      throw new LabTestNotFoundException(tenantLabTestId);
+    }
+    const isDeleted = source.deletedAt !== null;
+    const branches = await this.prisma.branch.findMany({
+      where: { tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    let branchesUpdated = 0;
+    let branchesDeleted = 0;
+    let listCopiesUpdated = 0;
+    let listRefreshFailures = 0;
+    for (const { id: branchId } of branches) {
+      const branchMd = await this.masterDataService.findBranchMasterData(
+        tenantId,
+        branchId,
+      );
+      if (!branchMd) continue; // branch never imported — nothing to sync
+      const outcome = await this.prisma.withTenant(tenantId, (tx) =>
+        this.propagateTestIntoBranch(tx, {
+          tenantId,
+          branchId,
+          branchMasterDataId: branchMd.id,
+          source,
+          isDeleted,
+          actorId,
+        }),
+      );
+      if (outcome.result === 'updated') {
+        branchesUpdated += 1;
+        // Carry the edit on into the branch's Lab Test List rows (every list,
+        // duplicates included). Runs after the branch's Master Data tx commits
+        // (source children are read outside a tx) and is isolated per branch.
+        if (this.branchListRefresher) {
+          try {
+            listCopiesUpdated += await this.branchListRefresher({
+              tenantId,
+              branchId,
+              branchMasterDataId: branchMd.id,
+              branchTestId: outcome.copyId,
+              prevCopy: outcome.prevCopy,
+              actorId,
+            });
+          } catch (e) {
+            listRefreshFailures += 1;
+            this.logger.error(
+              `Lab Test List refresh failed for branch ${branchId}, test ${outcome.copyId}: ${(e as Error).message}`,
+            );
+          }
+        }
+      } else if (outcome.result === 'deleted') branchesDeleted += 1;
+    }
+    return {
+      branchesUpdated,
+      branchesDeleted,
+      listCopiesUpdated,
+      listRefreshFailures,
+    };
+  }
+
+  /**
+   * Apply one Tenant→Branch test propagation inside the caller's transaction:
+   * find the branch copy (source link, then code), then either update its
+   * business-owned fields (branch-editable preserved; prices clamped) and rebuild
+   * its children, or soft-delete it when the source is gone. Returns which
+   * happened (`'skipped'` when the branch holds no copy).
+   */
+  private async propagateTestIntoBranch(
+    tx: Prisma.TransactionClient,
+    params: {
+      tenantId: string;
+      branchId: string;
+      branchMasterDataId: string;
+      source: LabTest;
+      isDeleted: boolean;
+      actorId: string | null;
+    },
+  ): Promise<
+    | { result: 'skipped' }
+    | { result: 'deleted' }
+    | { result: 'updated'; copyId: string; prevCopy: LabTest }
+  > {
+    const {
+      tenantId,
+      branchId,
+      branchMasterDataId,
+      source,
+      isDeleted,
+      actorId,
+    } = params;
+    const copy =
+      (await tx.labTest.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          sourceMasterLabTestId: source.id,
+          deletedAt: null,
+        },
+      })) ??
+      (await tx.labTest.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          testCode: source.testCode,
+          deletedAt: null,
+        },
+      }));
+    if (!copy) {
+      return { result: 'skipped' };
+    }
+
+    if (isDeleted) {
+      const now = new Date();
+      await this.cascadeDeleteTest(tx, copy.id, tenantId, now);
+      await this.cascadeDeleteBranchLabTestCopies(
+        tx,
+        tenantId,
+        branchId,
+        [copy.id],
+        now,
+        { allLists: true },
+      );
+      return { result: 'deleted' };
+    }
+
+    // Business-owned fields win; branch-editable preserved. Close the open
+    // version entry and open a new one, mirroring the Import path.
+    const history = this.readVersionHistory(copy.versionHistory);
+    const today = new Date().toISOString().slice(0, 10);
+    const open = history.find((e) => e.effectiveTo === null);
+    if (open) open.effectiveTo = this.previousDay(today);
+    const nextVersion =
+      history.reduce((max, e) => Math.max(max, e.version), 0) + 1;
+    history.push({
+      version: nextVersion,
+      effectiveFrom: today,
+      effectiveTo: null,
+      modifiedBy: actorId,
+      approvedBy: null,
+    });
+    const syncData = this.buildBranchSyncData(source, false);
+    this.clampBranchPrices(syncData, copy, false);
+    await tx.labTest.update({
+      where: { id: copy.id },
+      data: {
+        ...syncData,
+        sourceMasterLabTestId: source.id,
+        versionHistory: history as unknown as Prisma.InputJsonValue,
+      },
+    });
+    await tx.labTestSample.deleteMany({
+      where: { labTestId: copy.id, tenantId },
+    });
+    await this.upsertTestChildren(tx, source.id, source.tenantId, {
+      tenantId,
+      branchId,
+      labTestId: copy.id,
+    });
+    await this.propagateTatToBranchLabTestCopies(tx, tenantId, branchId, [
+      {
+        branchTestId: copy.id,
+        prev: pickTat(copy),
+        next: pickTat(source),
+      },
+    ]);
+    return { result: 'updated', copyId: copy.id, prevCopy: copy };
   }
 
   /**
@@ -1846,7 +2312,24 @@ export class LabTestService {
     branchId: string,
     orphanSourceIds: string[],
     now: Date,
+    opts: { allLists?: boolean } = {},
   ): Promise<void> {
+    // `allLists` (Business Admin delete propagation): remove the copies from
+    // EVERY list of the branch, user duplicates included — the whole variant
+    // group goes, so no sibling promotion is needed. Default (orphan cleanup
+    // during import) stays Walk-in-only, non-duplicates only.
+    if (opts.allLists) {
+      await tx.branchLabTest.updateMany({
+        where: {
+          tenantId,
+          branchId,
+          deletedAt: null,
+          sourceLabTestId: { in: orphanSourceIds },
+        },
+        data: { deletedAt: now },
+      });
+      return;
+    }
     const walkIn = await tx.branchLabTestList.findFirst({
       where: { tenantId, branchId, isDefault: true, deletedAt: null },
       select: { id: true },
@@ -1945,8 +2428,11 @@ export class LabTestService {
    * given scope (`tenantId`/`branchId`/`masterDataId`/`source`) and a fresh
    * `versionHistory` v1. Child rows are read from the SOURCE's own scope
    * (`src.tenantId`) — which is NULL for a SITE_ADMIN template — so this serves
-   * both tenant→tenant cloning and SITE_ADMIN→tenant template adoption. Runs
-   * inside the caller's transaction (`tx`); the caller owns commit/rollback.
+   * both tenant→tenant cloning and SITE_ADMIN→tenant template adoption. On a
+   * template adoption the template's classification (SITE_ADMIN department /
+   * category / sub-category) is re-pointed at the tenant's own rows (see
+   * `adoptTemplateClassification`). Runs inside the caller's transaction (`tx`);
+   * the caller owns commit/rollback.
    * @returns the newly-created lab test core row
    */
   private async clonePersistTest(
@@ -1967,9 +2453,16 @@ export class LabTestService {
     // Track provenance only when adopting a SITE_ADMIN template into a tenant;
     // a tenant→tenant clone (e.g. between master datas) keeps `clonedFromId` NULL.
     const clonedFromId = src.source === DataSource.SITE_ADMIN ? src.id : null;
+    // A template's classification points at SITE_ADMIN catalogue rows; the
+    // tenant copy must point at the tenant's own department/category/sub-category.
+    const classification =
+      src.source === DataSource.SITE_ADMIN && tenantId
+        ? await this.adoptTemplateClassification(tx, src, tenantId)
+        : {};
     const newTest = await tx.labTest.create({
       data: {
         ...this.stripMeta(src),
+        ...classification,
         tenantId,
         branchId,
         masterDataId,
@@ -1988,6 +2481,129 @@ export class LabTestService {
       labTestId: newTest.id,
     });
     return newTest;
+  }
+
+  /**
+   * Re-point a SITE_ADMIN template's classification (department / category /
+   * sub-category templates) at the tenant's own rows, for a tenant copy of the
+   * template (import, clone, sync, panel adoption). Resolved in order department →
+   * category → sub-category so a parent adopted for one is reused by the next.
+   * Each ref resolves via `adoptCatalogueTemplate`; a ref whose template is gone
+   * resolves to null (left blank) so the import itself never fails on it.
+   * Runs inside the caller's tenant transaction.
+   * @param tx the caller's transaction client (already in `withTenant`)
+   * @param template the SITE_ADMIN template lab test being copied
+   * @param tenantId the target tenant
+   */
+  private async adoptTemplateClassification(
+    tx: Prisma.TransactionClient,
+    template: Pick<LabTest, 'departmentId' | 'categoryId' | 'subCategoryId'>,
+    tenantId: string,
+  ): Promise<{
+    departmentId: string | null;
+    categoryId: string | null;
+    subCategoryId: string | null;
+  }> {
+    const adopt = (model: CatalogueModel, id: string | null) =>
+      id ? this.adoptCatalogueTemplate(tx, model, id, tenantId) : null;
+    const departmentId = await adopt('department', template.departmentId);
+    const categoryId = await adopt('category', template.categoryId);
+    const subCategoryId = await adopt('subCategory', template.subCategoryId);
+    return { departmentId, categoryId, subCategoryId };
+  }
+
+  /**
+   * The tenant's row for one SITE_ADMIN catalogue template, adopting it if needed:
+   *  1. the tenant's existing copy of the template (`clonedFromId`);
+   *  2. else a live tenant row with the same name (case-insensitive) — linked to
+   *     the template (`clonedFromId` set, if it had none) so the clone services'
+   *     own parent cascade reuses it instead of inserting a duplicate name;
+   *  3. else the template's parent (category → department, sub-category →
+   *     category or department) is resolved the same way first, then the
+   *     template is cloned by its service's `cloneTemplateWithinTx`.
+   * @returns the tenant row id, or null when the template (or its parent) is no
+   *   longer a live SITE_ADMIN template
+   */
+  private async adoptCatalogueTemplate(
+    tx: Prisma.TransactionClient,
+    model: CatalogueModel,
+    templateId: string,
+    tenantId: string,
+  ): Promise<string | null> {
+    const rows = tx[model] as unknown as CatalogueTemplateDelegate;
+    const copy = await rows.findFirst({
+      where: { tenantId, clonedFromId: templateId, deletedAt: null },
+      select: { id: true },
+    });
+    if (copy?.id) return copy.id;
+
+    const template = await rows.findFirst({
+      where: { id: templateId, tenantId: null, deletedAt: null },
+      select: { name: true, ...CATALOGUE_PARENT_SELECT[model] },
+    });
+    if (!template?.name) return null;
+
+    const sameName = await rows.findFirst({
+      where: {
+        tenantId,
+        name: { equals: template.name, mode: 'insensitive' },
+        deletedAt: null,
+      },
+      select: { id: true, clonedFromId: true },
+    });
+    if (sameName?.id) {
+      if (!sameName.clonedFromId) {
+        await rows.update({
+          where: { id: sameName.id },
+          data: { clonedFromId: templateId },
+        });
+      }
+      return sameName.id;
+    }
+
+    // Resolve the parent first (reuse / link / adopt), so the clone service's
+    // own parent cascade finds it by `clonedFromId`.
+    if (
+      template.departmentId &&
+      !(await this.adoptCatalogueTemplate(
+        tx,
+        'department',
+        template.departmentId,
+        tenantId,
+      ))
+    ) {
+      return null;
+    }
+    if (
+      template.categoryId &&
+      !(await this.adoptCatalogueTemplate(
+        tx,
+        'category',
+        template.categoryId,
+        tenantId,
+      ))
+    ) {
+      return null;
+    }
+    const cloned =
+      model === 'department'
+        ? await this.departmentService.cloneTemplateWithinTx(
+            tx,
+            templateId,
+            tenantId,
+          )
+        : model === 'category'
+          ? await this.categoryService.cloneTemplateWithinTx(
+              tx,
+              templateId,
+              tenantId,
+            )
+          : await this.subCategoryService.cloneTemplateWithinTx(
+              tx,
+              templateId,
+              tenantId,
+            );
+    return cloned.id;
   }
 
   /**
@@ -2230,15 +2846,17 @@ export class LabTestService {
 
   /**
    * Create a SITE_ADMIN global template lab test (no tenant/branch/master data).
-   * Reuses `CreateLabTestDto` but forces the tenant-FK classification refs NULL
-   * (departments/categories/sub-categories are tenant-scoped, so a global
-   * template can't reference them) and `isMandatoryTest` false. Children are
-   * created with NULL tenant/branch. There is no tenant GUC, so this runs in a
-   * plain transaction (RLS lets a GUC-less SiteAdmin connection write NULL-tenant
-   * rows). Seeds `versionHistory` v1.
+   * Reuses `CreateLabTestDto`. Its classification (`departmentId` / `categoryId` /
+   * `subCategoryId`) may reference SITE_ADMIN department / category /
+   * sub-category templates (validated here); the mandatory-test refs are forced
+   * NULL and `isMandatoryTest` false (see `TEMPLATE_NULLED_MANDATORY_REFS`).
+   * Children are created with NULL tenant/branch. There is no tenant GUC, so this
+   * runs in a plain transaction (RLS lets a GUC-less SiteAdmin connection write
+   * NULL-tenant rows). Seeds `versionHistory` v1.
    * @param actorId site-admin id recorded as `modifiedBy` on v1 (or null)
-   * @param dto validated payload (classification refs ignored)
-   * @throws ValidationException on a cross-field invariant violation
+   * @param dto validated payload (mandatory-test refs ignored)
+   * @throws ValidationException on a cross-field invariant violation, or a
+   *   classification id that isn't a live SITE_ADMIN template
    * @throws LabTestNameConflictException / LabTestCodeConflictException / LabTestParamCodeConflictException
    */
   async createTemplate(
@@ -2255,6 +2873,11 @@ export class LabTestService {
       repeatIntervalValue: dto.repeatIntervalValue ?? null,
       repeatIntervalUnit: dto.repeatIntervalUnit ?? null,
     });
+    await this.assertCatalogueRefs(null, {
+      departmentId: dto.departmentId,
+      categoryId: dto.categoryId,
+      subCategoryId: dto.subCategoryId,
+    });
     (dto.resultParams ?? []).forEach((p) => this.assertParam(p));
     this.assertFormulaSet(dto.resultParams ?? []);
     const ageRestriction = resolveAgeRestriction(dto);
@@ -2267,7 +2890,7 @@ export class LabTestService {
           data: {
             ...scalars,
             ...ageRestriction,
-            ...TEMPLATE_NULLED_REFS,
+            ...TEMPLATE_NULLED_MANDATORY_REFS,
             tenantId: null,
             branchId: null,
             masterDataId: null,
@@ -2292,9 +2915,10 @@ export class LabTestService {
    * List SITE_ADMIN template lab tests for the configurable listing screen.
    * Supports `search` (testName/testCode), `status` → `isActive`, and the same
    * `view` projection as the tenant `listForView` (defaults to DEFAULT). The view
-   * projection runs with a NULL tenant — templates have no classification, so
-   * those denormalised name columns come back null; child-centric views
-   * (SAMPLE/RESULTS/REFERENCE_*) read the template's NULL-tenant children.
+   * projection runs with a NULL tenant — the denormalised department / category /
+   * sub-category names resolve from the SITE_ADMIN catalogue templates (null when
+   * unset); child-centric views (SAMPLE/RESULTS/REFERENCE_*) read the template's
+   * NULL-tenant children.
    * Classification/`sampleType` filters don't apply to templates and are ignored.
    * @param query view + search + status + pagination
    */
@@ -2376,9 +3000,11 @@ export class LabTestService {
 
   /**
    * Update a SITE_ADMIN template lab test (same child-replacement semantics as
-   * `update`). Classification refs stay NULL. Runs in a plain transaction.
+   * `update`). Classification refs follow the partial-update contract (omitted =
+   * unchanged, `null` = cleared) and must reference live SITE_ADMIN catalogue
+   * templates; the mandatory-test refs stay NULL. Runs in a plain transaction.
    * @param labTestId template id
-   * @param dto partial update (classification refs ignored)
+   * @param dto partial update (mandatory-test refs ignored)
    * @throws LabTestNotFoundException / ValidationException / conflict exceptions
    */
   async updateTemplate(
@@ -2399,6 +3025,11 @@ export class LabTestService {
       repeatIntervalUnit:
         dto.repeatIntervalUnit ?? existing.repeatIntervalUnit ?? null,
     });
+    await this.assertCatalogueRefs(null, {
+      departmentId: dto.departmentId,
+      categoryId: dto.categoryId,
+      subCategoryId: dto.subCategoryId,
+    });
     (dto.resultParams ?? []).forEach((p) => this.assertParam(p));
     this.assertFormulaSet(dto.resultParams ?? []);
     const ageRestriction = resolveAgeRestriction(dto, existing);
@@ -2409,7 +3040,11 @@ export class LabTestService {
       await this.prisma.$transaction(async (tx) => {
         await tx.labTest.update({
           where: { id: labTestId },
-          data: { ...scalars, ...ageRestriction, ...TEMPLATE_NULLED_REFS },
+          data: {
+            ...scalars,
+            ...ageRestriction,
+            ...TEMPLATE_NULLED_MANDATORY_REFS,
+          },
         });
         if (samples !== undefined) {
           await tx.labTestSample.updateMany({
@@ -2639,6 +3274,8 @@ export class LabTestService {
    * already saved against it) — see that method's doc. Identity
    * (`id`/`tenantId`/`branchId`/`masterDataId`/`source`/`clonedFromId`) is
    * preserved, `versionHistory` is bumped, and `templateSyncedAt` is stamped.
+   * The template's department / category / sub-category are re-pointed at the
+   * tenant's own rows (`adoptTemplateClassification`).
    * Hand-created tests (`clonedFromId = null`) are never touched. Each test is
    * synced in its own transaction so one failure never aborts the batch.
    * @param tenantId tenant scope (from the JWT)
@@ -2705,11 +3342,17 @@ export class LabTestService {
           });
           // Full overwrite of scalars from the template; identity + provenance
           // are preserved via `stripMeta` (it drops id/tenant/branch/masterData/
-          // source/clonedFromId/templateSyncedAt/versionHistory).
+          // source/clonedFromId/templateSyncedAt/versionHistory). The template's
+          // SITE_ADMIN classification is re-pointed at the tenant's own rows.
           await tx.labTest.update({
             where: { id: test.id },
             data: {
               ...this.stripMeta(template),
+              ...(await this.adoptTemplateClassification(
+                tx,
+                template,
+                tenantId,
+              )),
               templateSyncedAt: new Date(),
               versionHistory: history as unknown as Prisma.InputJsonValue,
             },
@@ -2810,7 +3453,11 @@ export class LabTestService {
     tenantId: string,
     dto: BulkEditLabTestsDto,
   ): Promise<BulkEditResult> {
-    await this.masterDataService.findById(masterDataId, tenantId);
+    const masterData = await this.masterDataService.findById(
+      masterDataId,
+      tenantId,
+    );
+    const isBranchMasterData = masterData.branchId !== null;
 
     const items = dto.data;
     const ids = items.map((i) => i.labTestId);
@@ -2840,6 +3487,10 @@ export class LabTestService {
 
     for (const { labTestId, changes } of edits) {
       const test = testById.get(labTestId)!;
+      // Branch Admin may deactivate but never reactivate a test (spec §3).
+      if (isBranchMasterData && changes.isActive === true && !test.isActive) {
+        throw new BranchTestReactivationForbiddenException(labTestId);
+      }
       this.assertCoreInvariants({
         priceMsrp: changes.priceMsrp ?? test.priceMsrp,
         priceMaximum: changes.priceMaximum ?? test.priceMaximum,
@@ -5483,10 +6134,10 @@ export class LabTestService {
     const key = (r: {
       method?: string | null;
       gender?: ReferenceGender | null;
-      ageFrom?: number;
-      ageFromUnit?: AgeUnit;
-      ageTo?: number;
-      ageToUnit?: AgeUnit;
+      ageFrom?: number | null;
+      ageFromUnit?: AgeUnit | null;
+      ageTo?: number | null;
+      ageToUnit?: AgeUnit | null;
     }): string => {
       const { from, to } = this.ageBoundsOf(r);
       return `${(r.method ?? '').trim()}\u0000${r.gender ?? ReferenceGender.ALL}\u0000${ageRangeKey(from, to)}`;
@@ -5508,6 +6159,54 @@ export class LabTestService {
       delete copy[key];
     }
     return copy;
+  }
+
+  /**
+   * Build the scalar UPDATE payload for syncing a Tenant Master Data test onto an
+   * existing Branch Master Data copy. Starts from `stripMeta` (all scalars,
+   * identity/scope dropped) and — unless `overrideBranchEditable` — also drops the
+   * {@link BRANCH_EDITABLE_TEST_KEYS} so the branch's own pricing/TAT/schedule/
+   * template/flag customisations survive the sync. Business-owned fields always
+   * win. The caller still sets `sourceMasterLabTestId` / `versionHistory`.
+   * @param src the tenant (source) lab test row
+   * @param overrideBranchEditable when true, branch-editable columns are also overwritten (Import = "Yes")
+   */
+  private buildBranchSyncData(
+    src: LabTest,
+    overrideBranchEditable: boolean,
+  ): Record<string, unknown> {
+    const data = this.stripMeta(src);
+    if (!overrideBranchEditable) {
+      for (const key of BRANCH_EDITABLE_TEST_KEYS) {
+        delete data[key];
+      }
+    }
+    return data;
+  }
+
+  /**
+   * Reconcile prices on a branch-editable-preserving sync. `priceMsrp` is
+   * business-owned (synced) but `priceMaximum`/`priceMinimum` are branch-editable
+   * (preserved), so a Business Admin lowering the MSRP below a branch's kept
+   * maximum would break the DB CHECKs (`price_minimum <= price_maximum <=
+   * price_msrp`). Clamp the kept max/min down onto the new MSRP so the sync never
+   * fails on a lowered ceiling. No-op when the branch prices are overwritten
+   * anyway (`overrideBranchEditable` — the source row is already consistent).
+   * Mutates `data` in place.
+   */
+  private clampBranchPrices(
+    data: Record<string, unknown>,
+    copy: LabTest,
+    overrideBranchEditable: boolean,
+  ): void {
+    if (overrideBranchEditable) return;
+    const msrp = (data.priceMsrp as number | undefined) ?? copy.priceMsrp;
+    if (copy.priceMaximum > msrp) {
+      data.priceMaximum = msrp;
+      if (copy.priceMinimum > msrp) {
+        data.priceMinimum = msrp;
+      }
+    }
   }
 
   /** Build the seed v1 version entry for a freshly-created test. */
@@ -5592,15 +6291,16 @@ export class LabTestService {
 
   /**
    * Check whether a catalogue row (department / category / sub-category) exists
-   * as an active row of the given tenant.
-   * @param tenantId tenant scope
+   * as an active row of the given tenant — or, for `tenantId = null`, as a live
+   * SITE_ADMIN global template (templates are the only NULL-tenant rows).
+   * @param tenantId tenant scope, or null for the SITE_ADMIN template catalogue
    * @param model which catalogue table to look in
    * @param id the id to look up
-   * @returns true if a live row of this tenant has that id
+   * @returns true if a live row of this scope has that id
    */
   private async catalogueRowExists(
-    tenantId: string,
-    model: 'department' | 'category' | 'subCategory',
+    tenantId: string | null,
+    model: CatalogueModel,
     id: string,
   ): Promise<boolean> {
     const where = { id, tenantId, deletedAt: null };
@@ -5623,16 +6323,17 @@ export class LabTestService {
 
   /**
    * Validate that any provided classification / mandatory-test catalogue refs
-   * point at an active row of the caller's tenant. These columns are real
-   * foreign keys (CLAUDE.md §4.7), so an unknown id would otherwise surface as a
-   * raw DB error instead of a clean 400.
-   * @param tenantId tenant scope
+   * point at an active row of the caller's tenant (or, for a SITE_ADMIN template,
+   * `tenantId = null`, at a live SITE_ADMIN catalogue template). These columns are
+   * real foreign keys (CLAUDE.md §4.7), so an unknown id would otherwise surface
+   * as a raw DB error instead of a clean 400.
+   * @param tenantId tenant scope, or null for a SITE_ADMIN template
    * @param refs the dept/cat/subcat ids from the payload (any may be
    *   undefined/null = not being set)
-   * @throws ValidationException if a provided id is not a live row of this tenant
+   * @throws ValidationException if a provided id is not a live row of this scope
    */
   private async assertCatalogueRefs(
-    tenantId: string,
+    tenantId: string | null,
     refs: {
       departmentId?: string | null;
       categoryId?: string | null;
@@ -5643,12 +6344,7 @@ export class LabTestService {
     },
   ): Promise<void> {
     const checks: ReadonlyArray<
-      [
-        string | null | undefined,
-        'department' | 'category' | 'subCategory',
-        string,
-        string,
-      ]
+      [string | null | undefined, CatalogueModel, string, string]
     > = [
       [refs.departmentId, 'department', 'departmentId', 'department'],
       [refs.categoryId, 'category', 'categoryId', 'category'],
@@ -5770,10 +6466,10 @@ export class LabTestService {
       method?: string;
       unit?: string;
       gender?: ReferenceGender;
-      ageFrom?: number;
-      ageFromUnit?: AgeUnit;
-      ageTo?: number;
-      ageToUnit?: AgeUnit;
+      ageFrom?: number | null;
+      ageFromUnit?: AgeUnit | null;
+      ageTo?: number | null;
+      ageToUnit?: AgeUnit | null;
       isDefault?: boolean;
     }>,
     parameterCode: string,
@@ -5917,10 +6613,10 @@ export class LabTestService {
    * @throws ValidationException when Age From is later than Age To for some birth date
    */
   private assertAgeBounds(r: {
-    ageFrom?: number;
-    ageFromUnit?: AgeUnit;
-    ageTo?: number;
-    ageToUnit?: AgeUnit;
+    ageFrom?: number | null;
+    ageFromUnit?: AgeUnit | null;
+    ageTo?: number | null;
+    ageToUnit?: AgeUnit | null;
   }): void {
     const from = {
       value: r.ageFrom ?? 0,
@@ -5940,10 +6636,10 @@ export class LabTestService {
    * calendar (see `common/utils/age-bounds.util.ts`), never converted to a fixed number of days.
    */
   private ageBoundsOf(r: {
-    ageFrom?: number;
-    ageFromUnit?: AgeUnit;
-    ageTo?: number;
-    ageToUnit?: AgeUnit;
+    ageFrom?: number | null;
+    ageFromUnit?: AgeUnit | null;
+    ageTo?: number | null;
+    ageToUnit?: AgeUnit | null;
   }): { from: AgeBound; to: AgeBound } {
     return {
       from: { value: r.ageFrom ?? 0, unit: r.ageFromUnit ?? AgeUnit.YEARS },
@@ -5986,10 +6682,10 @@ export class LabTestService {
       method?: string;
       unit?: string;
       gender?: ReferenceGender;
-      ageFrom?: number;
-      ageFromUnit?: AgeUnit;
-      ageTo?: number;
-      ageToUnit?: AgeUnit;
+      ageFrom?: number | null;
+      ageFromUnit?: AgeUnit | null;
+      ageTo?: number | null;
+      ageToUnit?: AgeUnit | null;
       lowerLimit?: number;
       upperLimit?: number;
     }>,
@@ -6019,10 +6715,10 @@ export class LabTestService {
   private assertNoRangeOverlapWithinGroup(
     group: Array<{
       gender?: ReferenceGender;
-      ageFrom?: number;
-      ageFromUnit?: AgeUnit;
-      ageTo?: number;
-      ageToUnit?: AgeUnit;
+      ageFrom?: number | null;
+      ageFromUnit?: AgeUnit | null;
+      ageTo?: number | null;
+      ageToUnit?: AgeUnit | null;
       lowerLimit?: number;
       upperLimit?: number;
     }>,
@@ -6101,6 +6797,10 @@ export class LabTestService {
     ) {
       return;
     }
+    const classification = this.classificationConflictOf(e);
+    if (classification) {
+      throw classification;
+    }
     const rawTarget = (e.meta as { target?: unknown } | undefined)?.target;
     const target = Array.isArray(rawTarget)
       ? rawTarget.join(',')
@@ -6135,6 +6835,13 @@ export class LabTestService {
       e instanceof Prisma.PrismaClientKnownRequestError &&
       e.code === 'P2002'
     ) {
+      const classification = this.classificationConflictOf(e);
+      if (classification) {
+        // The readable text lives in the response body (`HttpException.message`
+        // is only the class name here).
+        return (classification.getResponse() as { error: { message: string } })
+          .error.message;
+      }
       const rawTarget = (e.meta as { target?: unknown } | undefined)?.target;
       const target = Array.isArray(rawTarget)
         ? rawTarget.join(',')
@@ -6150,5 +6857,24 @@ export class LabTestService {
       return `Test name "${testName}" already exists in this master data`;
     }
     return 'Unexpected error while importing this test';
+  }
+
+  /**
+   * A unique violation raised while adopting a template's department / category /
+   * sub-category into the tenant (see `adoptCatalogueTemplate`) — identified by
+   * the Prisma model the violation came from — as a typed 409; null otherwise.
+   */
+  private classificationConflictOf(
+    e: Prisma.PrismaClientKnownRequestError,
+  ): LabTestClassificationConflictException | null {
+    const labels: Record<string, 'department' | 'category' | 'sub-category'> = {
+      Department: 'department',
+      Category: 'category',
+      SubCategory: 'sub-category',
+    };
+    const modelName = (e.meta as { modelName?: unknown } | undefined)
+      ?.modelName;
+    const label = typeof modelName === 'string' ? labels[modelName] : undefined;
+    return label ? new LabTestClassificationConflictException(label) : null;
   }
 }

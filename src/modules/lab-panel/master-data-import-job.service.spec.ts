@@ -2,6 +2,7 @@ import { MasterDataImportJobStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataImportConflictException } from '../lab-test/exceptions/lab-test.exceptions';
 import {
+  MASTER_DATA_SYNC_ADDITIVE,
   MasterDataSyncHooks,
   MasterDataSyncProgressEvent,
 } from '../lab-test/master-data-sync-progress';
@@ -227,7 +228,13 @@ describe('MasterDataImportJobService', () => {
       events: MasterDataSyncProgressEvent[],
       fail?: { at: 'before' | 'after'; error: unknown },
     ) =>
-    async (_t: string, _b: string, _a: string, hooks: MasterDataSyncHooks) => {
+    async (
+      _t: string,
+      _b: string,
+      _a: string,
+      _options: unknown,
+      hooks: MasterDataSyncHooks,
+    ) => {
       for (const e of events) await hooks.onProgress?.(e);
       if (fail?.at === 'before') throw fail.error;
       await hooks.beforeCommit?.(
@@ -249,7 +256,7 @@ describe('MasterDataImportJobService', () => {
 
   it('start() creates a RUNNING job and returns it without waiting for the sync', async () => {
     sync.mockReturnValue(new Promise(() => undefined)); // never settles
-    const view = await service.start('t1', 'b1', 'p1');
+    const view = await service.start('t1', 'b1', 'p1', false);
     expect(view).toMatchObject({ id: 'job-1', status: 'RUNNING' });
     expect(prisma.masterDataImportJob.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -260,10 +267,16 @@ describe('MasterDataImportJobService', () => {
         }) as unknown,
       }),
     );
-    expect(sync).toHaveBeenCalledWith('t1', 'b1', 'p1', {
-      onProgress: expect.any(Function) as unknown,
-      beforeCommit: expect.any(Function) as unknown,
-    });
+    expect(sync).toHaveBeenCalledWith(
+      't1',
+      'b1',
+      'p1',
+      MASTER_DATA_SYNC_ADDITIVE,
+      {
+        onProgress: expect.any(Function) as unknown,
+        beforeCommit: expect.any(Function) as unknown,
+      },
+    );
   });
 
   it.each([
@@ -282,7 +295,9 @@ describe('MasterDataImportJobService', () => {
         id: 'job-0',
         branchId: runningBranch,
       });
-      await expect(service.start('t1', 'b1', 'p1')).rejects.toMatchObject({
+      await expect(
+        service.start('t1', 'b1', 'p1', false),
+      ).rejects.toMatchObject({
         status: 409,
         response: {
           error: {
@@ -480,7 +495,7 @@ describe('MasterDataImportJobService', () => {
 
   it('start() records which process slot runs the job', async () => {
     sync.mockReturnValue(new Promise(() => undefined));
-    await service.start('t1', 'b1', 'p1');
+    await service.start('t1', 'b1', 'p1', false);
     const [[arg]] = prisma.masterDataImportJob.create.mock.calls as [
       [{ data: { runner: string } }],
     ];

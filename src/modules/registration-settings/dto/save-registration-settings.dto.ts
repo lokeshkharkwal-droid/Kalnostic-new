@@ -8,10 +8,19 @@ import {
   IsEnum,
   IsInt,
   IsNumber,
-  IsOptional,
   Max,
   Min,
+  ValidateIf,
 } from 'class-validator';
+import { RawBoolean } from '../../../common/decorators/raw-boolean.decorator';
+
+/**
+ * The field may be left out (it keeps its saved value), but an explicit `null` is
+ * validated and refused: every setting column is required, so `@IsOptional()`, which
+ * also skips `null`, let it through to a 500.
+ */
+const MayBeLeftOut = () =>
+  ValidateIf((_dto: object, value: unknown) => value !== undefined);
 
 /**
  * Save/upsert payload for the active branch's Registration settings. All
@@ -22,272 +31,333 @@ import {
  */
 export class SaveRegistrationSettingsDto {
   // ── General ──
-  @IsOptional() @IsBoolean() General_AllowAddPatientPhoto?: boolean;
-  @IsOptional() @IsBoolean() General_ViewMedicalHistory?: boolean;
-  @IsOptional() @IsBoolean() General_ViewPastOrders?: boolean;
-  @IsOptional() @IsBoolean() General_AllowEditingOrderDate?: boolean;
-  @IsOptional() @IsBoolean() General_AllowEditingPaymentDate?: boolean;
-  @IsOptional() @IsEnum(PaymentMode) General_DefaultPaymentMode?: PaymentMode;
+  @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  General_AllowAddPatientPhoto?: boolean;
+  @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  General_ViewMedicalHistory?: boolean;
+  @MayBeLeftOut() @RawBoolean() @IsBoolean() General_ViewPastOrders?: boolean;
+  @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  General_AllowEditingOrderDate?: boolean;
+  @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  General_AllowEditingPaymentDate?: boolean;
+  @MayBeLeftOut() @IsEnum(PaymentMode) General_DefaultPaymentMode?: PaymentMode;
 
   // ── Order ID Configuration ──
-  @IsOptional()
+  @MayBeLeftOut()
   @IsEnum(ExternalIdFormat)
   OrderIdConfiguration_AutoIncrementExternalOrderIdFormat?: ExternalIdFormat;
 
   // ── Quotation (non-ID fields) ──
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(1)
   @Max(3650)
   Quotation_QuotationValidityValue?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsEnum(ExternalIdFormat)
   Quotation_AutoIncrementExternalQuoteIdFormat?: ExternalIdFormat;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsEnum(RepeatIntervalUnit)
   Quotation_QuotationValidityUnit?: RepeatIntervalUnit;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   Quotation_AllowDuplicationOfExpiredQuotation?: boolean;
 
   // ── Charges & Deductions ──
-  @IsOptional()
+  @MayBeLeftOut()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   ChargesAndDeductions_VisitChargesAmount?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_VisitChargesEditable?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   ChargesAndDeductions_SampleCollectionChargesAmount?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_SampleCollectionChargesEditable?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowWalletDeduction?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(0)
   @Max(100)
   ChargesAndDeductions_MaximumWalletDeductionPercent?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowLoyaltyDeduction?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   ChargesAndDeductions_MaximumLoyaltyPointsEquivalentAmount?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowClearPreviousDues?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowOrderWithoutClearingPreviousDues?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(0)
   @Max(100)
   ChargesAndDeductions_MinimumPreviousDuesPercentToClear?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowPartialBilling?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(0)
   @Max(100)
   ChargesAndDeductions_MinimumPercentOfNetAmountToProceed?: number;
 
-  @IsOptional() @IsBoolean() ChargesAndDeductions_TdsApplicable?: boolean;
+  @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  ChargesAndDeductions_TdsApplicable?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(0)
   @Max(100)
   ChargesAndDeductions_MinimumTdsPercent?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(0)
   @Max(100)
   ChargesAndDeductions_MaximumTdsPercent?: number;
 
-  @IsOptional() @IsBoolean() ChargesAndDeductions_AllowDiscounts?: boolean;
+  @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  ChargesAndDeductions_AllowDiscounts?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(0)
   @Max(100)
   ChargesAndDeductions_MinimumDiscountPercent?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(0)
   @Max(100)
   ChargesAndDeductions_MaximumDiscountPercent?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowLineItemDiscount?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(0)
   @Max(100)
   ChargesAndDeductions_MinimumLineItemDiscountPercent?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsInt()
   @Min(0)
   @Max(100)
   ChargesAndDeductions_MaximumLineItemDiscountPercent?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowPartialBillingOfDiscountedOrder?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowOrderDiscountOnly?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowLineDiscountOnly?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ChargesAndDeductions_AllowBothOrderAndLineDiscount?: boolean;
 
   // ── Cancellation & Refund ──
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   CancellationAndRefund_AllowOrderCancellation?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   CancellationAndRefund_AllowPartialCancellation?: boolean;
 
-  @IsOptional() @IsBoolean() CancellationAndRefund_AllowRefund?: boolean;
+  @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  CancellationAndRefund_AllowRefund?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   CancellationAndRefund_AllowPartialRefund?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   CancellationAndRefund_CancellationChargesApplicable?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   CancellationAndRefund_CancellationChargesAmount?: number;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   CancellationAndRefund_RefundChargesApplicable?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   CancellationAndRefund_RefundChargesAmount?: number;
 
   // ── Referral & Staff Permissions ──
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ReferralAndStaffPermissions_AllowAddReferral?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ReferralAndStaffPermissions_AllowAddReferralPanel?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ReferralAndStaffPermissions_AllowAddInternalReferralUser?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ReferralAndStaffPermissions_AllowAddExternalReferralUser?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ReferralAndStaffPermissions_AllowAddDoctorName?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ReferralAndStaffPermissions_AllowAddRadiologistName?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ReferralAndStaffPermissions_AllowAddRadiologyTechnicianName?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   ReferralAndStaffPermissions_AllowAddPhlebotomistName?: boolean;
 
   // ── Billing Menu ──
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   BillingMenu_AllowCollectionOfAmountByOtherUser?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   BillingMenu_AllowCancellationByOtherUser?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   BillingMenu_AllowBillCopyPrintForPaidBillingsOnly?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   BillingMenu_AllowOtherUserToEditQuotation?: boolean;
 
   // ── Appointment ──
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   Appointment_AllowCheckInForPaidAppointmentsOnly?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   Appointment_AllowProgressOfUnpaidAndPartialPaidAppointments?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsEnum(ExternalIdFormat)
   Appointment_AutoIncrementExternalAppointmentIdFormat?: ExternalIdFormat;
 
   // ── Patients / UMID ──
-  @IsOptional() @IsBoolean() Patients_AllowMergingTwoPatients?: boolean;
+  @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  Patients_AllowMergingTwoPatients?: boolean;
 
-  @IsOptional() @IsBoolean() Patients_AllowB2bPatientWithoutMobile?: boolean;
+  @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  Patients_AllowB2bPatientWithoutMobile?: boolean;
 
-  @IsOptional()
+  @MayBeLeftOut()
   @IsEnum(ExternalIdFormat)
   Patients_AutoIncrementExternalPatientIdFormat?: ExternalIdFormat;
 
   // ── Emergency Pricing ── (independent toggles; see EmergencyPricingService)
   /** Emergency-price orders created outside the branch's operating hours. */
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   EmergencyPricing_ApplyEmergencyPricesInNonOperatingHours?: boolean;
 
   /** Emergency-price every order, at any time of day. */
-  @IsOptional()
+  @MayBeLeftOut()
+  @RawBoolean()
   @IsBoolean()
   EmergencyPricing_OverrideEmergencyPrices?: boolean;
 }

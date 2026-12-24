@@ -1,0 +1,44 @@
+meta {
+  name: 43 Clear Group Results
+  type: http
+  seq: 43
+}
+
+post {
+  url: {{baseUrl}}/lab-reports/{{labReportId}}/clear-group-results
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "groupName": "Second 24H"
+  }
+}
+
+docs {
+  "Clear Results" (CR-04 v4.0): empty EVERY value of ONE result group (a parameter's `groupName`), whatever put it there:
+  a typed value, a default value, an analyzer value or a calculated value. Only while the values can be edited (Pending,
+  Partial Pending, Saved); any other status: 409 `LAB_REPORT_RESULTS_NOT_EDITABLE`, nothing written.
+
+  Needs the permission "Enter result" (the same as typing a value). Staff only.
+
+  Every parameter of the group ends with an explicit EMPTY reading (a parameter with no row yet gets one), so a configured
+  default value does not show again. A calculated value is worked out again by the NEXT save while the values it depends on
+  are filled (that is the formula, not a leftover). The group's Notes and Overall Results are left alone. The frozen print
+  look of a cleared reading is dropped. The group's tick box (`unprintedGroups`) is not changed.
+
+  Audit Trail (`lab_report_history`, action `RESULTS_CLEARED`): one line per value that held something, with what it was
+  ("Cleared \"Colonies 48h\" in group \"Second 24H\": 12 -> (empty)"); one line "it had no values" when it held nothing.
+
+  Returns the report (the same shape as `GET /lab-reports/:id`).
+
+  An UNCHECKED group is locked (the Check box, change of 2026-12-21): Clear Results on it is refused with 409 `LAB_REPORT_GROUP_NOT_CHECKED`, nothing written. Check the group first.
+
+  404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409 `LAB_REPORT_RESULTS_NOT_EDITABLE`. 409 `LAB_REPORT_GROUP_NOT_CHECKED`.
+  422 `LAB_REPORT_GROUP_NOT_FOUND` when the test has no group with that name.
+}

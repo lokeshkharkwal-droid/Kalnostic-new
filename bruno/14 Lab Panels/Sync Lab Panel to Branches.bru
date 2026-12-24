@@ -1,0 +1,41 @@
+meta {
+  name: Sync Lab Panel to Branches
+  seq: 9
+  type: http
+}
+
+post {
+  url: {{baseUrl}}/master-data/{{masterDataId}}/lab-panels/{{labPanelId}}/sync-to-branches
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+vars:pre-request {
+  masterDataId: 3bebbd8d-eef4-4bfa-88f3-3aff4a4a4516
+  labPanelId: 7304fcdc-3c2a-4ee9-9837-7bbde89ca922
+}
+
+docs {
+  The **"second API"** of the Business Admin edit → sync flow (spec §4). Call it
+  right AFTER saving a Tenant Master Data lab-panel edit/delete (`:masterDataId` must
+  be the tenant-level master data). Propagates the change to **every branch** that
+  already holds a copy of this panel:
+
+  - **Edited (active) source** → each matching branch copy (matched by
+    `sourceMasterLabPanelId`, then `panelCode`) is overwritten (panels are fully
+    business-owned — all fields sync) and its membership is rebuilt, remapped onto
+    the branch's own test copies (members with no branch copy are dropped).
+  - **Soft-deleted source** (after `DELETE`) → each branch copy is soft-deleted.
+  - **Brand-new panel** → NOT pushed; branches pull it via "Import Master Data".
+
+  Each branch runs in its own transaction. Returns `{ branchesUpdated, branchesDeleted }`.
+
+  🔒 **RBAC:** requires ANY of `business_admin:master_data__update_lab_panel`,
+  `business_admin:master_data__edit_the_panel` (same as Update Lab Panel) — enforced by
+  `PermissionGuard`. 404 `LAB_PANEL_NOT_FOUND` if the panel isn't in that master data /
+  tenant.
+}

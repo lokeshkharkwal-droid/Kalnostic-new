@@ -12,6 +12,7 @@ get {
 
 params:query {
   patientId: {{patientId}}
+  ~excludeOrderId: 
 }
 
 auth:bearer {
@@ -52,4 +53,16 @@ docs {
   the active branch — other branches' dues are never leaked. Branch + cross-branch
   permission come from the JWT. 422 `ORDER_PATIENT_NOT_FOUND` if the patient is not
   in the tenant.
+
+  **Whose orders count.** Only the orders the PATIENT is answerable for: an order billed to a referral
+  panel (any panel type: Credit, Cash or Prepaid) is the panel's due and is left out, and so is an order
+  on an active finance invoice (its money goes through the invoice). Taking the panel off an order, or
+  cancelling its invoice, makes the order the patient's due again. Money already REFUNDED counts as owed
+  again (an order that was paid 500 and refunded 500 still owes its whole amount). The same rule drives the
+  Create Order previous-dues gate and the booking of `previousDuesCleared`, which never pays a panel's order
+  or an invoiced order.
+
+  Optional `excludeOrderId` (uuid): leaves that order out of every figure. The Update Order
+  screen sends the order being edited, so its own unpaid balance is not shown as "previous
+  dues" (the server leaves it out the same way when it saves). Omit it to count every order.
 }

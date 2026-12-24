@@ -1,0 +1,38 @@
+meta {
+  name: Initiate Payment (Public)
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/public/payments/PAYU/initiate/{{tenantId}}/{{branchId}}/{{orderId}}
+  body: none
+  auth: none
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().data;
+  if (data && data.merchantTxnId) {
+    bru.setEnvVar("merchantTxnId", data.merchantTxnId);
+  }
+}
+
+docs {
+  Start an online payment from the UNAUTHENTICATED public QR bill page (the patient
+  taps "Pay Online"). No JWT — the tenant/branch/order come from the URL and the
+  full ownership chain is re-validated (same model as **Public Patient Order**).
+  Always collects the full outstanding balance.
+
+  ## Path
+  `/public/payments/:provider/initiate/:tenantId/:branchId/:orderId` — `:provider`
+  is `PAYU`; the ids must be a real finalised `ORDER` with an outstanding balance.
+
+  ## Response `data`
+  Same `{ merchantTxnId, provider, redirect }` shape as the staff initiate — the
+  frontend auto-submits `redirect.fields` to `redirect.action` (PayU).
+
+  ## Errors
+  - `503 PAYMENT_GATEWAY_DISABLED` / `PAYMENT_GATEWAY_NOT_CONFIGURED` — not enabled/configured.
+  - `404` — the tenant/branch/order chain does not validate (generic, like the public order page).
+  - `422 PAYMENT_GATEWAY_NOTHING_TO_PAY` — no outstanding balance.
+}

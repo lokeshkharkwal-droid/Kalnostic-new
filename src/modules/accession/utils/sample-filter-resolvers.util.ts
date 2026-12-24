@@ -1,7 +1,8 @@
 import { LabReportStatus, Prisma } from '@prisma/client';
 import type { PrismaService } from '../../../prisma/prisma.service';
-import { deriveReportStatus } from '../../../common/utils/derive-report-status.util';
 import type { OrderReportStatus } from '../../../common/utils/derive-report-status.util';
+import { labTestIdsInClassification } from '../../../common/utils/classification-test-ids.util';
+import { orderIdsWithOrderStatus } from '../../../common/utils/order-overall-status.util';
 import type { ResolvedSampleFilters } from './sample-filters.util';
 import { reportForSample, type OverviewReportRef } from './order-overview.util';
 import { loadSampleReportLinks } from './sample-report-links.util';
@@ -51,123 +52,11 @@ export async function resolveAsyncSampleFilters(
     resolved.orderStatusOrderIds = await orderIdsWithOrderStatus(
       prisma,
       tenantId,
-      sampleScope,
+      { orderSamples: { some: sampleScope } },
       filters.orderStatus,
     );
   }
   return resolved;
-}
-
-/**
- * Ids of the orders (that have a sample in `sampleScope`) whose overall report status
- * is `status` - the Order Console's "Order Status". The rule is `deriveReportStatus`
- * itself, run over each candidate order, instead of a second hand-written copy that
- * could drift (it needs each panel's real member count, which no relation filter
- * can express). Bill-only items never enter the lab workflow, so - as in the Order
- * Console - they are left out of the derivation.
- */
-async function orderIdsWithOrderStatus(
-  prisma: Pick<PrismaService, 'withTenant'>,
-  tenantId: string,
-  sampleScope: Prisma.OrderSampleWhereInput,
-  status: OrderReportStatus,
-): Promise<string[]> {
-  return prisma.withTenant(tenantId, async (tx) => {
-    const candidates = await tx.order.findMany({
-      where: {
-        tenantId,
-        deletedAt: null,
-        orderSamples: { some: sampleScope },
-      },
-      select: {
-        id: true,
-        items: {
-          where: { deletedAt: null },
-          select: {
-            branchLabTest: { select: { isBillOnlyTest: true } },
-            branchLabPanel: { select: { id: true, isBillOnlyTest: true } },
-            labReports: {
-              where: { deletedAt: null },
-              select: { status: true, memberBranchLabTestId: true },
-            },
-          },
-        },
-      },
-    });
-    const workflowItems = (c: (typeof candidates)[number]) =>
-      c.items.filter(
-        (it) =>
-          !it.branchLabTest?.isBillOnlyTest &&
-          !it.branchLabPanel?.isBillOnlyTest,
-      );
-    const panelIds = [
-      ...new Set(
-        candidates
-          .flatMap((c) => workflowItems(c).map((it) => it.branchLabPanel?.id))
-          .filter((id): id is string => id != null),
-      ),
-    ];
-    const panelMemberCounts = new Map<string, number>();
-    if (panelIds.length > 0) {
-      const members = await tx.branchLabPanelTest.findMany({
-        where: { branchLabPanelId: { in: panelIds }, deletedAt: null },
-        select: { branchLabPanelId: true },
-      });
-      for (const m of members) {
-        panelMemberCounts.set(
-          m.branchLabPanelId,
-          (panelMemberCounts.get(m.branchLabPanelId) ?? 0) + 1,
-        );
-      }
-    }
-    return candidates
-      .filter(
-        (c) =>
-          deriveReportStatus(workflowItems(c), panelMemberCounts) === status,
-      )
-      .map((c) => c.id);
-  });
-}
-
-/**
- * Ids of the tests (`LabTest.id`, which is what a sample keeps in `labTestId`) that
- * sit in the chosen category / subcategory. A test's classification lives on the
- * tenant test AND on each branch's copy (and may differ), so both are read: a test
- * counts when either says it belongs. An empty list means no such test.
- */
-async function labTestIdsInClassification(
-  prisma: Pick<PrismaService, 'withTenant'>,
-  tenantId: string,
-  categoryId?: string,
-  subCategoryId?: string,
-): Promise<string[]> {
-  const classification = {
-    ...(categoryId ? { categoryId } : {}),
-    ...(subCategoryId ? { subCategoryId } : {}),
-  };
-  return prisma.withTenant(tenantId, async (tx) => {
-    const [tenantTests, branchCopies] = await Promise.all([
-      tx.labTest.findMany({
-        where: { tenantId, deletedAt: null, ...classification },
-        select: { id: true },
-      }),
-      tx.branchLabTest.findMany({
-        where: {
-          tenantId,
-          deletedAt: null,
-          sourceLabTestId: { not: null },
-          ...classification,
-        },
-        select: { sourceLabTestId: true },
-      }),
-    ]);
-    return [
-      ...new Set([
-        ...tenantTests.map((t) => t.id),
-        ...branchCopies.map((b) => b.sourceLabTestId as string),
-      ]),
-    ];
-  });
 }
 
 /**

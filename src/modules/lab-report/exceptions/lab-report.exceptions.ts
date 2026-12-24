@@ -41,6 +41,54 @@ export class ActiveBranchRequiredException extends KaltrosException {
 }
 
 /**
+ * 400 — the Order Status filter covers more orders than one query can handle (both the orders with that status
+ * and the ones without exceed the database's 32,767-value list limit). The person narrows the date range.
+ */
+export class WorklistOrderStatusRangeTooWideException extends KaltrosException {
+  constructor(orderCount: number) {
+    super(
+      'WORKLIST_ORDER_STATUS_RANGE_TOO_WIDE',
+      'Too many orders match this date range to filter by Order Status. Please choose a shorter date range.',
+      { orderCount },
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/** What each action is called in the message a person reads ("... so it cannot be <participle>"). */
+const TRANSITION_VERBS: Record<string, string> = {
+  save: 'saved',
+  submit: 'submitted',
+  validate: 'validated',
+  editReport: 'edited',
+  reject: 'rejected',
+  resubmit: 'resubmitted',
+  approve: 'approved',
+  provisional: 'released as provisional',
+  publish: 'published',
+  errorReported: 'marked as an error',
+  reRun: 're-run',
+};
+
+/**
+ * The plain sentence for a refused action. The usual cause is two people working on the same report, so
+ * it names the status the report is in now and tells the person to refresh.
+ */
+function transitionMessage(action: string, currentStatus: string): string {
+  const verb = TRANSITION_VERBS[action] ?? action;
+  // The screen says "Provisionally Approved" for the PROVISIONAL status (CR-04 v4.0).
+  const status =
+    currentStatus === 'PROVISIONAL'
+      ? 'Provisionally Approved'
+      : currentStatus
+          .toLowerCase()
+          .split('_')
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+          .join(' ');
+  return `This report is now ${status}, so it cannot be ${verb}. Someone else may have just changed it, please refresh the list.`;
+}
+
+/**
  * 409 — the requested action's `from` status doesn't match the report's actual
  * current status (LABORATORY.docx §2.2 transition matrix). Mirrors the old
  * backend's `ALLOWED_FROM_STEPS` guard pattern, adapted to this schema's
@@ -54,7 +102,7 @@ export class InvalidLabReportTransitionException extends KaltrosException {
   ) {
     super(
       'INVALID_LAB_REPORT_TRANSITION',
-      `Cannot ${action} a report in status ${currentStatus}`,
+      transitionMessage(action, currentStatus),
       { action, currentStatus, allowedFrom },
       HttpStatus.CONFLICT,
     );
@@ -138,7 +186,7 @@ export class LabReportRerunNotAllowedException extends KaltrosException {
         ? 'Reject the result first, then re-run it.'
         : currentStatus === 'APPROVED' || currentStatus === 'PUBLISHED'
           ? 'Report an error on it first (Error Reported), then re-run it.'
-          : 'A re-run is possible once the result is Result Done, Result Rejected or Error Reported.';
+          : 'A re-run is possible once the result is Result Done, Provisional, Result Rejected or Error Reported.';
     super(
       'LAB_REPORT_RERUN_NOT_ALLOWED',
       `This report cannot be re-run in its current status. ${hint}`,
@@ -281,6 +329,23 @@ export class LabReportValueChangedException extends KaltrosException {
 }
 
 /**
+ * 409 — the test's parameter definition changed after the technician's screen loaded it (a parameter was added, removed or
+ * replaced, or a formula, decimal places, parameter code, parameter type or result type changed). Saving that screen would let
+ * the server recalculate the typed numbers with the new definition and store something the technician never saw, so nothing is
+ * written. The screen keeps what was typed, shows what changed, and the technician saves again after reviewing it.
+ */
+export class LabReportDefinitionChangedException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'LAB_REPORT_DEFINITION_CHANGED',
+      "This test's parameters or formulas were changed while this screen was open. The report was not saved. Review what changed, then save again.",
+      { id },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
  * 409 — safety net, not reachable through the real app today. Every genuine
  * `LabReport` is only ever created by `OrderSampleService
  * .ensureLabReportsForAcceptedSample`, which runs after the sample it's for
@@ -316,6 +381,115 @@ export class LabReportResultsRequiredException extends KaltrosException {
       'LAB_REPORT_RESULTS_REQUIRED',
       'Enter at least one result value before saving or submitting.',
       { id },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — a save or an Update Results carried nothing to change (no value row, no group tick, no note or Overall Result).
+ * A screen sends only what it changed, so this means the request was empty.
+ */
+export class LabReportNothingToChangeException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'LAB_REPORT_NOTHING_TO_CHANGE',
+      'There is nothing to save: no value, group tick or note was changed.',
+      { id },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — the report has values, but only in groups that are unticked (left off the printed report), so it would print an empty
+ * paper (CR-04 v4.0 group tick box). Raised by Save, Submit and Update Results.
+ */
+export class LabReportNoValueInPrintedGroupException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'LAB_REPORT_NO_VALUE_IN_PRINTED_GROUP',
+      'Every result with a value is in a group that is unticked, so the report would print empty. Tick a group that has a value, or enter a value in one.',
+      { id },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/** `"A", "B" and 2 more`: group names as a short list for a message (each name cut to 60 characters). */
+function quotedGroupList(names: readonly string[]): string {
+  const cut = (n: string) => (n.length > 60 ? `${n.slice(0, 57)}...` : n);
+  const shown = names
+    .slice(0, 3)
+    .map((n) => `"${cut(n)}"`)
+    .join(', ');
+  return names.length > 3 ? `${shown} and ${names.length - 3} more` : shown;
+}
+
+/**
+ * 409 — the report hides a group by a name that no group of its test has any more (the group was renamed or removed in Master
+ * Data after it was unticked), so the group would print again. Raised by Submit, Validate and Update Results (CR-04 v4.0).
+ */
+export class LabReportStaleGroupSelectionException extends KaltrosException {
+  constructor(id: string, groups: readonly string[]) {
+    super(
+      'LAB_REPORT_STALE_GROUP_SELECTION',
+      `The print choice for ${quotedGroupList(groups)} no longer matches any group of this test (the group may have been renamed or removed in Master Data). Stop hiding ${groups.length === 1 ? 'it' : 'them'}, tick or untick the right group, and save again.`,
+      { id, groups: [...groups] },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — a save (or Clear Results) would change the results of a group whose Check box is off. An unchecked group is locked: its
+ * values are kept and are not printed, and they cannot be changed until the group is checked again (change of 2026-12-21).
+ */
+export class LabReportGroupNotCheckedException extends KaltrosException {
+  constructor(id: string, groups: readonly string[]) {
+    super(
+      'LAB_REPORT_GROUP_NOT_CHECKED',
+      `The results of ${quotedGroupList(groups)} cannot be changed because ${groups.length === 1 ? 'the group is' : 'the groups are'} not checked. Check ${groups.length === 1 ? 'it' : 'them'} first, then save again.`,
+      { id, groups: [...groups] },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — Update Results on a parameter whose group was renamed in Master Data after the report was released: the corrected reading
+ * would print under the new name next to its unchanged neighbours under the old one (CR-04 v4.0).
+ */
+export class LabReportGroupRenamedException extends KaltrosException {
+  constructor(
+    id: string,
+    renames: ReadonlyArray<{ from: string; to: string }>,
+  ) {
+    const pairs = [
+      ...new Set(
+        renames.map(
+          (r) => `"${r.from || '(no group)'}" to "${r.to || '(no group)'}"`,
+        ),
+      ),
+    ]
+      .slice(0, 3)
+      .join(', ');
+    super(
+      'LAB_REPORT_GROUP_RENAMED_SINCE_RELEASE',
+      `A group of this test was renamed in Master Data after the report was released (${pairs}), so a correction would print under two group names. Use Edit Report and release a new version instead.`,
+      { id, renames: renames.map((r) => ({ from: r.from, to: r.to })) },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/** 422 — Clear Results named a group that the report's test does not have (CR-04 v4.0). */
+export class LabReportGroupNotFoundException extends KaltrosException {
+  constructor(id: string, groupName: string) {
+    super(
+      'LAB_REPORT_GROUP_NOT_FOUND',
+      'This test has no result group with that name.',
+      { id, groupName },
       HttpStatus.UNPROCESSABLE_ENTITY,
     );
   }
@@ -456,6 +630,26 @@ export class InvalidResultParamException extends KaltrosException {
       'INVALID_RESULT_PARAM',
       'One of the submitted results does not belong to this report’s test',
       { labReportId, resultParamId },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — `PATCH .../:id/results` was sent a `referenceRangeId` that belongs to a DIFFERENT result
+ * parameter than the value it is saved with. Reports (Trend Report, printout) flag a result
+ * against the range saved with it, so another parameter's range would give a wrong Low/High.
+ */
+export class InvalidReferenceRangeException extends KaltrosException {
+  constructor(
+    labReportId: string,
+    resultParamId: string,
+    referenceRangeId: string,
+  ) {
+    super(
+      'INVALID_REFERENCE_RANGE',
+      'One of the submitted reference ranges does not belong to its parameter',
+      { labReportId, resultParamId, referenceRangeId },
       HttpStatus.UNPROCESSABLE_ENTITY,
     );
   }
@@ -605,6 +799,80 @@ export class AbnormalStyleChangeNotAllowedException extends KaltrosException {
       "You don't have permission to change the Abnormal Style. The style from the parameter's setup is used.",
       { resultParamIds },
       HttpStatus.FORBIDDEN,
+    );
+  }
+}
+
+/**
+ * 422 — a Provisional Report was requested for a report whose test does not allow it. The
+ * "Allow Provisional Report" switch on the Lab Test is off, or the report has no single
+ * performing test to read it from (a panel report that is not split per member test).
+ */
+export class ProvisionalReportNotAllowedException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'PROVISIONAL_REPORT_NOT_ALLOWED',
+      'A provisional report cannot be released for this test. Turn on "Allow Provisional Report" on the Lab Test first.',
+      { id },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 409 — the report was changed by someone else (a re-submit, an edit) while the provisional
+ * release was being prepared. Nothing was released; the user reviews the report and tries again.
+ */
+export class ProvisionalReleaseConflictException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'PROVISIONAL_RELEASE_CONFLICT',
+      'The report changed while it was being released. Please check the report and release it again.',
+      { id },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — "Update Results" corrects a Provisionally Approved report in place, so it only works while the report is
+ * Provisionally Approved. In any other status nothing is written.
+ */
+export class LabReportUpdateResultsNotAllowedException extends KaltrosException {
+  constructor(id: string, currentStatus: string) {
+    super(
+      'LAB_REPORT_UPDATE_RESULTS_NOT_ALLOWED',
+      'Update Results is only available for a Provisionally Approved report.',
+      { id, currentStatus },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
+ * 409 — the report changed (it was edited, approved or corrected by someone else) while an Update Results was being
+ * applied. The values may already be saved, but the released copy was not replaced; reload the report and press
+ * Update again.
+ */
+export class ProvisionalUpdateConflictException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'PROVISIONAL_UPDATE_CONFLICT',
+      'The report changed while it was being updated. Please reload the report and update it again.',
+      { id },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/** 404 — the provisional version number does not exist on this report. */
+export class LabReportVersionNotFoundException extends KaltrosException {
+  constructor(reportId: string, versionNo: number) {
+    super(
+      'LAB_REPORT_VERSION_NOT_FOUND',
+      'That provisional report version was not found',
+      { reportId, versionNo },
+      HttpStatus.NOT_FOUND,
     );
   }
 }

@@ -1,22 +1,27 @@
 import { Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
+  AuditModule,
   OrderStatus,
   PaymentEntryType,
+  PaymentMode,
   Prisma,
+  ReferralClientType,
   TransactionType,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CreditPanelPaymentBlockedException } from '../../common/exceptions/credit-panel-payment-blocked.exception';
 import { ReferralPanelAccessDeniedException } from '../../common/exceptions/referral-panel-access.exception';
 import { getReferralPanelId } from '../../prisma/tenant-context';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { roundToTwoDecimalPlaces } from '../../common/utils';
-import { recomputeBillStatusInTx } from '../order/utils/bill-status';
 import { assertQuoteTakesNoNewMoney } from '../order/utils/quote-payment';
-import {
-  derivePaymentStatus,
-  computeEffectivePaid,
-} from '../order/entities/order.entity';
+import { computeEffectivePaid } from '../order/entities/order.entity';
+import { recomputePaymentStatusInTx } from './utils/recompute-payment-status.util';
+import { paymentAuditChanges } from './utils/payment-audit.util';
+import { OrderAuditTrailService } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditActorInput } from '../order-audit-trail/order-audit-trail.service';
+import type { OrderAuditEvent } from '../order-audit-trail/entities/order-audit-trail.entity';
 import { RegistrationSettingsService } from '../registration-settings/registration-settings.service';
 import { PermissionCheckService } from '../permissions/services/permission-check.service';
 import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
@@ -33,6 +38,7 @@ import {
   PaymentDetailsNotFoundException,
   PaymentOrderCancelledException,
   PaymentOrderNotFoundException,
+  PaymentBlockedOrderInvoicedException,
   PaymentOverpaymentException,
   PaymentRevertBlockedOrderInvoicedException,
 } from './exceptions/payment-details.exceptions';
@@ -65,7 +71,65 @@ export class PaymentDetailsService {
     private readonly registrationSettingsService: RegistrationSettingsService,
     private readonly permissionCheck: PermissionCheckService,
     private readonly eventEmitter: EventEmitter2,
+    // Order Audit Trail. Optional so positional unit specs need no change (no
+    // trail row is written without it).
+    private readonly orderAuditTrail?: OrderAuditTrailService,
   ) {}
+
+  /**
+   * Lock the payment's order and take its Order Audit Trail snapshot, at the start
+   * of a payment write's transaction (null when the trail is not wired).
+   */
+  private async auditBefore(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+  ) {
+    if (!this.orderAuditTrail) return null;
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${tenantId} FOR UPDATE`;
+    return this.orderAuditTrail.snapshot(tx, tenantId, orderId);
+  }
+
+  /**
+   * Write the Order Audit Trail row of a payment write (payment fields old → new,
+   * plus the order's Paid / Due / status change), inside its transaction.
+   */
+  private async recordPaymentAudit(
+    tx: Prisma.TransactionClient,
+    input: {
+      tenantId: string;
+      orderId: string;
+      actor: OrderAuditActorInput | null | undefined;
+      before: Awaited<ReturnType<PaymentDetailsService['auditBefore']>>;
+      event: OrderAuditEvent;
+      paymentBefore: PaymentDetailsEntity | null;
+      paymentAfter: PaymentDetailsEntity | null;
+      reason?: string | null;
+    },
+  ): Promise<void> {
+    if (!this.orderAuditTrail || !input.before) return;
+    const extra = paymentAuditChanges(input.paymentBefore, input.paymentAfter);
+    if (input.reason?.trim()) {
+      extra.push({
+        section: 'Payment',
+        field: 'payment.revertReason',
+        label: 'Revert Reason',
+        type: 'text',
+        change: 'ADDED',
+        oldValue: null,
+        newValue: input.reason.trim(),
+      });
+    }
+    await this.orderAuditTrail.recordDiffInTx(tx, {
+      tenantId: input.tenantId,
+      actor: input.actor,
+      orderId: input.orderId,
+      before: input.before,
+      event: input.event,
+      module: AuditModule.PAYMENT_DETAILS,
+      extraChanges: extra,
+    });
+  }
 
   /**
    * Enforce the branch's `BillingMenu_AllowCollectionOfAmountByOtherUser` gate:
@@ -135,6 +199,7 @@ export class PaymentDetailsService {
     personId: string | null,
     dto: CreatePaymentDetailsDto,
     actor?: { branchId: string | null; profileKey: string | null },
+    auditActor?: OrderAuditActorInput,
   ): Promise<PaymentDetailsEntity> {
     const order = await this.prisma.order.findFirst({
       where: { id: dto.orderId, tenantId, deletedAt: null },
@@ -151,6 +216,11 @@ export class PaymentDetailsService {
     }
     if (order.status === OrderStatus.CANCELLED) {
       throw new PaymentOrderCancelledException(dto.orderId);
+    }
+    await this.assertOrderNotInvoiced(tenantId, dto.orderId, 'create');
+    // An order billed to a Credit panel takes no ordinary payment: the panel pays through its invoice.
+    if ((dto.paidAmount ?? 0) > 0) {
+      await this.assertOrderNotCreditPanel(tenantId, dto.orderId, 'create');
     }
     // A quotation is an estimate, not a bill — it cannot take a payment.
     assertQuoteTakesNoNewMoney(order.status, dto.paidAmount ?? 0);
@@ -171,33 +241,21 @@ export class PaymentDetailsService {
     }
     const { paymentDate, ...rest } = dto;
     const result = await this.prisma.withTenant(tenantId, async (tx) => {
-      // Overpayment guard: never let the collected amount exceed the pending
-      // balance. Pending is derived off the order's EFFECTIVE paid amount
-      // (`paid − cancellationCharge − refunds − refund charges`) — the same
-      // figure the billing UI and stored `paymentStatus` use — so a refund
-      // (which returns money and re-opens balance) raises the acceptable amount
-      // instead of being ignored. Using raw summed paid here would reject a
-      // legitimate re-payment of refunded money.
-      const agg = await tx.paymentDetails.aggregate({
-        where: { orderId: dto.orderId, tenantId, deletedAt: null },
-        _sum: {
-          netAmount: true,
-          paidAmount: true,
-          refundAmount: true,
-          refundCharge: true,
-        },
-      });
-      const effectivePaid = computeEffectivePaid(
-        agg._sum.paidAmount?.toNumber() ?? 0,
-        order.cancellationCharge.toNumber(),
-        agg._sum.refundAmount?.toNumber() ?? 0,
-        agg._sum.refundCharge?.toNumber() ?? 0,
+      // The checks above ran before this transaction; run them again now that the order row is locked, so an invoice or a
+      // panel change committed in between cannot be missed.
+      await this.assertOrderOpenInTx(
+        tx,
+        tenantId,
+        dto.orderId,
+        'create',
+        (dto.paidAmount ?? 0) > 0,
       );
-      // Round to 2dp before comparing: `netAmount − effectivePaid` in float can
-      // land at e.g. 666.5999999… and wrongly reject an exact 666.60 payment of a
-      // balance that contains paise. Whole-rupee balances are unaffected.
-      const pending = roundToTwoDecimalPlaces(
-        (agg._sum.netAmount?.toNumber() ?? 0) - effectivePaid,
+      const auditBefore = await this.auditBefore(tx, tenantId, dto.orderId);
+      const pending = await this.computePendingBalance(
+        tx,
+        tenantId,
+        dto.orderId,
+        order.cancellationCharge.toNumber(),
       );
       const attempted = dto.paidAmount ?? 0;
       if (attempted > pending) {
@@ -209,6 +267,9 @@ export class PaymentDetailsService {
           tenantId,
           branchId: order.branchId,
           paymentDate: paymentDate ? new Date(paymentDate) : null,
+          // Who took the money — not necessarily the order's creator, whom the
+          // Collection report falls back to when no collector is recorded.
+          collectedBy: personId,
           // What this payment was collected FOR (patient transaction page). A
           // standalone collection on an appointment order is still APPOINTMENT;
           // on a normal order it's a later BILL payment (vs. the inline ORDER
@@ -220,7 +281,17 @@ export class PaymentDetailsService {
         },
       });
       await this.recomputePaymentStatus(tx, tenantId, dto.orderId);
-      return mapPaymentDetails(row);
+      const created = mapPaymentDetails(row);
+      await this.recordPaymentAudit(tx, {
+        tenantId,
+        orderId: dto.orderId,
+        actor: auditActor ?? { personId, branchId: order.branchId },
+        before: auditBefore,
+        event: 'PAYMENT_ADDED',
+        paymentBefore: null,
+        paymentAfter: created,
+      });
+      return created;
     });
     // Fire-and-forget: acknowledge the payment to the patient (email + in-app).
     // Handled by ClinicalEventListener; never blocks payment recording.
@@ -230,6 +301,132 @@ export class PaymentDetailsService {
       orderId: dto.orderId,
       amount: dto.paidAmount ?? 0,
       paymentMode: dto.paymentMode ?? null,
+    });
+    return result;
+  }
+
+  /**
+   * The order's remaining payable balance from its ACTIVE ledger — the shared
+   * overpayment-guard basis for {@link create} and {@link recordGatewayPayment}.
+   *
+   * Pending is derived off the order's EFFECTIVE paid amount (`paid −
+   * cancellationCharge − refunds − refund charges`) — the same figure the billing
+   * UI and stored `paymentStatus` use — so a refund (which returns money and
+   * re-opens balance) raises the acceptable amount instead of being ignored. The
+   * result is rounded to 2dp before comparison: `netAmount − effectivePaid` in
+   * float can land at e.g. 666.5999999… and wrongly reject an exact 666.60
+   * payment of a balance that contains paise (whole-rupee balances are unaffected).
+   * @param tx active tenant-scoped transaction client
+   * @param tenantId tenant scope
+   * @param orderId the order whose ledger to total
+   * @param cancellationCharge the order's cancellation charge (rupees)
+   */
+  private async computePendingBalance(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+    cancellationCharge: number,
+  ): Promise<number> {
+    const agg = await tx.paymentDetails.aggregate({
+      where: { orderId, tenantId, deletedAt: null },
+      _sum: {
+        netAmount: true,
+        paidAmount: true,
+        refundAmount: true,
+        refundCharge: true,
+      },
+    });
+    const effectivePaid = computeEffectivePaid(
+      agg._sum.paidAmount?.toNumber() ?? 0,
+      cancellationCharge,
+      agg._sum.refundAmount?.toNumber() ?? 0,
+      agg._sum.refundCharge?.toNumber() ?? 0,
+    );
+    return roundToTwoDecimalPlaces(
+      (agg._sum.netAmount?.toNumber() ?? 0) - effectivePaid,
+    );
+  }
+
+  /**
+   * Record a payment that an online gateway has CONFIRMED (its callback was
+   * hash-verified upstream in `PaymentGatewayService`). This is the single funnel
+   * from the async gateway world into the clean money ledger.
+   *
+   * It keeps the same overpayment guard ({@link computePendingBalance}), parent-
+   * order status recompute, and `payment.received` acknowledgement as a normal
+   * collection, but deliberately BYPASSES the staff "collection by other user"
+   * gate: an online payment is the patient settling their own bill, so there is
+   * no acting staff user to check (`collectedBy` is left null). The row is tagged
+   * `paymentMode = ONLINE` and carries the gateway transaction id as its
+   * `reference`. Idempotency (not replaying a duplicate callback) is the caller's
+   * responsibility — it must not call this twice for one transaction.
+   * @param tenantId tenant scope
+   * @param input the confirmed payment: `orderId`, `amount` (rupees), and the
+   *   gateway transaction id to stamp as `reference`
+   * @returns the created ledger row
+   * @throws PaymentOrderNotFoundException if the order doesn't resolve
+   * @throws PaymentOrderCancelledException if the order is cancelled
+   * @throws PaymentOverpaymentException if `amount` exceeds the pending balance
+   */
+  async recordGatewayPayment(
+    tenantId: string,
+    input: { orderId: string; amount: number; reference: string },
+  ): Promise<PaymentDetailsEntity> {
+    const order = await this.prisma.order.findFirst({
+      where: { id: input.orderId, tenantId, deletedAt: null },
+      select: {
+        id: true,
+        branchId: true,
+        status: true,
+        cancellationCharge: true,
+      },
+    });
+    if (!order) {
+      throw new PaymentOrderNotFoundException(input.orderId);
+    }
+    if (order.status === OrderStatus.CANCELLED) {
+      throw new PaymentOrderCancelledException(input.orderId);
+    }
+    await this.assertOrderNotInvoiced(tenantId, input.orderId, 'online');
+    // A quotation is an estimate, not a bill — it cannot take a payment.
+    assertQuoteTakesNoNewMoney(order.status, input.amount);
+    const result = await this.prisma.withTenant(tenantId, async (tx) => {
+      const pending = await this.computePendingBalance(
+        tx,
+        tenantId,
+        input.orderId,
+        order.cancellationCharge.toNumber(),
+      );
+      if (input.amount > pending) {
+        throw new PaymentOverpaymentException(pending, input.amount);
+      }
+      const row = await tx.paymentDetails.create({
+        data: {
+          orderId: input.orderId,
+          tenantId,
+          branchId: order.branchId,
+          paidAmount: input.amount,
+          paymentMode: PaymentMode.ONLINE,
+          paymentDate: new Date(),
+          reference: input.reference,
+          // Same rule as a standalone Make Payment: an appointment order's online
+          // payment stays APPOINTMENT; any other order is a BILL collection.
+          transactionType:
+            order.status === OrderStatus.APPOINTMENT
+              ? TransactionType.APPOINTMENT
+              : TransactionType.BILL,
+        },
+      });
+      await this.recomputePaymentStatus(tx, tenantId, input.orderId);
+      return mapPaymentDetails(row);
+    });
+    // Fire-and-forget: acknowledge the payment to the patient (email + in-app).
+    void this.eventEmitter.emitAsync('payment.received', {
+      tenantId,
+      branchId: order.branchId,
+      orderId: input.orderId,
+      amount: input.amount,
+      paymentMode: PaymentMode.ONLINE,
     });
     return result;
   }
@@ -305,8 +502,22 @@ export class PaymentDetailsService {
     tenantId: string,
     personId: string | null,
     dto: UpdatePaymentDetailsDto,
+    auditActor?: OrderAuditActorInput,
   ): Promise<PaymentDetailsEntity> {
     const existing = await this.findById(id, tenantId);
+    await this.assertOrderNotInvoiced(tenantId, existing.orderId, 'update');
+    // Raising a payment adds money, so it is refused on a Credit-panel order just like a new payment; lowering or
+    // keeping the amount (and editing the mode, date, reference or notes) is fine.
+    if (
+      dto.paidAmount !== undefined &&
+      dto.paidAmount > (existing.paidAmount ?? 0)
+    ) {
+      await this.assertOrderNotCreditPanel(
+        tenantId,
+        existing.orderId,
+        'update',
+      );
+    }
     await this.assertCanCollectForOrder(tenantId, existing.orderId, personId);
     // Raising a payment on a quotation is refused (lowering/keeping is fine).
     if (dto.paidAmount !== undefined) {
@@ -322,6 +533,19 @@ export class PaymentDetailsService {
     }
     const { paymentDate, ...rest } = dto;
     return this.prisma.withTenant(tenantId, async (tx) => {
+      await this.assertOrderOpenInTx(
+        tx,
+        tenantId,
+        existing.orderId,
+        'update',
+        dto.paidAmount !== undefined &&
+          dto.paidAmount > (existing.paidAmount ?? 0),
+      );
+      const auditBefore = await this.auditBefore(
+        tx,
+        tenantId,
+        existing.orderId,
+      );
       const row = await tx.paymentDetails.update({
         where: { id },
         data: {
@@ -330,7 +554,17 @@ export class PaymentDetailsService {
         },
       });
       await this.recomputePaymentStatus(tx, tenantId, existing.orderId);
-      return mapPaymentDetails(row);
+      const updated = mapPaymentDetails(row);
+      await this.recordPaymentAudit(tx, {
+        tenantId,
+        orderId: existing.orderId,
+        actor: auditActor ?? { personId, branchId: existing.branchId },
+        before: auditBefore,
+        event: 'PAYMENT_EDITED',
+        paymentBefore: existing,
+        paymentAfter: updated,
+      });
+      return updated;
     });
   }
 
@@ -345,15 +579,38 @@ export class PaymentDetailsService {
     id: string,
     tenantId: string,
     personId: string | null,
+    auditActor?: OrderAuditActorInput,
   ): Promise<PaymentDetailsEntity> {
     const existing = await this.findById(id, tenantId);
+    await this.assertOrderNotInvoiced(tenantId, existing.orderId, 'delete');
     await this.assertCanCollectForOrder(tenantId, existing.orderId, personId);
     return this.prisma.withTenant(tenantId, async (tx) => {
+      await this.assertOrderOpenInTx(
+        tx,
+        tenantId,
+        existing.orderId,
+        'delete',
+        false,
+      );
+      const auditBefore = await this.auditBefore(
+        tx,
+        tenantId,
+        existing.orderId,
+      );
       const row = await tx.paymentDetails.update({
         where: { id },
         data: { deletedAt: new Date() },
       });
       await this.recomputePaymentStatus(tx, tenantId, existing.orderId);
+      await this.recordPaymentAudit(tx, {
+        tenantId,
+        orderId: existing.orderId,
+        actor: auditActor ?? { personId, branchId: existing.branchId },
+        before: auditBefore,
+        event: 'PAYMENT_DELETED',
+        paymentBefore: existing,
+        paymentAfter: null,
+      });
       return mapPaymentDetails(row);
     });
   }
@@ -390,6 +647,7 @@ export class PaymentDetailsService {
     tenantId: string,
     personId: string | null,
     reason?: string,
+    auditActor?: OrderAuditActorInput,
   ): Promise<PaymentDetailsEntity> {
     const existing = await this.findById(id, tenantId);
     // Idempotency guard: a reverted row stays active, so findById still returns it.
@@ -397,19 +655,10 @@ export class PaymentDetailsService {
       throw new PaymentAlreadyRevertedException(id);
     }
     await this.assertCanCollectForOrder(tenantId, existing.orderId, personId);
-    // Invoice-lock: an invoiced order's collected money lives on the invoice
-    // ledger — reverting it here would desync the two. Mirrors the active-link
-    // check `OrderService.assertNotInvoiced` uses.
-    const invoiced = await this.prisma.invoiceSourceOrder.findFirst({
-      where: {
-        tenantId,
-        orderId: existing.orderId,
-        deletedAt: null,
-        invoice: { deletedAt: null },
-      },
-      select: { id: true },
-    });
-    if (invoiced) {
+    // Invoice-lock: an invoiced order's money is managed by the invoice (its receipts
+    // are shared out to the orders), so a payment cannot be reverted here. Revert the
+    // invoice receipt instead.
+    if (await this.isOrderInvoiced(tenantId, existing.orderId)) {
       throw new PaymentRevertBlockedOrderInvoicedException(existing.orderId);
     }
     // The original figure to preserve for the "Reverted" tab: a PAYMENT row's
@@ -419,6 +668,18 @@ export class PaymentDetailsService {
         ? existing.refundAmount
         : existing.paidAmount;
     return this.prisma.withTenant(tenantId, async (tx) => {
+      await this.assertOrderOpenInTx(
+        tx,
+        tenantId,
+        existing.orderId,
+        'revert',
+        false,
+      );
+      const auditBefore = await this.auditBefore(
+        tx,
+        tenantId,
+        existing.orderId,
+      );
       const row = await tx.paymentDetails.update({
         where: { id },
         data: {
@@ -438,52 +699,136 @@ export class PaymentDetailsService {
         },
       });
       await this.recomputePaymentStatus(tx, tenantId, existing.orderId);
-      return mapPaymentDetails(row);
+      const reverted = mapPaymentDetails(row);
+      await this.recordPaymentAudit(tx, {
+        tenantId,
+        orderId: existing.orderId,
+        actor: auditActor ?? { personId, branchId: existing.branchId },
+        before: auditBefore,
+        event: 'PAYMENT_REVERTED',
+        paymentBefore: existing,
+        paymentAfter: reverted,
+        reason: reason ?? null,
+      });
+      return reverted;
     });
   }
 
   /**
-   * Recompute and persist the parent order's derived `paymentStatus` from its
-   * active payment ledger. Derived off the order's **effective** paid amount
-   * (`paid − cancellationCharge − refunds − refund charges`) so a cancelled or
-   * refunded order's status reflects reality. Called inside every payment write so
-   * the stored status the orders/appointments lists filter by stays in sync.
-   * @param tx active tenant-scoped transaction client
-   * @param tenantId tenant scope
-   * @param orderId the order whose ledger changed
+   * Whether the order is on an active invoice (an active, non-deleted
+   * `InvoiceSourceOrder` link to a non-deleted invoice, whatever the invoice's payment
+   * status) — the same test `OrderService.assertNotInvoiced` uses. Cancelling the
+   * invoice soft-deletes the link and frees the order again.
+   */
+  private async isOrderInvoiced(
+    tenantId: string,
+    orderId: string,
+  ): Promise<boolean> {
+    const link = await this.prisma.invoiceSourceOrder.findFirst({
+      where: {
+        tenantId,
+        orderId,
+        deletedAt: null,
+        invoice: { deletedAt: null },
+      },
+      select: { id: true },
+    });
+    return link !== null;
+  }
+
+  /**
+   * Refuse to take, edit, delete or collect online any money on an order that is on an
+   * invoice: every rupee for it goes through the invoice, so a payment recorded on the
+   * order directly would be collected twice.
+   * @throws PaymentBlockedOrderInvoicedException when the order is on an invoice
+   */
+  private async assertOrderNotInvoiced(
+    tenantId: string,
+    orderId: string,
+    action: 'create' | 'update' | 'delete' | 'online',
+  ): Promise<void> {
+    if (await this.isOrderInvoiced(tenantId, orderId)) {
+      throw new PaymentBlockedOrderInvoicedException(orderId, action);
+    }
+  }
+
+  /**
+   * Refuse to take a new ordinary payment on an order billed to a Credit (postpaid) panel: the panel's money is
+   * recorded on its invoice, never as a payment on the order. Money already on the order is not affected; a Cash or
+   * Prepaid panel and a walk-in order are never refused. Online payments are checked when they are STARTED (the
+   * payment gateway), not here, so a payment the gateway has already confirmed is always recorded.
+   * @throws CreditPanelPaymentBlockedException when the order's panel is a Credit panel
+   */
+  private async assertOrderNotCreditPanel(
+    tenantId: string,
+    orderId: string,
+    action: 'create' | 'update',
+  ): Promise<void> {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, tenantId, deletedAt: null },
+      select: { referralPanel: { select: { clientType: true } } },
+    });
+    if (order?.referralPanel?.clientType === ReferralClientType.POSTPAID) {
+      throw new CreditPanelPaymentBlockedException(orderId, action);
+    }
+  }
+
+  /**
+   * The same two rules as {@link assertOrderNotInvoiced} and {@link assertOrderNotCreditPanel}, run INSIDE the write's
+   * transaction after the order row is locked. The checks made before the transaction can be overtaken: an invoice created,
+   * or the panel changed to a Credit panel, between the check and the write. Locking first means a competing save either
+   * commits before this one (and is seen here) or waits for it. It reads through `tx` (a lookup made on the service's own
+   * connection inside a transaction would see no rows under enforced row-level security).
+   * @param addsMoney true when the write adds money (the Credit-panel rule applies only then)
+   * @throws PaymentBlockedOrderInvoicedException / PaymentRevertBlockedOrderInvoicedException when the order is on an invoice
+   * @throws CreditPanelPaymentBlockedException when it adds money to a Credit-panel order
+   */
+  private async assertOrderOpenInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+    action: 'create' | 'update' | 'delete' | 'revert',
+    addsMoney: boolean,
+  ): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${tenantId} FOR UPDATE`;
+    const link = await tx.invoiceSourceOrder.findFirst({
+      where: {
+        tenantId,
+        orderId,
+        deletedAt: null,
+        invoice: { deletedAt: null },
+      },
+      select: { id: true },
+    });
+    if (link) {
+      if (action === 'revert') {
+        throw new PaymentRevertBlockedOrderInvoicedException(orderId);
+      }
+      throw new PaymentBlockedOrderInvoicedException(orderId, action);
+    }
+    if (!addsMoney) return;
+    const order = await tx.order.findFirst({
+      where: { id: orderId, tenantId },
+      select: { referralPanel: { select: { clientType: true } } },
+    });
+    if (order?.referralPanel?.clientType === ReferralClientType.POSTPAID) {
+      throw new CreditPanelPaymentBlockedException(
+        orderId,
+        action === 'update' ? 'update' : 'create',
+      );
+    }
+  }
+
+  /**
+   * Recompute the order's stored `paymentStatus` and `billStatus` from its ledger (the
+   * shared rule in {@link recomputePaymentStatusInTx}, also used by the invoice receipt
+   * allocation).
    */
   private async recomputePaymentStatus(
     tx: Prisma.TransactionClient,
     tenantId: string,
     orderId: string,
   ): Promise<void> {
-    const [agg, order] = await Promise.all([
-      tx.paymentDetails.aggregate({
-        where: { orderId, tenantId, deletedAt: null },
-        _sum: {
-          netAmount: true,
-          paidAmount: true,
-          refundAmount: true,
-          refundCharge: true,
-        },
-      }),
-      tx.order.findFirst({
-        where: { id: orderId, tenantId },
-        select: { cancellationCharge: true },
-      }),
-    ]);
-    const net = agg._sum.netAmount?.toNumber() ?? 0;
-    const effectivePaid = computeEffectivePaid(
-      agg._sum.paidAmount?.toNumber() ?? 0,
-      order?.cancellationCharge.toNumber() ?? 0,
-      agg._sum.refundAmount?.toNumber() ?? 0,
-      agg._sum.refundCharge?.toNumber() ?? 0,
-    );
-    await tx.order.update({
-      where: { id: orderId },
-      data: { paymentStatus: derivePaymentStatus(net, effectivePaid) },
-    });
-    // Keep the Billings list Status (badge + filter) in step with the ledger.
-    await recomputeBillStatusInTx(tx, tenantId, orderId);
+    await recomputePaymentStatusInTx(tx, tenantId, orderId);
   }
 }

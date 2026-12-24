@@ -1,0 +1,64 @@
+meta {
+  name: Sync Price - Apply
+  type: http
+  seq: 51
+}
+
+post {
+  url: {{baseUrl}}/orders/{{orderId}}/price-sync
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "decisions": [
+      { "orderItemId": "{{offListOrderItemId}}", "decision": "CONTINUE" }
+    ],
+    "clearLineDiscountItemIds": [],
+    "clearOrderDiscount": false,
+    "expectedContextKey": "{{priceSyncContextKey}}"
+  }
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("prices are synced afterwards", function () {
+    expect(res.getBody().data.priceSyncPending).to.equal(false);
+  });
+}
+
+docs {
+  **Sync price - apply.** Re-prices the order's lines from its current referral context, deletes the
+  tests the user chose to delete (only where the lab's status allows it), recomputes discounts and
+  totals, and writes one Order Audit Trail row (`PRICES_SYNCED`, old -> new, one line per off-list
+  decision) - all in one transaction. Returns the order as it is afterwards. An Apply that changes
+  nothing (the order is already synced, a double click, a second tab) answers 200 and writes **no**
+  audit row.
+
+  - `expectedContextKey` (optional): the `contextKey` of the preview the user was shown. If the order no longer matches it
+    (another user changed the panel, a price or the order discount since), nothing is saved and the answer is 409
+    `ORDER_PRICE_SYNC_STALE`: look at the preview again. A client that sends no key keeps the previous behaviour.
+  - A line the new list carries is re-priced; it keeps pointing at the SAME list row, so TAT, template
+    and every clinical setting stay untouched. `OrderItem.rateListId / priceReviewedListId / pricedAt /
+    pricedBy` record where the price came from and who re-priced.
+  - A test the new list does not carry is never removed on its own: **every** off-list test needs a
+    `decisions[]` entry, else 422 `ORDER_PRICE_SYNC_DECISION_REQUIRED`.
+  - Delete is allowed only for a test not collected, or collected but not yet accepted. A result entered,
+    an approved report, or an accepted sample -> 422 `ORDER_PRICE_SYNC_DELETE_NOT_ALLOWED`
+    (decided on the server under a row lock on the order and its reports).
+  - Percentage discounts keep their percentage; fixed amounts keep their amount. The branch's discount /
+    TDS rules are re-checked on the new numbers.
+  - Not applicable (409 `ORDER_PRICE_SYNC_NOT_APPLICABLE`): draft, quote, appointment not checked in,
+    cancelled. 409 `ORDER_ALREADY_INVOICED` once an invoice exists. 409
+    `ORDER_PRICE_SYNC_SETTLEMENT_LOCKED` while a payment of the order is in a pending / approved
+    settlement (reject the settlement first).
+
+  Needs the "Allow create order" permission; a B2B panel session is refused.
+}

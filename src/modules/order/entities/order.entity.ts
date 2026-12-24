@@ -6,6 +6,7 @@ import {
   QuotationStatus,
   RefundStatus,
 } from '@prisma/client';
+import { effectiveReportStatus } from '../../../common/utils/effective-report-status.util';
 import {
   roundToTwoDecimalPlaces,
   type CollectionProgress,
@@ -114,7 +115,7 @@ export { deriveReportStatus } from '../../../common/utils/derive-report-status.u
 export type { OrderReportStatus } from '../../../common/utils/derive-report-status.util';
 
 /**
- * The nine {@link LabReportStatus} values in their canonical display order —
+ * The ten {@link LabReportStatus} values in their canonical display order —
  * the same order (and colour coding) the technician worklist renders. The Order
  * Console's "Report Status" column shows per-status counts in this order so
  * every row reads consistently.
@@ -125,13 +126,14 @@ export const LAB_REPORT_STATUS_ORDER: readonly LabReportStatus[] = [
   LabReportStatus.SAVED,
   LabReportStatus.VALIDATION_PENDING,
   LabReportStatus.RESULT_DONE,
+  LabReportStatus.PROVISIONAL,
   LabReportStatus.APPROVED,
   LabReportStatus.PUBLISHED,
   LabReportStatus.ERROR_REPORTED,
   LabReportStatus.RESULT_REJECTED,
 ];
 
-/** Per-{@link LabReportStatus} report counts for one order (all nine keys present). */
+/** Per-{@link LabReportStatus} report counts for one order (all ten keys present). */
 export type ReportStatusCounts = Record<LabReportStatus, number>;
 
 /**
@@ -140,20 +142,26 @@ export type ReportStatusCounts = Record<LabReportStatus, number>;
  * the Order Console's per-status counts reconcile with that view with no double
  * counting. An item with no report yet (sample not accepted at Accession, so no
  * `LabReport` exists) contributes nothing, mirroring the worklist. Every one of
- * the nine statuses is always present in the result (zero when none), so the
+ * the ten statuses is always present in the result (zero when none), so the
  * frontend can render a consistent, ordered column.
  * @param items the order's active items with their `labReports[].status`
  * @returns a map of every {@link LabReportStatus} to its report count
  */
 export function deriveReportStatusCounts(
-  items: { labReports: { status: LabReportStatus }[] }[],
+  items: {
+    labReports: {
+      status: LabReportStatus;
+      /** The live released Provisional version, when any (CR-04): counts the report as PROVISIONAL. */
+      lastReleasedVersionId?: string | null;
+    }[];
+  }[],
 ): ReportStatusCounts {
   const counts = Object.fromEntries(
     LAB_REPORT_STATUS_ORDER.map((s) => [s, 0]),
   ) as ReportStatusCounts;
   for (const item of items) {
     for (const report of item.labReports) {
-      counts[report.status] += 1;
+      counts[effectiveReportStatus(report)] += 1;
     }
   }
   return counts;
@@ -286,6 +294,9 @@ export const ORDER_INCLUDE = {
       accountsPersonName: true,
       accountsPersonEmail: true,
       accountsPersonMobile: true,
+      // Cash / Prepaid / Postpaid: a Credit (postpaid) panel's order lets the patient's
+      // payment be refunded (Billings > Refund).
+      clientType: true,
     },
   },
   internalReferral: {
@@ -306,6 +317,8 @@ export const ORDER_INCLUDE = {
       branchLabTest: {
         select: {
           id: true,
+          // The pricing list the line's row belongs to (drives `priceSyncPending`).
+          listId: true,
           testName: true,
           testCode: true,
           priceMsrp: true,
@@ -331,6 +344,7 @@ export const ORDER_INCLUDE = {
       branchLabPanel: {
         select: {
           id: true,
+          listId: true,
           panelName: true,
           panelCode: true,
           priceMsrp: true,
@@ -364,6 +378,9 @@ export const ORDER_INCLUDE = {
           approvedAt: true,
           memberBranchLabTestId: true,
           labTestId: true,
+          // CR-04: lets the Order Overview print the last released Provisional copy and name the file
+          lastReleasedVersionId: true,
+          provisionalCount: true,
         },
       },
     },
@@ -444,6 +461,23 @@ export type OrderWithRelations = Prisma.OrderGetPayload<{
    * `OrderService.cancel` enforces the same rule.
    */
   cancelBlockedReason: 'RESULT_DONE' | null;
+  /**
+   * Ids of the order lines (`items[].id`) whose removal the server refuses
+   * because a report on them is already released (Result Done, Provisional,
+   * Approved, Published, Error Reported). The edit form locks the remove button
+   * for these lines; `OrderService.update` enforces the same rule.
+   */
+  removeBlockedItemIds: string[];
+  /**
+   * True when some priced line was last reconciled against a different pricing list
+   * than the order's current one - the Referral Panel changed and "Sync price" has not
+   * been run yet. The edit form shows a "Prices not synced with the new panel" notice.
+   * Derived from stored data (`OrderItem.rateListId` / `priceReviewedListId` / the line's
+   * own list, against `Order.branchLabTestListId` / `branchLabPanelListId`).
+   */
+  priceSyncPending: boolean;
+  /** The Patient Category the order was priced with (name resolved now), or null. */
+  ptCategory: { id: string; categoryName: string } | null;
   /**
    * Authoritative billing rollups (minor units) — the SAME derivation the
    * Billings list exposes (`findAll` → `billingRollups` → `computeBillingTotals`):
@@ -541,7 +575,15 @@ export const ORDER_LIST_INCLUDE = {
     select: { id: true, firstName: true, lastName: true, mobileNumber: true },
   },
   referralPanel: {
-    select: { id: true, name: true, code: true, directorMobile: true },
+    // `clientType` (Cash / Prepaid / Postpaid): on a Credit (postpaid) panel's order the
+    // patient's payment is refundable (Billings > Refund).
+    select: {
+      id: true,
+      name: true,
+      code: true,
+      directorMobile: true,
+      clientType: true,
+    },
   },
   internalReferral: {
     select: { id: true, fullName: true, mobileNumber: true },
@@ -590,7 +632,11 @@ export const ORDER_LIST_INCLUDE = {
       // lets `deriveReportStatus` tell those apart from a per-member report.
       labReports: {
         where: { deletedAt: null },
-        select: { status: true, memberBranchLabTestId: true },
+        select: {
+          status: true,
+          memberBranchLabTestId: true,
+          lastReleasedVersionId: true,
+        },
       },
     },
   },
@@ -646,6 +692,10 @@ export const ORDER_LIST_INCLUDE = {
       reference: true,
       paymentDate: true,
       createdAt: true,
+      // Set on a row the system wrote to carry an invoice receipt onto this order. Its
+      // `tdsDeduction` is the TDS part of that share: it settles the order but is not
+      // cash collected (see `OrderService.orderLevelFigures`).
+      invoicePaymentId: true,
       // The staff Person who recorded this ledger row — the Finance Collection
       // report shows the collector, and the Refund report the refunder.
       collectedBy: true,
@@ -748,6 +798,8 @@ export type BillingRecordRow = BillingOrder & {
   paymentMode?: string;
   paymentReference?: string | null;
   paymentDate?: Date | null;
+  /** When this payment was recorded (Collection report only) — its true time of day. */
+  paymentRecordedAt?: Date;
   /**
    * The `Person.id` who recorded this collected payment (Collection report only —
    * from the source `PaymentDetails.collectedBy`). Resolved to a name in

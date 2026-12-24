@@ -1,6 +1,12 @@
-import { AppointmentStatus, OrderStatus } from '@prisma/client';
+import {
+  AppointmentStatus,
+  LabReportStatus,
+  SampleStatus,
+  OrderStatus,
+} from '@prisma/client';
 import { OrderService } from './order.service';
 import type { UpdateOrderDto } from './dto/update-order.dto';
+import { TestNotDeletableAfterReportException } from './exceptions/order.exceptions';
 
 /**
  * Historical pricing on Update Order. Master-data edits/syncs change
@@ -43,6 +49,19 @@ describe('OrderService.update — historical price snapshot', () => {
   const build = (
     status: OrderStatus,
     appointmentStatus?: AppointmentStatus,
+    opts: {
+      /** What the in-transaction re-check reads (after the lock) for the removed lines. */
+      txReports?: Array<{
+        orderItemId: string;
+        status: LabReportStatus;
+        lastReleasedVersionId: string | null;
+      }>;
+      /** What the in-transaction re-check reads for the samples carrying the removed lines. */
+      txSamples?: Array<{
+        orderItemId: string;
+        sample: { status: SampleStatus };
+      }>;
+    } = {},
   ) => {
     const master = [testRow('A', 700), testRow('B', 400), testRow('C', 250)];
     const stored = [
@@ -71,9 +90,26 @@ describe('OrderService.update — historical price snapshot', () => {
       update: jest.fn().mockResolvedValue({}),
       updateMany: jest.fn().mockResolvedValue({}),
       create: jest.fn().mockResolvedValue({ id: 'new1' }),
+      findFirst: jest.fn().mockResolvedValue(null),
     };
+    const txCalls: string[] = [];
+    const txQueryRaw = jest.fn((...a: unknown[]) => {
+      txCalls.push(`lock:${(a[0] as string[]).join('?')}`);
+      return Promise.resolve([]);
+    });
+    const txReportFind = jest.fn(() => {
+      txCalls.push('recheck');
+      return Promise.resolve(opts.txReports ?? []);
+    });
+    const txSampleFind = jest.fn(() => Promise.resolve(opts.txSamples ?? []));
     const tx = new Proxy(
-      { orderItem: txItem },
+      {
+        orderItem: txItem,
+        // the update takes a row lock on the removed lines' reports, then re-checks them
+        $queryRaw: txQueryRaw,
+        labReport: { findMany: txReportFind },
+        orderSampleTest: { findMany: txSampleFind },
+      },
       {
         get: (t, k: string) =>
           k in t
@@ -101,6 +137,7 @@ describe('OrderService.update — historical price snapshot', () => {
       },
       branchLabPanel: { findMany: jest.fn().mockResolvedValue([]) },
       labReport: { findMany: jest.fn().mockResolvedValue([]) },
+      orderSampleTest: { findMany: jest.fn().mockResolvedValue([]) },
       withTenant: jest.fn((_t: string, fn: (t: unknown) => unknown) => fn(tx)),
     };
     const autoMock = () =>
@@ -140,7 +177,7 @@ describe('OrderService.update — historical price snapshot', () => {
       patientId: 'pt1',
       items: [],
     });
-    return { service, txItem };
+    return { service, txItem, txCalls, txQueryRaw, txReportFind };
   };
 
   const run = async (
@@ -213,4 +250,110 @@ describe('OrderService.update — historical price snapshot', () => {
       expect(data.catalogSnapshot).toMatchObject({ code: 'A', listPrice: 700 });
     },
   );
+
+  describe('removal re-check under a row lock (race with a lab Approve / Release)', () => {
+    it('refuses with 422 when a report was released after the early check, and writes nothing', async () => {
+      // the early, unlocked check saw nothing (labReport.findMany -> []), but by the time
+      // the transaction has locked the line's report it is Approved
+      const ctx = build(OrderStatus.ORDER, undefined, {
+        txReports: [
+          {
+            orderItemId: 'iA',
+            status: LabReportStatus.APPROVED,
+            lastReleasedVersionId: null,
+          },
+        ],
+      });
+      await expect(
+        run(ctx, [{ id: 'iB', branchLabTestId: 'B' }]),
+      ).rejects.toBeInstanceOf(TestNotDeletableAfterReportException);
+      expect(ctx.txItem.updateMany).not.toHaveBeenCalled();
+      expect(ctx.txItem.update).not.toHaveBeenCalled();
+      expect(ctx.txItem.create).not.toHaveBeenCalled();
+    });
+
+    it('also refuses when only a live provisional copy is out (working copy back in Saved)', async () => {
+      const ctx = build(OrderStatus.ORDER, undefined, {
+        txReports: [
+          {
+            orderItemId: 'iA',
+            status: LabReportStatus.SAVED,
+            lastReleasedVersionId: 'v1',
+          },
+        ],
+      });
+      await expect(
+        run(ctx, [{ id: 'iB', branchLabTestId: 'B' }]),
+      ).rejects.toBeInstanceOf(TestNotDeletableAfterReportException);
+      expect(ctx.txItem.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses with 422 when the removed line has an accepted sample, even with no report yet', async () => {
+      // a sample accepted after the early check (the lab took the tube in): the line cannot go
+      const ctx = build(OrderStatus.ORDER, undefined, {
+        txSamples: [
+          { orderItemId: 'iA', sample: { status: SampleStatus.ACCEPTED } },
+        ],
+      });
+      const err: unknown = await run(ctx, [
+        { id: 'iB', branchLabTestId: 'B' },
+      ]).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(TestNotDeletableAfterReportException);
+      const e = err as TestNotDeletableAfterReportException;
+      expect(e.errorCode).toBe('TEST_NOT_DELETABLE_AFTER_REPORT');
+      expect(
+        (e.getResponse() as { error: { message: string } }).error.message,
+      ).toContain('sample has already been accepted');
+      expect(ctx.txItem.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses when the report is only Saved or Validation Pending (the old rule let these go)', async () => {
+      for (const status of [
+        LabReportStatus.SAVED,
+        LabReportStatus.VALIDATION_PENDING,
+      ]) {
+        const ctx = build(OrderStatus.ORDER, undefined, {
+          txReports: [
+            { orderItemId: 'iA', status, lastReleasedVersionId: null },
+          ],
+        });
+        await expect(
+          run(ctx, [{ id: 'iB', branchLabTestId: 'B' }]),
+        ).rejects.toBeInstanceOf(TestNotDeletableAfterReportException);
+        expect(ctx.txItem.updateMany).not.toHaveBeenCalled();
+      }
+    });
+
+    it('still removes a line whose sample is only collected (not accepted yet)', async () => {
+      const ctx = build(OrderStatus.ORDER, undefined, {
+        txSamples: [
+          { orderItemId: 'iA', sample: { status: SampleStatus.COLLECTED } },
+          { orderItemId: 'iA', sample: { status: SampleStatus.NEW } },
+        ],
+      });
+      await run(ctx, [{ id: 'iB', branchLabTestId: 'B' }]);
+      expect(ctx.txItem.updateMany).toHaveBeenCalled();
+    });
+
+    it("locks the removed lines' reports FOR UPDATE before it reads their status", async () => {
+      const ctx = build(OrderStatus.ORDER);
+      await run(ctx, [{ id: 'iB', branchLabTestId: 'B' }]);
+      expect(ctx.txCalls.length).toBeGreaterThanOrEqual(2);
+      expect(ctx.txCalls[0]).toContain('FROM lab_reports');
+      expect(ctx.txCalls[0]).toContain('FOR UPDATE');
+      expect(ctx.txCalls[1]).toBe('recheck');
+      // and the removal itself happens after both
+      expect(ctx.txItem.updateMany).toHaveBeenCalled();
+    });
+
+    it('takes no report lock when nothing is removed', async () => {
+      const ctx = build(OrderStatus.ORDER);
+      await run(ctx, [
+        { id: 'iA', branchLabTestId: 'A' },
+        { id: 'iB', branchLabTestId: 'B' },
+      ]);
+      expect(ctx.txQueryRaw).not.toHaveBeenCalled();
+      expect(ctx.txReportFind).not.toHaveBeenCalled();
+    });
+  });
 });

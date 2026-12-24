@@ -589,8 +589,8 @@ export interface ExchangeClientResponse {
 
 /** Filters for `GET /notifications/items` (the legacy WhatsApp / SMS report). */
 export interface ExchangeNotificationItemsFilter {
-  /** Channel the Exchange keys rows by (`context_type`). */
-  contextType: 'whatsapp' | 'sms';
+  /** Channel the Exchange keys rows by (`context_type`; `email` as the legacy Email report used it). */
+  contextType: 'whatsapp' | 'sms' | 'email';
   /** 1-based page; the page size is fixed by the Exchange. */
   page: number;
   /** Inclusive lower bound, gateway-local `YYYY-MM-DD HH:mm:ss`. */

@@ -45,9 +45,21 @@ const PROGRESS_ORDER: readonly LabReportStatus[] = [
   LabReportStatus.SAVED,
   LabReportStatus.VALIDATION_PENDING,
   LabReportStatus.RESULT_DONE,
+  LabReportStatus.PROVISIONAL,
   LabReportStatus.APPROVED,
   LabReportStatus.PUBLISHED,
 ];
+
+/**
+ * What the PUBLIC order page may show for a report status: a Provisional test shows the status it
+ * had before (Result Done), never the word "Provisional", so a patient is not told about an early
+ * release (CR-04, decision B9 side item 1). Every other status shows as it is.
+ */
+function publicStatus(status: LabReportStatus): LabReportStatus {
+  return status === LabReportStatus.PROVISIONAL
+    ? LabReportStatus.RESULT_DONE
+    : status;
+}
 
 /** The least-advanced of `statuses` (PENDING when there are none). */
 export function leastAdvancedStatus(
@@ -101,7 +113,9 @@ export function lineReportStatus(
   );
   if (!panel || hasCombinedReport) {
     return {
-      reportStatus: leastAdvancedStatus(reports.map((r) => r.status)),
+      reportStatus: leastAdvancedStatus(
+        reports.map((r) => publicStatus(r.status)),
+      ),
       memberTests: [],
     };
   }
@@ -116,9 +130,10 @@ export function lineReportStatus(
 
   const memberTests: PublicMemberTestStatus[] = expected.map((m) => ({
     name: m.name,
-    reportStatus:
+    reportStatus: publicStatus(
       reports.find((r) => r.memberBranchLabTestId === m.id)?.status ??
-      LabReportStatus.PENDING,
+        LabReportStatus.PENDING,
+    ),
   }));
   for (const r of reports) {
     const id = r.memberBranchLabTestId;
@@ -128,7 +143,7 @@ export function lineReportStatus(
         testNames.get(id) ??
         allMembers.find((m) => m.id === id)?.name ??
         'Test',
-      reportStatus: r.status,
+      reportStatus: publicStatus(r.status),
     });
   }
 

@@ -267,6 +267,23 @@ export class MasterDataService {
   }
 
   /**
+   * The branch's Master Data, or `null` if the branch has never had one (never
+   * imported). Unlike `getOrCreateBranchMasterData` this NEVER creates — used by
+   * the Tenant → all-branches propagation so it touches only branches that
+   * already hold copies, and does not materialise empty branch master data.
+   * @param tenantId tenant scope
+   * @param branchId the branch whose master data to resolve
+   */
+  async findBranchMasterData(
+    tenantId: string,
+    branchId: string,
+  ): Promise<MasterData | null> {
+    return this.prisma.masterData.findFirst({
+      where: { branchId, tenantId, deletedAt: null },
+    });
+  }
+
+  /**
    * Import source: the active lab tests of the master data mapped to `branchId`.
    * Resolves the branch's master data (1:1), then returns its lab tests paginated
    * so the frontend can present them for selection. Read-only — the actual import
@@ -302,28 +319,41 @@ export class MasterDataService {
       category?: string;
       subCategory?: string;
     } = {},
-    excludeListId?: string,
+    excludeListIds?: string[],
   ): Promise<Prisma.LabTestWhereInput> {
     const where: Prisma.LabTestWhereInput = {
       masterDataId,
       tenantId,
       deletedAt: null,
     };
-    if (excludeListId) {
+    // Exclude a source lab test only when it is already present in EVERY list in
+    // `excludeListIds` (union availability): with one list this is the single-list
+    // "not already in this list" behaviour; with several it keeps a source visible
+    // as long as it is missing from at least one selected list (importing then
+    // tops up only the lists that lack it — the per-list copies are separate rows).
+    const lists = [...new Set((excludeListIds ?? []).filter(Boolean))];
+    if (lists.length > 0) {
       const existing = await this.prisma.branchLabTest.findMany({
         where: {
           tenantId,
-          listId: excludeListId,
+          listId: { in: lists },
           deletedAt: null,
           sourceLabTestId: { not: null },
         },
-        select: { sourceLabTestId: true },
+        select: { sourceLabTestId: true, listId: true },
       });
-      const existingIds = existing
-        .map((r) => r.sourceLabTestId)
-        .filter((x): x is string => Boolean(x));
-      if (existingIds.length > 0) {
-        where.id = { notIn: existingIds };
+      const coverage = new Map<string, Set<string>>();
+      for (const r of existing) {
+        if (!r.sourceLabTestId || !r.listId) continue;
+        const set = coverage.get(r.sourceLabTestId) ?? new Set<string>();
+        set.add(r.listId);
+        coverage.set(r.sourceLabTestId, set);
+      }
+      const fullyCovered = [...coverage.entries()]
+        .filter(([, listSet]) => listSet.size >= lists.length)
+        .map(([sourceId]) => sourceId);
+      if (fullyCovered.length > 0) {
+        where.id = { notIn: fullyCovered };
       }
     }
     const term = search?.trim();
@@ -359,7 +389,7 @@ export class MasterDataService {
       category?: string;
       subCategory?: string;
     } = {},
-    excludeListId?: string,
+    excludeListIds?: string[],
   ): Promise<PaginatedResult<ImportableLabTestRow>> {
     const masterData = await this.findByBranch(branchId, tenantId);
     const where = await this.buildImportableLabTestWhere(
@@ -367,7 +397,7 @@ export class MasterDataService {
       tenantId,
       search,
       classificationFilters,
-      excludeListId,
+      excludeListIds,
     );
     const data = await this.prisma.labTest.findMany({
       where,
@@ -467,28 +497,39 @@ export class MasterDataService {
     tenantId: string,
     search?: string,
     classificationFilters: { department?: string; category?: string } = {},
-    excludeListId?: string,
+    excludeListIds?: string[],
   ): Promise<Prisma.LabPanelWhereInput> {
     const where: Prisma.LabPanelWhereInput = {
       masterDataId,
       tenantId,
       deletedAt: null,
     };
-    if (excludeListId) {
+    // Union availability across the given panel lists — see
+    // {@link buildImportableLabTestWhere} for the semantics (a panel stays visible
+    // while it is missing from at least one selected list).
+    const lists = [...new Set((excludeListIds ?? []).filter(Boolean))];
+    if (lists.length > 0) {
       const existing = await this.prisma.branchLabPanel.findMany({
         where: {
           tenantId,
-          listId: excludeListId,
+          listId: { in: lists },
           deletedAt: null,
           sourceLabPanelId: { not: null },
         },
-        select: { sourceLabPanelId: true },
+        select: { sourceLabPanelId: true, listId: true },
       });
-      const existingIds = existing
-        .map((r) => r.sourceLabPanelId)
-        .filter((x): x is string => Boolean(x));
-      if (existingIds.length > 0) {
-        where.id = { notIn: existingIds };
+      const coverage = new Map<string, Set<string>>();
+      for (const r of existing) {
+        if (!r.sourceLabPanelId || !r.listId) continue;
+        const set = coverage.get(r.sourceLabPanelId) ?? new Set<string>();
+        set.add(r.listId);
+        coverage.set(r.sourceLabPanelId, set);
+      }
+      const fullyCovered = [...coverage.entries()]
+        .filter(([, listSet]) => listSet.size >= lists.length)
+        .map(([sourceId]) => sourceId);
+      if (fullyCovered.length > 0) {
+        where.id = { notIn: fullyCovered };
       }
     }
     const term = search?.trim();
@@ -527,7 +568,7 @@ export class MasterDataService {
     limit = 20,
     search?: string,
     classificationFilters: { department?: string; category?: string } = {},
-    excludeListId?: string,
+    excludeListIds?: string[],
   ): Promise<PaginatedResult<ImportableLabPanelRow>> {
     const masterData = await this.findByBranch(branchId, tenantId);
     const where = await this.buildImportableLabPanelWhere(
@@ -535,7 +576,7 @@ export class MasterDataService {
       tenantId,
       search,
       classificationFilters,
-      excludeListId,
+      excludeListIds,
     );
     const data = await this.prisma.labPanel.findMany({
       where,

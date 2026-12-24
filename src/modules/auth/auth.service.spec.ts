@@ -62,6 +62,7 @@ describe('AuthService — switchProfile / refresh context', () => {
   const prismaMock = {
     userBranchProfile: { findFirst: jest.fn() },
     person: { findFirst: jest.fn() },
+    personCredentials: { findUnique: jest.fn() },
     tenantStaffMembership: { findFirst: jest.fn() },
     refreshToken: {
       findFirst: jest.fn(),
@@ -114,6 +115,7 @@ describe('AuthService — switchProfile / refresh context', () => {
       ownerTenantId: 't1',
       isActive: true,
     });
+    prismaMock.personCredentials.findUnique.mockResolvedValue(null);
     prismaMock.tenantStaffMembership.findFirst.mockResolvedValue({
       status: StaffStatus.ACTIVE,
     });
@@ -169,6 +171,7 @@ describe('AuthService — switchProfile / refresh context', () => {
       personId: 'p1',
       branchId: 'branch-B',
       authRole: { key: 'doctor' },
+      tokenType: 'business', // business refresh tokens only (patient tokens are refused)
       isUsed: false,
       isRevoked: false,
       expiresAt: new Date(Date.now() + 86_400_000),
@@ -219,6 +222,7 @@ describe('AuthService — switchProfile / refresh context', () => {
     personId: 'p1',
     branchId: 'branch-B',
     authRole: { key: 'doctor' },
+    tokenType: 'business', // business refresh tokens only (patient tokens are refused)
     isUsed: false,
     isRevoked: false,
     expiresAt: new Date(Date.now() + 86_400_000),
@@ -290,5 +294,59 @@ describe('AuthService — switchProfile / refresh context', () => {
       ),
     ).rejects.toThrow(ProfileSwitchDeniedException);
     expect(prismaMock.refreshToken.create).not.toHaveBeenCalled();
+  });
+
+  it('embeds the login username and the display name for the app-shell label', async () => {
+    prismaMock.person.findFirst.mockResolvedValue({
+      id: 'p1',
+      firstName: 'Priya',
+      lastName: 'Sharma',
+      isPatient: false,
+      platformMrn: null,
+      ownerTenantId: 't1',
+      isActive: true,
+    });
+    prismaMock.personCredentials.findUnique.mockResolvedValue({
+      systemUsername: 'priya.sharma',
+    });
+
+    await service.switchProfile(
+      'p1',
+      't1',
+      { profileKey: 'doctor', branchId: 'branch-B' },
+      '127.0.0.1',
+    );
+
+    expect(prismaMock.personCredentials.findUnique).toHaveBeenCalledWith({
+      where: { personId: 'p1' },
+      select: { systemUsername: true },
+    });
+    expect(lastSignedPayload().username).toBe('priya.sharma');
+    expect(lastSignedPayload().display_name).toBe('Priya Sharma');
+  });
+
+  it('signs a null username (name still set) for an account without one, e.g. an onboarding Business Admin', async () => {
+    prismaMock.person.findFirst.mockResolvedValue({
+      id: 'p1',
+      firstName: 'Local',
+      lastName: null,
+      isPatient: false,
+      platformMrn: null,
+      ownerTenantId: 't1',
+      isActive: true,
+    });
+    prismaMock.personCredentials.findUnique.mockResolvedValue({
+      systemUsername: null,
+    });
+
+    await service.switchProfile(
+      'p1',
+      't1',
+      { profileKey: 'business_admin' },
+      '127.0.0.1',
+    );
+
+    expect(lastSignedPayload().username).toBeNull();
+    expect(lastSignedPayload().display_name).toBe('Local');
   });
 });

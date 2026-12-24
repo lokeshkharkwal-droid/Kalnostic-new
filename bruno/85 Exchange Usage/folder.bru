@@ -1,0 +1,34 @@
+meta {
+  name: 85 Exchange Usage
+  seq: 85
+}
+
+docs {
+  # Exchange Usage
+
+  Business Admin › **Exchange Usage** — a thin **proxy** to the external Exchange
+  server (`EXCHANGE_API_URL`), ported from the EzHealthTrack `businessExchange`
+  screen. Kalnostics stores no Exchange data: the Exchange owns the client record
+  and the month-wise notification usage. This folder is the **business-user**
+  (JWT) side; it reuses the same `ExchangeRegistrationService` the SiteAdmin
+  registration flow uses (`64 Exchange Registration E2E`) — no separate connection.
+
+  How it works:
+  - The caller's tenant comes from the JWT; the integer `sbusiness_id` the Exchange
+    keys the client by is resolved server-side from `Tenant.exchangeTenantId`. The
+    client never supplies a business id.
+  - `GET /exchange/usage` makes two signed calls to the Exchange —
+    `GET /clients/show` (the client record) and `GET /clientsbilling/show`
+    (month-wise usage) — and returns them together as `{ business, usages }`.
+  - Degrades gracefully: a tenant with no `exchangeTenantId` (never registered),
+    or an unconfigured / unreachable Exchange, returns
+    `{ business: null, usages: [] }` with **HTTP 200** (never a 5xx) so the screen
+    can render its empty / "not registered" state.
+
+  Use a Business Admin token (`{{businessAccessToken}}`). Requires
+  `EXCHANGE_API_URL` / `EXCHANGE_API_KEY` / `EXCHANGE_API_SECRET` to be set, and
+  the caller's tenant to have an `exchangeTenantId` (register it via
+  `64 Exchange Registration E2E` / SiteAdmin `03 Tenants` if absent).
+
+  Run this folder top to bottom: `00 Business Login` → `01 Get Exchange Usage`.
+}

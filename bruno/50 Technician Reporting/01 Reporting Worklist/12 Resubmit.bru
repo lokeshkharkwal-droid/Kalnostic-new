@@ -15,8 +15,14 @@ auth:bearer {
 }
 
 docs {
-  Result Rejected | Error Reported → Validation Pending (LABORATORY.docx
-  §2.2, §6.5, §6.9), after the technician has corrected the report.
+  Result Rejected | Error Reported → Saved (LABORATORY.docx §2.2, §6.5,
+  §6.9): the report is reopened for correction. Its values, Overall Result
+  and notes are editable again (they are only editable while Pending /
+  Partial Pending / Saved); the technician corrects them and the normal
+  Submit (`08 Submit`) sends it to Validation Pending, stamping
+  submittedAt/submittedBy. Resubmit itself does not stamp them. Any frozen
+  print is dropped; the status is re-checked under the row lock, so a
+  Re-run that wins the race is not overwritten.
 
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409
   `INVALID_LAB_REPORT_TRANSITION` if the report isn't in an allowed status.

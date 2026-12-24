@@ -1,7 +1,7 @@
 import { AbnormalFlag, ResultFlagOption } from '@prisma/client';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
-  ArrayMinSize,
+  ArrayMaxSize,
   IsArray,
   IsBoolean,
   IsDateString,
@@ -9,6 +9,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  MaxLength,
   ValidateNested,
 } from 'class-validator';
 
@@ -102,11 +103,67 @@ export class ResultValueItemDto {
   loadedUpdatedAt?: string;
 }
 
-/** Bulk upsert body for `PATCH /lab-reports/:id/results`. Does not change status. */
+/**
+ * Bulk upsert body for `PATCH /lab-reports/:id/results`. Does not change status.
+ *
+ * `values` holds only the rows the screen CHANGED (a screen that sends every row puts back a colleague's newer value), so it may
+ * be empty when the save carries something else (a group tick). A body with nothing at all to change is refused by the
+ * service (422 `LAB_REPORT_NOTHING_TO_CHANGE`), not by a minimum size here.
+ */
 export class UpsertResultValuesDto {
   @IsArray()
-  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => ResultValueItemDto)
   values: ResultValueItemDto[];
+
+  /**
+   * The test-definition fingerprint (`definitionFingerprint` of `GET /lab-reports/:id`) as the screen loaded it. The save is
+   * refused (409 LAB_REPORT_DEFINITION_CHANGED, nothing written) when the test's parameters or formulas have changed since,
+   * because the server recalculates calculated values from the CURRENT definition. Omitted by older clients, which skips the
+   * check.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  definitionFingerprint?: string;
+
+  /**
+   * The result groups the technician UNTICKED (CR-04 v4.0 group tick box): they keep their values but are left off every printed
+   * copy. The list is the whole choice (an empty list ticks every group again); omitted = the choice is left as it was.
+   */
+  @IsOptional()
+  // Implicit conversion turns an object such as `{ "a": 1 }` into an empty array, which passes @IsArray and then ticks every
+  // group again (the stored choice is wiped). Validate the value exactly as it was sent.
+  @Transform(
+    ({ obj }: { obj: { unprintedGroups?: unknown } }) => obj.unprintedGroups,
+  )
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsString({ each: true })
+  @MaxLength(255, { each: true })
+  unprintedGroups?: string[];
+
+  /**
+   * The groups the technician UNTICKED on this screen since it was loaded (CR-04 v4.0): added to the stored choice. Together with
+   * `tickGroups` this is how a screen saves its own ticks without overwriting what a colleague changed in the meantime (the whole
+   * `unprintedGroups` list is replaced, and a screen loaded earlier would revert their change). The changes are applied to the
+   * choice stored at the moment of the save, after `unprintedGroups` when both are sent: first `tickGroups` are removed, then
+   * `untickGroups` are added.
+   */
+  @IsOptional()
+  @Transform(({ obj }: { obj: { untickGroups?: unknown } }) => obj.untickGroups)
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsString({ each: true })
+  @MaxLength(255, { each: true })
+  untickGroups?: string[];
+
+  /** The groups the technician TICKED again on this screen since it was loaded: removed from the stored choice. See `untickGroups`. */
+  @IsOptional()
+  @Transform(({ obj }: { obj: { tickGroups?: unknown } }) => obj.tickGroups)
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsString({ each: true })
+  @MaxLength(255, { each: true })
+  tickGroups?: string[];
 }

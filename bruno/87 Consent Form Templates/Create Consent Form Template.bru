@@ -1,0 +1,64 @@
+meta {
+  name: Create Consent Form Template
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/consent-form-templates
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "name": "General Lab Consent",
+    "content": "<p>I, <strong>{display_name}</strong> ({age}, {gender}), consent to sample collection on {date}.</p>",
+    "isActive": true
+  }
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().data;
+  if (data && data.id) bru.setEnvVar("consentFormTemplateId", data.id);
+}
+
+tests {
+  test("201 Created", function () {
+    expect(res.getStatus()).to.equal(201);
+  });
+  test("echoes the submitted name", function () {
+    expect(res.getBody().data.name).to.equal("General Lab Consent");
+  });
+}
+
+docs {
+  🔒 **RBAC:** requires `business_admin:templates__add_consent_form` — enforced by `PermissionGuard` (`@RequirePermission`). The `business_admin` / `administrator` roles bypass all checks.
+
+  Create a consent form TEXT template in the caller's tenant (Business Admin ›
+  Templates › Consent Forms — the legacy ezHealthTrack business-level
+  `consent_form`). Tenant-level, not branch-scoped. Captures
+  `consentFormTemplateId`.
+
+  ## Fields
+
+  - `name` — REQUIRED, 1-255 chars, trimmed. Unique among the tenant's active
+    (not deleted) templates — 409 `CONSENT_FORM_TEMPLATE_NAME_CONFLICT`
+    otherwise; a deleted template's name can be reused.
+  - `content` — REQUIRED rich-text HTML. Cleaned of anything active (scripts,
+    event handlers, `javascript:` links…) on the way in; must show some text
+    (400 `CONSENT_FORM_TEMPLATE_CONTENT_EMPTY` for e.g. `<p>&nbsp;</p>`).
+    Placeholders filled per patient by the prefill endpoint:
+    `{display_name}` (first + middle + last name), `{age}`, `{gender}`,
+    `{date}` (today, tenant date format).
+  - `isActive` — optional, default `true`. Inactive templates stay listed here
+    but are not offered by a patient's Consent tab › Add Form.
+}

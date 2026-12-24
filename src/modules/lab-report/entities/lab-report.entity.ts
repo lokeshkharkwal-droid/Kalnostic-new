@@ -16,6 +16,7 @@ import {
 } from '@prisma/client';
 import { ageFromDob } from '../../../common/utils/patient-label.util';
 import type { NoteSectionKey } from '../utils/note-sections.util';
+import type { RangeLimits } from '../utils/reference-range.util';
 import type { NoteCounts } from '../../../common/utils/lab-report-note.util';
 
 /**
@@ -195,6 +196,14 @@ export interface LabReportResultParam {
    * technician's own text for this report (`LabReportParameterNote`) replaces it
    * on this report. Never written from the technician screen. */
   notes: string | null;
+  /**
+   * Set (true) on the report's detail, for a parameter that was removed from the test (or whose test
+   * was deleted) after a result was saved on this report, and that still has that saved result here.
+   * On a FINISHED report it lets the screen show that result like the printout does; on an UNFINISHED
+   * one (W1) it shows the saved value read-only: it cannot be edited or submitted as a normal value,
+   * and the server refuses a save that names it. Absent otherwise.
+   */
+  isRemoved?: boolean;
 }
 
 /** Full detail response: the report plus its (possibly all-null) content
@@ -205,6 +214,12 @@ export interface LabReportResultParam {
  * instead (flattened, see `LabReportService.findByIdForApi`). */
 export type LabReportDetailWithContent = LabReportDetail & {
   contentSections: LabReportContentSections;
+  /** W3: `true` when the five texts and the test name were frozen at validation (finished reports validated after W3). */
+  contentFrozen: boolean;
+  /** When the content was frozen (ISO 8601), or null when it is not frozen. */
+  contentFrozenAt: string | null;
+  /** The test name frozen at validation, or null when the content is not frozen (the screen then uses the live name). */
+  frozenTestName: string | null;
   /** One entry per result parameter that has an Overall Result applied —
    * NOT one per report (see `LabReportOverallResult`'s doc comment). A
    * parameter with nothing applied simply has no entry here. */
@@ -212,6 +227,8 @@ export type LabReportDetailWithContent = LabReportDetail & {
   /** One entry per result parameter whose Note the technician changed on THIS
    * report (see `LabReportParameterNote`); the rest inherit the configured Note. */
   parameterNotes: LabReportParameterNote[];
+  /** Fingerprint of the test's LIVE parameter definition (W8). The screen sends it back on Save. */
+  definitionFingerprint: string;
   resultParams: LabReportResultParam[];
 };
 
@@ -224,15 +241,35 @@ export type LabReportDetailWithContent = LabReportDetail & {
  * flattened rather than reusing `LabReportDetailWithContent` as-is. */
 export type LabReportDetailApiResponse = LabReportWorklistRow &
   Pick<LabReportDetail, 'notes' | 'attachments' | 'multiStepProcess'> & {
-    /** Each stored value; one an analyzer filled also carries that analyzer's name. */
+    /** Each stored value; one an analyzer filled also carries that analyzer's name. `rangeLimits` is the
+     * saved range's limits + Critical Min / Max (`null` with no numeric range) — the screen colours the value by it. */
     resultValues: Array<
-      LabReportDetail['resultValues'][number] & { analyzerName?: string | null }
+      LabReportDetail['resultValues'][number] & {
+        analyzerName?: string | null;
+        rangeLimits: RangeLimits | null;
+      }
     >;
     contentSections: LabReportContentSections;
+    /** W3: the five texts and the test name were frozen at validation. `false` for an old finished report and for every
+     * unfinished one; for an old FINISHED report (status Result Done and later) it means "follows Master Data". */
+    contentFrozen: boolean;
+    /** When it was frozen (ISO 8601); null when not frozen. */
+    contentFrozenAt: string | null;
+    /** The test name frozen at validation; null when not frozen (use the live name). */
+    frozenTestName: string | null;
     /** Which Notes sections print, and whether the technician may choose. */
     notesPrint: LabReportNotesPrint;
+    /** CR-04 v4.0 group tick box: the result groups left unticked (kept, but not printed). Empty = every group is ticked. */
+    unprintedGroups: string[];
+    /**
+     * The part of `unprintedGroups` that matches none of the group names this report prints under (a group renamed or removed in
+     * Master Data after it was unticked). Such a tick hides nothing; Submit, Validate and Update Results refuse until it is dropped.
+     */
+    staleUnprintedGroups: string[];
     overallResults: LabReportOverallResult[];
     parameterNotes: LabReportParameterNote[];
+    /** Fingerprint of the test's LIVE parameter definition (W8). The screen sends it back on Save. */
+    definitionFingerprint: string;
     resultParams: LabReportResultParam[];
   };
 
@@ -396,6 +433,17 @@ export interface LabReportWorklistRow {
    * (409 `LAB_REPORT_ITEM_REMOVED`) and it never prints. Derived from the order
    * item's `deletedAt`, not stored. */
   itemRemoved: boolean;
+
+  /** CR-04: a Provisional Report may be released for this report (the test's "Allow Provisional Report"
+   * switch). Resolved by `LabReportService.attachProvisionalInfo`; false until attached. */
+  provisionalAllowed: boolean;
+  /** CR-04: a released Provisional version is live for this report (Registration / B2B print it). */
+  hasLiveProvisional: boolean;
+  /** CR-04: how many Provisional updates were released so far. */
+  provisionalCount: number;
+  /** CR-04: when the most recent Provisional update was released (even if it was later withdrawn);
+   * null when none was ever released. Used by Export All. */
+  lastProvisionalReleasedAt: Date | null;
 
   /** `LabReport.orderItemId` — the lookup key `attachSampleStatuses` uses to
    * find this row's `OrderSampleTest`(s). Not itself a display field. */
@@ -615,6 +663,11 @@ export function toWorklistRow(row: LabReportListRow): LabReportWorklistRow {
     labTestId: row.labTestId,
     memberBranchLabTestId: row.memberBranchLabTestId,
 
+    provisionalAllowed: false,
+    hasLiveProvisional: row.lastReleasedVersionId != null,
+    provisionalCount: row.provisionalCount,
+    lastProvisionalReleasedAt: null,
+
     order: order
       ? {
           id: order.id,
@@ -718,6 +771,8 @@ export interface LabReportStatusCounts {
   saved: number;
   validationPending: number;
   resultDone: number;
+  /** CR-04: tests released as Provisional (the tab between Result Done and Approved). */
+  provisional: number;
   approved: number;
   published: number;
   errorReported: number;
@@ -733,16 +788,29 @@ export const LAB_REPORT_ALLOWED_FROM = {
   // APPROVED included per LABORATORY.docx §6.7/§6.10 — Edit Report is a
   // documented "other action" on Approved reports, sending them back to
   // Saved for correction before Publish.
-  editReport: ['VALIDATION_PENDING', 'RESULT_DONE', 'APPROVED'],
-  reject: ['VALIDATION_PENDING'],
+  // PROVISIONAL included (CR-04, doc section 8.1): Edit Report on a Provisional test sends the
+  // working copy back to Saved; the last released version stays printable (it is a stored version).
+  editReport: ['VALIDATION_PENDING', 'RESULT_DONE', 'APPROVED', 'PROVISIONAL'],
+  // PROVISIONAL included (CR-04 decision B5): Reject from Validation Pending and Provisional only.
+  // Result Done keeps today's rule (no Reject), see LABORATORY.docx §2.2 / decision B5-r.
+  reject: ['VALIDATION_PENDING', 'PROVISIONAL'],
+  // Resubmit reopens a rejected / error-reported result for correction: it lands in SAVED (values editable
+  // again), and the technician's normal Submit then sends it to Validation Pending.
   resubmit: ['RESULT_REJECTED', 'ERROR_REPORTED'],
-  approve: ['RESULT_DONE'],
+  // PROVISIONAL included (CR-04, doc section 14): Approve from Provisional makes the FINAL report.
+  approve: ['RESULT_DONE', 'PROVISIONAL'],
+  // CR-04 "Provisionally Approved": release as a numbered provisional version. From Result Done ONLY
+  // (v4.0 section 2 and server rules; decision of 2026-12-16 reverses the earlier release from Validation
+  // Pending): the report is always Validated first. Never from Saved / Pending / Partial Pending /
+  // Validation Pending. A report already Provisional releases a new update via Edit Report, not here.
+  provisional: ['RESULT_DONE'],
   publish: ['APPROVED'],
   errorReported: ['APPROVED', 'PUBLISHED'],
   // Re-Run (manager's rule, 2026-11): only once there is a result to redo that is not signed off —
   // Result Done, or a result sent back (Result Rejected / Error Reported). From Validation Pending
   // the technician rejects the result first; from Approved or Published reports an error first.
-  reRun: ['RESULT_DONE', 'RESULT_REJECTED', 'ERROR_REPORTED'],
+  // PROVISIONAL included (CR-04 decision B5-x): the released versions are marked "withdrawn by Re-Run".
+  reRun: ['RESULT_DONE', 'PROVISIONAL', 'RESULT_REJECTED', 'ERROR_REPORTED'],
 } as const satisfies Record<string, readonly LabReportStatus[]>;
 
 export type LabReportTransitionAction = keyof typeof LAB_REPORT_ALLOWED_FROM;

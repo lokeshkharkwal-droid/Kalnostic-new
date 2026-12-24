@@ -36,6 +36,7 @@ body:json {
     ],
     "samplePriorityType": "ROUTINE",
     "isEnableCms": true,
+    "allowProvisionalReport": false,
     "priceMsrp": 700,
     "priceMaximum": 650,
     "priceMinimum": 400,
@@ -259,7 +260,7 @@ docs {
   
   - **Basic Details:** `testName`, `testDisplayName`, `testCode`, `aka`,
     `departmentId`/`categoryId`/`subCategoryId`, `processMethod`, `icdCode`,
-    `loincCode`, `clinicalTags[]`, `samplePriorityType`, `isEnableCms`,
+    `loincCode`, `clinicalTags[]`, `samplePriorityType`, `isEnableCms`, `allowProvisionalReport` (CR-04: a Provisional Report may be released for this test; default false; Business Admin / SiteAdmin only, copied to branches by the normal import or sync, no Branch Admin control),
     `isMandatoryTest` (+ `mandatoryDeptId`/`mandatoryCatId`/`mandatorySubcatId`),
     `isHideInOrderScreen`, `isRepeatIntervalRestriction` (+ `repeatIntervalValue`
     + `repeatIntervalUnit`), `isAgeRestricted` (+ `minAgeValue`/`minAgeUnit` +

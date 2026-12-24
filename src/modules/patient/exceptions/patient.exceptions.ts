@@ -206,3 +206,104 @@ export class PatientOtherBranchException extends KaltrosException {
     );
   }
 }
+
+/**
+ * 400 — a patient document must carry exactly one source: an uploaded file
+ * (`documentUrl`) or consent form content written in the app (`contentHtml`).
+ * Raised when neither or both are sent.
+ */
+export class PatientDocumentSourceException extends KaltrosException {
+  constructor(reason: 'missing' | 'both') {
+    super(
+      'PATIENT_DOCUMENT_SOURCE_INVALID',
+      reason === 'missing'
+        ? 'Upload a file or write the consent form content'
+        : 'A document is either an uploaded file or a created consent form, not both',
+      { reason },
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/**
+ * 400 — an update tried to turn an uploaded document into a created consent
+ * form or the other way round (or to send the other kind's field).
+ */
+export class PatientDocumentKindChangeException extends KaltrosException {
+  constructor(id: string, kind: 'UPLOADED' | 'CREATED') {
+    super(
+      'PATIENT_DOCUMENT_KIND_CHANGE',
+      kind === 'CREATED'
+        ? 'This consent form was created in the app — edit its content instead of uploading a file'
+        : 'This is an uploaded document — its content cannot be written in the app',
+      { id, kind },
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/**
+ * 400 — consent-only fields (`contentHtml`, `validUpto`,
+ * `consentFormTemplateId`) were sent for a non-CONSENT (Documents tab) row.
+ */
+export class PatientDocumentConsentFieldsException extends KaltrosException {
+  constructor() {
+    super(
+      'PATIENT_DOCUMENT_CONSENT_FIELDS_NOT_ALLOWED',
+      'Consent form content, validity and template apply to consent forms only',
+      undefined,
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/** 400 — a created consent form's content shows no text (e.g. `<p>&nbsp;</p>`). */
+export class PatientConsentContentEmptyException extends KaltrosException {
+  constructor() {
+    super(
+      'PATIENT_CONSENT_CONTENT_EMPTY',
+      'Consent form content cannot be blank',
+      undefined,
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/**
+ * 400 — only a consent form CREATED in the app prints through the "Patient
+ * Consent Form" template; an uploaded copy is opened as its own file instead.
+ */
+export class PatientConsentNotPrintableException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'PATIENT_CONSENT_NOT_PRINTABLE',
+      'Only a consent form created in the app can be printed with a template — open the uploaded file instead',
+      { id },
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/** 400 — the chosen print template is not a "Patient Consent Form" template. */
+export class PatientConsentPrintTemplateTypeException extends KaltrosException {
+  constructor(templateId: string, type: string) {
+    super(
+      'PATIENT_CONSENT_PRINT_TEMPLATE_TYPE',
+      'Choose a "Patient Consent Form" print template',
+      { templateId, type },
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}
+
+/** 400 — the chosen "Patient Consent Form" print template is switched off. */
+export class PatientConsentPrintTemplateInactiveException extends KaltrosException {
+  constructor(templateId: string) {
+    super(
+      'PATIENT_CONSENT_PRINT_TEMPLATE_INACTIVE',
+      'This print template is inactive',
+      { templateId },
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+}

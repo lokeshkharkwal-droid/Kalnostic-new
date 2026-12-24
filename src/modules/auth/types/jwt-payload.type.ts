@@ -27,6 +27,18 @@ export interface JwtPayload {
   /** Platform MRN — null if never registered as a patient. */
   platform_mrn: string | null;
   /**
+   * Login username (`person_credentials.system_username`) — shown in the app
+   * shell next to the logo. Null when the account has none (e.g. a tenant's
+   * onboarding Business Admin). Optional: tokens issued before this claim
+   * existed don't carry it.
+   */
+  username?: string | null;
+  /**
+   * The person's name (`first_name last_name`) — the shell's fallback label
+   * when `username` is null. Optional for the same reason as `username`.
+   */
+  display_name?: string | null;
+  /**
    * The referral panel this session is scoped to — set only when
    * `active_profile_key === 'b2b_referring_panel'`, null otherwise. Drives the
    * B2B data-isolation guard.

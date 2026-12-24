@@ -23,7 +23,8 @@ body:json {
 docs {
   Approved | Published → Error Reported (LABORATORY.docx §2.2, §6.7, §6.8).
   `notes` is required (error description, on record). Resubmit after
-  correcting.
+  correcting. The report's frozen print and frozen test name / texts are dropped; the next
+  Validate freezes them again.
 
   404 `LAB_REPORT_NOT_FOUND`. 409 `LAB_REPORT_LOCKED`. 409
   `INVALID_LAB_REPORT_TRANSITION` if the report isn't Approved/Published. 422

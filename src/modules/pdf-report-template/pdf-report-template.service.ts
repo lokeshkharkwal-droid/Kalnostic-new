@@ -327,6 +327,8 @@ export class PdfReportTemplateService {
     renderOptions?: PdfRenderOptions,
   ): Promise<Buffer> {
     const template = await this.findById(id, tenantId);
+    // The provisional look (banner, watermark, disclaimer) is the template's own job: it reads `{is_provisional}`
+    // and the other provisional tags. The backend adds nothing of its own (CR-04, change of 2026-12-21).
     const meta = this.readMeta(template.meta);
     const prepared = isLatteBody(meta.body_html)
       ? this.latteRenderService.render(
@@ -442,6 +444,7 @@ export class PdfReportTemplateService {
     flatContext?: GeneratePdfDto,
   ): Promise<Buffer> {
     const template = await this.findById(id, tenantId);
+    // As in `generatePdf`: the template marks a provisional test itself (per test, with `{is_provisional}`).
     const meta = this.readMeta(template.meta);
     const prepared = isLatteBody(meta.body_html)
       ? this.latteRenderService.render(

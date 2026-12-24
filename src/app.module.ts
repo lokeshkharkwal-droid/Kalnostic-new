@@ -24,6 +24,8 @@ import { SubCategoryModule } from './modules/sub-category/sub-category.module';
 import { MasterDataModule } from './modules/master-data/master-data.module';
 import { LabTestModule } from './modules/lab-test/lab-test.module';
 import { LabPanelModule } from './modules/lab-panel/lab-panel.module';
+import { LabMetaCodeModule } from './modules/lab-meta-code/lab-meta-code.module';
+import { LegacyImportModule } from './modules/legacy-import/legacy-import.module';
 import { BranchLabTestModule } from './modules/branch-lab-test/branch-lab-test.module';
 import { BranchLabPanelModule } from './modules/branch-lab-panel/branch-lab-panel.module';
 import { BranchLabTestListModule } from './modules/branch-lab-test-list/branch-lab-test-list.module';
@@ -40,6 +42,7 @@ import { AttachmentsModule } from './modules/attachments/attachments.module';
 import { ReferralPanelModule } from './modules/referral-panel/referral-panel.module';
 import { ReferralPanelSettingsModule } from './modules/referral-panel-settings/referral-panel-settings.module';
 import { OverallResultTemplateModule } from './modules/overall-result-template/overall-result-template.module';
+import { ConsentFormTemplateModule } from './modules/consent-form-template/consent-form-template.module';
 import { DoctorsModule } from './modules/doctors/doctors.module';
 import { ReferralDoctorModule } from './modules/referral-doctor/referral-doctor.module';
 import { ExternalReferralModule } from './modules/external-referral/external-referral.module';
@@ -96,10 +99,12 @@ import { PermissionsModule } from './modules/permissions/permissions.module';
 import { InvoiceModule } from './modules/invoice/invoice.module';
 import { SettlementModule } from './modules/settlement/settlement.module';
 import { FinancePaymentsModule } from './modules/finance-payments/finance-payments.module';
+import { B2bLabListModule } from './modules/b2b-lab-list/b2b-lab-list.module';
 import { CommunicationModule } from './modules/communication/communication.module';
 import { MessagingReportModule } from './modules/messaging-report/messaging-report.module';
 import { EmiModule } from './modules/emi/emi.module';
 import { PublicModule } from './modules/public/public.module';
+import { PaymentGatewayModule } from './modules/payment-gateway/payment-gateway.module';
 import { InventoryIntegrationModule } from './modules/inventory-integration/inventory-integration.module';
 import { InventorySettingsModule } from './modules/inventory-settings/inventory-settings.module';
 import { SubscriptionModule } from './modules/subscription/subscription.module';
@@ -154,6 +159,8 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     MasterDataModule,
     LabTestModule,
     LabPanelModule,
+    LabMetaCodeModule,
+    LegacyImportModule,
     BranchLabTestModule,
     BranchLabPanelModule,
     BranchLabTestListModule,
@@ -170,6 +177,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     ReferralPanelModule,
     ReferralPanelSettingsModule,
     OverallResultTemplateModule,
+    ConsentFormTemplateModule,
     DoctorsModule,
     ReferralDoctorModule,
     ExternalReferralModule,
@@ -204,6 +212,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     UserPreferenceModule,
     PaymentDetailsModule,
     FinancePaymentsModule,
+    B2bLabListModule,
     CommunicationModule,
     MessagingReportModule,
     BillingSettingsModule,
@@ -230,6 +239,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     PermissionsModule,
     EmiModule,
     PublicModule,
+    PaymentGatewayModule,
     InventoryIntegrationModule,
     InventorySettingsModule,
     SubscriptionModule,

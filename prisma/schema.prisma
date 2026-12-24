@@ -583,6 +583,26 @@ enum AgeUnit {
   YEARS
 }
 
+/// Dictionary groups for {@link LabMetaCode} — the Master Data editor's dropdown
+/// option lists, ported from the legacy EzHealthTrack `lab_master_codes.type`
+/// values. `METHOD` ← lab_test_method, `RESULT_UNIT` ← lab_test_result_unit,
+/// `SAMPLE_TYPE` ← lab_test_sample (+ lab_test_typical_sample_type),
+/// `RESULT_VALUE` ← lab_test_result_value, and the remaining option lists carry
+/// their legacy meaning. Kept as an enum (not free text) so a new dictionary type
+/// is a deliberate schema change.
+enum LabMetaCodeType {
+  METHOD
+  RESULT_UNIT
+  SAMPLE_TYPE
+  RESULT_VALUE
+  GENDER
+  GENDER_OPTION
+  AGE_RANGE_UNIT
+  AGE_RANGE_OPTION
+  RANGE_OPTION
+  COMPLETION_TIME_UNIT
+}
+
 /// How an out-of-range result is visually flagged on the report. The first five
 /// are the original styles; the last three are faithful "combined" styles added
 /// so every Master Data → Abnormal Flag Logic label (and the matching Technician
@@ -1190,6 +1210,35 @@ model SiteAdminUser {
   deletedAt DateTime? @map("deleted_at")
 
   @@map("siteadmin_users")
+}
+
+/// SiteAdmin password-reset OTP challenges — platform-level (no tenant_id / RLS),
+/// exactly like `siteadmin_users` itself. Stores ONLY the target siteadmin id and
+/// the SHA-256 hashes of the OTP and of the single-use post-verification reset
+/// token. The official notification email addresses are NEVER stored here — they
+/// live only in env (SITEADMIN_RESET_NOTIFY_EMAILS) and are used solely to send
+/// the OTP/notification out-of-band, keeping them out of the DB and the Exchange
+/// usage ledger.
+model SiteAdminPasswordReset {
+  id             String    @id @default(uuid())
+  siteadminId    String    @map("siteadmin_id")
+  /// SHA-256 of the 6-digit OTP (the plaintext is sent only to the official emails).
+  otpHash        String    @map("otp_hash")
+  /// SHA-256 of the single-use reset token minted once the OTP is verified.
+  resetTokenHash String?   @map("reset_token_hash")
+  /// Failed OTP attempts; the challenge is burned once it exceeds the configured max.
+  attempts       Int       @default(0)
+  isUsed         Boolean   @default(false) @map("is_used")
+  verifiedAt     DateTime? @map("verified_at")
+  expiresAt      DateTime  @map("expires_at")
+  requestedIp    String?   @map("requested_ip")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([siteadminId])
+  @@index([expiresAt])
+  @@map("siteadmin_password_resets")
 }
 
 /// Refresh tokens — server-side, single-use rotation, SHA-256 hashed at rest.
@@ -2648,6 +2697,8 @@ model AuditLog {
   @@index([actorPersonId])
   @@index([createdAt])
   @@index([deletedAt])
+  /// Order Audit Trail lookups: every change to one order (resource_id = order id), newest first.
+  @@index([tenantId, resourceId, createdAt])
   @@map("audit_logs")
 }
 
@@ -2798,6 +2849,15 @@ model LabTest {
   // (SITE_ADMIN origin) so the two sync layers never collide.
   sourceMasterLabTestId String? @map("source_master_lab_test_id")
 
+  /// Source `lab_test.id` from the legacy EzHealthTrack MySQL database, kept for
+  /// idempotent data migration + traceability (NULL = natively created, not
+  /// migrated). Populated by `scripts/migrate-ezht-lab-meta.ts`; the migration
+  /// looks a test up by (tenantId, masterDataId, legacyLabTestId) before each
+  /// insert so a re-run only fills gaps. Not DB-unique — a per-tenant partial
+  /// unique isn't needed for the one-tenant import (the plain index backs the
+  /// look-up).
+  legacyLabTestId Int? @map("legacy_lab_test_id")
+
   // Identity
   testName        String  @map("test_name")
   testDisplayName String? @map("test_display_name")
@@ -2824,6 +2884,13 @@ model LabTest {
   imageSettingsId    String?           @map("image_settings_id")
   isEnableCms        Boolean           @default(true) @map("is_enable_cms")
   approvalWorkflow   ApprovalWorkflow? @map("approval_workflow")
+
+  // CR-04 Provisional Report: whether this test's reports may be released as
+  // Provisional. Default OFF, no seed (decision F4). Set only on tenant Master Data /
+  // the SiteAdmin template (Business Admin / SiteAdmin); a Branch Admin has no control.
+  // Reaches branches by the normal import (cloned, synced and list-imported with every
+  // other scalar).
+  allowProvisionalReport Boolean @default(false) @map("allow_provisional_report")
 
   // Pricing (integer minor units)
   priceMsrp            Int     @default(0) @map("price_msrp")
@@ -2959,6 +3026,7 @@ model LabTest {
   @@index([source])
   @@index([clonedFromId])
   @@index([sourceMasterLabTestId])
+  @@index([legacyLabTestId])
   @@index([deletedAt])
   @@map("lab_test")
 }
@@ -3105,16 +3173,22 @@ model LabTestReferenceRange {
   // (`referenceRangeOverlap.ts`); not DB-enforced.
   isDefault    Boolean         @default(false) @map("is_default")
 
-  ageFrom     Int     @default(0) @map("age_from")
-  ageFromUnit AgeUnit @default(YEARS) @map("age_from_unit")
-  ageTo       Int     @default(999) @map("age_to")
-  ageToUnit   AgeUnit @default(YEARS) @map("age_to_unit")
+  // Nullable = "no age restriction" (all ages). The EZHT migration writes NULL
+  // when the legacy "Age Range" checkbox is unchecked; other callers that omit
+  // these still get the 0..999 default (so manual Master Data entry is unchanged).
+  ageFrom     Int?     @default(0) @map("age_from")
+  ageFromUnit AgeUnit? @default(YEARS) @map("age_from_unit")
+  ageTo       Int?     @default(999) @map("age_to")
+  ageToUnit   AgeUnit? @default(YEARS) @map("age_to_unit")
 
   lowerLimit              Decimal?     @map("lower_limit") @db.Decimal(10, 4)
   upperLimit              Decimal?     @map("upper_limit") @db.Decimal(10, 4)
   criticalMin             Decimal?     @map("critical_min") @db.Decimal(10, 4)
   criticalMax             Decimal?     @map("critical_max") @db.Decimal(10, 4)
   displayOfReferenceRange String?      @map("display_of_reference_range")
+  /// Free-text note for this reference range (e.g. "Desirable", "Diabetes"),
+  /// ported from the legacy EzHealthTrack per-reference `notes`.
+  notes                   String?
   /// DEPRECATED 2026-11-19 — the style moved to `LabTestResultParam.abnormalFlagLogic`.
   /// No longer read or written by the app (rows take the default); kept only
   /// until the release clean-up migration drops this column.
@@ -3151,13 +3225,17 @@ model LabTestReferenceValue {
   method String?
   gender ReferenceGender @default(ALL)
 
-  ageFrom     Int     @default(0) @map("age_from")
-  ageFromUnit AgeUnit @default(YEARS) @map("age_from_unit")
-  ageTo       Int     @default(999) @map("age_to")
-  ageToUnit   AgeUnit @default(YEARS) @map("age_to_unit")
+  // Nullable = "no age restriction" (all ages) — see LabTestReferenceRange.
+  ageFrom     Int?     @default(0) @map("age_from")
+  ageFromUnit AgeUnit? @default(YEARS) @map("age_from_unit")
+  ageTo       Int?     @default(999) @map("age_to")
+  ageToUnit   AgeUnit? @default(YEARS) @map("age_to_unit")
 
   normalValueText         String       @map("normal_value_text")
   displayOfReferenceRange String?      @map("display_of_reference_range")
+  /// Free-text note for this reference value, ported from the legacy
+  /// EzHealthTrack per-reference `notes`.
+  notes                   String?
   /// DEPRECATED 2026-11-19 — see `LabTestReferenceRange.abnormalFlagLogic`.
   abnormalFlagLogic       AbnormalFlag @default(BOLD_AND_RED) @map("abnormal_flag_logic")
 
@@ -3176,6 +3254,45 @@ model LabTestReferenceValue {
   @@index([paramId])
   @@index([deletedAt])
   @@map("lab_test_reference_values")
+}
+
+/// Lab-test metadata dictionary — the dropdown option lists for the Master Data
+/// editor (methods, result units, sample types, result values, and the
+/// gender/range/age option lists). Ported from the legacy EzHealthTrack
+/// `lab_master_codes` table.
+///
+/// PLATFORM-LEVEL reference data (CLAUDE.md §4.6 — a deliberate exception to the
+/// tenant-scoped default). These are generic lab-industry standards identical for
+/// every tenant, so they live in ONE global table (no `tenantId`, no RLS policy)
+/// that all tenants read, rather than a per-tenant copy of ~400 identical rows.
+/// A later feature can layer tenant-specific additions on top if needed.
+///
+/// `type` names the dictionary; `code` is the stable key and `label` the display
+/// text; `codeType` is an optional sub-group (e.g. SI vs conventional unit). Rows
+/// are hard reference data: `(type, code)` is globally unique and the seed upserts
+/// on it, so a re-seed is idempotent. Seeded by `scripts/seed-lab-meta-codes.ts`.
+model LabMetaCode {
+  id       String          @id @default(uuid())
+  type     LabMetaCodeType
+  code     String
+  label    String
+  codeType String?         @map("code_type")
+
+  sortOrder Int     @default(0) @map("sort_order")
+  isActive  Boolean @default(true) @map("is_active")
+
+  /// Source `lab_master_codes.id` from the legacy database (NULL = hand-added).
+  legacyId Int? @map("legacy_id")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@unique([type, code])
+  @@index([type])
+  @@index([legacyId])
+  @@index([deletedAt])
+  @@map("lab_meta_codes")
 }
 
 /// A reusable, tenant-wide "Overall Result" content template (Business Admin
@@ -3396,6 +3513,10 @@ model BranchLabTest {
   imageSettingsId    String?        @map("image_settings_id")
   isEnableCms        Boolean        @default(true) @map("is_enable_cms")
   approvalWorkflowId String?        @map("approval_workflow_id")
+
+  // CR-04 Provisional Report: snapshot of `LabTest.allowProvisionalReport` taken at
+  // import / sync (decision F3 option 1: refreshed when the Branch Admin re-imports).
+  allowProvisionalReport Boolean @default(false) @map("allow_provisional_report")
 
   // Pricing (integer minor units)
   priceMsrp            Int     @default(0) @map("price_msrp")
@@ -6019,6 +6140,13 @@ model RegistrationSetting {
   // order id; generated id is prefixed with a fixed "PAT"). NONE = operator
   // types the UMID manually (required).
   Patients_AutoIncrementExternalPatientIdFormat ExternalIdFormat @default(NONE) @map("patients_auto_increment_ext_patient_id_format")
+  // When true, a NEW patient's address starts filled with this branch's address
+  // (Create Patient and the new-patient form in Create Order); the user can still
+  // edit it. Existing patients are never changed. Owned by the Branch Admin
+  // (Branch Settings › Registration Settings, `PUT /branch-settings/registration`),
+  // so it is deliberately NOT in SaveRegistrationSettingsDto: the Registration
+  // Settings page cannot change it. Default false = existing behaviour.
+  Patients_UseBranchAddressForPatient           Boolean          @default(false) @map("patients_use_branch_address_for_patient")
 
   // ── Emergency Pricing ──
   // The two toggles are independent; the effective rule (EmergencyPricingService)
@@ -6529,7 +6657,23 @@ model PatientDocument {
   name         String
   type         String
   documentDate DateTime                @map("document_date")
-  documentUrl  String                  @map("document_url")
+  /// URL of an UPLOADED file (e.g. an AWS S3 link). NULL for a consent form
+  /// CREATED in the app from a consent template — that row carries
+  /// `contentHtml` instead. Exactly one of the two is set (service rule).
+  documentUrl  String?                 @map("document_url")
+
+  /// Rich-text body of a consent form CREATED from a `ConsentFormTemplate`
+  /// (patient placeholders already filled, then edited by staff). Sanitized on
+  /// write; printed as `{certificate_data}` inside the tenant's
+  /// "Patient Consent Form" (`consent_form`) print template. NULL for uploads.
+  contentHtml String?   @map("content_html") @db.Text
+  /// Optional "Valid Upto" date of a consent form (legacy `valid_upto`).
+  validUpto   DateTime? @map("valid_upto") @db.Date
+
+  /// The consent template a CREATED consent form was started from (legacy
+  /// `cert_id`). Informational only — the form keeps its own copy of the text.
+  consentFormTemplateId String?              @map("consent_form_template_id")
+  consentFormTemplate   ConsentFormTemplate? @relation(fields: [consentFormTemplateId], references: [id], onDelete: SetNull)
 
   createdBy String? @map("created_by")
   updatedBy String? @map("updated_by")
@@ -6543,7 +6687,37 @@ model PatientDocument {
   @@index([branchId])
   @@index([category])
   @@index([deletedAt])
+  @@index([consentFormTemplateId])
   @@map("patient_documents")
+}
+
+/// A tenant-level consent form TEXT template (Business Admin › Templates ›
+/// Consent Forms) — the legacy ezHealthTrack `consent_form` rows with context
+/// `B`. `content` is rich-text HTML with the legacy patient placeholders
+/// `{display_name}`, `{age}`, `{gender}`, `{date}`; a patient's Consent tab
+/// "Add Form" fills them in and saves an editable copy as a `PatientDocument`
+/// (category CONSENT, `contentHtml`). Tenant-scoped (RLS); the active name is
+/// unique per tenant (partial unique index in prisma/rls.sql).
+model ConsentFormTemplate {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+
+  name     String
+  content  String  @db.Text
+  isActive Boolean @default(true) @map("is_active")
+
+  patientDocuments PatientDocument[]
+
+  createdBy String? @map("created_by")
+  updatedBy String? @map("updated_by")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([tenantId])
+  @@index([deletedAt])
+  @@map("consent_form_templates")
 }
 
 /// Generic polymorphic attachment. One row per uploaded file (S3 URL), owned by
@@ -6699,6 +6873,9 @@ enum PaymentMode {
   CARD
   WALLET
   BANK_TRANSFER
+  /// Collected through an online payment gateway (e.g. PayU). Stamped on the
+  /// ledger row the gateway callback funnels in once a transaction is verified.
+  ONLINE
 }
 
 /// Discriminates a payment-ledger entry: an inbound PAYMENT (money collected)
@@ -6723,6 +6900,35 @@ enum TransactionType {
   APPOINTMENT
   ORDER
   BILL
+}
+
+/// Online payment-gateway provider backing a `PaymentGatewayTransaction`. The
+/// integration is provider-agnostic (one adapter per value); PayU is the first
+/// (and, in production, the live EzHealthTrack) provider. Add a value here when
+/// a new adapter is wired.
+enum PaymentGatewayProvider {
+  PAYU
+}
+
+/// Lifecycle of an online gateway payment. An online payment is asynchronous:
+/// INITIATED (record created, redirect handed to the payer) → PENDING (payer at
+/// the gateway) → SUCCESS / FAILED / CANCELLED (resolved by the verified
+/// callback). Only a SUCCESS funnels a row into the clean `PaymentDetails` ledger.
+enum PaymentGatewayTxnStatus {
+  INITIATED
+  PENDING
+  SUCCESS
+  FAILED
+  CANCELLED
+}
+
+/// Which surface started the gateway payment — used for reporting and to pick the
+/// right return URLs. PUBLIC = the unauthenticated QR bill page; STAFF = a
+/// logged-in user collecting online; PATIENT_PORTAL = the patient's own portal.
+enum PaymentGatewayContext {
+  PUBLIC
+  STAFF
+  PATIENT_PORTAL
 }
 
 /// B2B client billing type on an order.
@@ -6971,6 +7177,13 @@ model Order {
   branchLabTestListId  String? @map("branch_lab_test_list_id")
   branchLabPanelListId String? @map("branch_lab_panel_list_id")
 
+  /// The Patient Category the order was priced with (logical ref to `PtCategory`,
+  /// branch-level). Stored so that re-resolving the pricing lists later (Update
+  /// Order, "Sync price" after a Referral Panel change) uses the same category the
+  /// order was created with. NULL = none chosen, or an order created before this
+  /// column existed (those re-resolve without a category, as before).
+  ptCategoryId String? @map("pt_category_id")
+
   // Sections & children
   items       OrderItem[]
   diagnostics OrderDiagnostics?
@@ -7196,6 +7409,10 @@ model InvoicePayment {
   revertedBy     String?   @map("reverted_by")
   revertReason   String?   @map("revert_reason")
   revertedAmount Int       @default(0) @map("reverted_amount")
+
+  /// The order-level payment rows written from this receipt (see
+  /// `PaymentDetails.invoicePaymentId`).
+  orderPayments PaymentDetails[]
 
   createdBy String?   @map("created_by")
   createdAt DateTime  @default(now()) @map("created_at")
@@ -7478,6 +7695,19 @@ model OrderItem {
   /// computed `discount` amount above is now rounded to 2 decimal places.
   discountValue Float? @map("discount_value")
 
+  /// Price provenance, written only by "Sync price" (Update Order after a Referral
+  /// Panel change). All NULL on every other line, which is read as "priced when the
+  /// order was saved, from the list in `catalogSnapshot` / the row's own list".
+  /// `rateListId`: the pricing list the CURRENT `unitPrice` came from (a line kept
+  /// "at previous price" keeps its old list here). `priceReviewedListId`: the
+  /// order's test/panel list at the moment this line was last reviewed by a sync
+  /// (re-priced or kept) - a line whose reviewed list differs from the order's
+  /// current list is "not synced yet". `pricedAt` / `pricedBy`: when and by whom.
+  rateListId          String?   @map("rate_list_id")
+  priceReviewedListId String?   @map("price_reviewed_list_id")
+  pricedAt            DateTime? @map("priced_at")
+  pricedBy            String?   @map("priced_by")
+
   /// Sample collection tracking. `collectedAt` NULL = not collected yet; once set
   /// the sample is considered collected (`collectedBy` records the acting person).
   /// Does NOT trigger LabReport creation (that's Accession's ACCEPTED transition
@@ -7559,6 +7789,30 @@ enum LabReportStatus {
   PUBLISHED
   ERROR_REPORTED
   RESULT_REJECTED
+  /// CR-04: released early (after Submit) as a numbered, immutable Provisional version
+  /// that Registration / B2B may print before the final Approve. Added last because
+  /// `ALTER TYPE ... ADD VALUE` appends; in ordered lists it sits right after RESULT_DONE.
+  PROVISIONAL
+}
+
+/// What wrote a report's frozen content (W3): a normal Validate, or a Provisional release from
+/// Validation Pending (which validates the report on the way).
+enum LabReportFreezeSource {
+  VALIDATE
+  RELEASE_PROVISIONAL
+}
+
+/// How a Provisional version ended (CR-04). NULL on the row = the version is still live
+/// (the report's current released version) or was only replaced by a newer update.
+enum LabReportVersionEndState {
+  /// A newer Provisional update was released ("Replaced by Update #n").
+  REPLACED
+  /// The report was approved as FINAL ("Superseded by the final report").
+  SUPERSEDED_BY_FINAL
+  /// The test was re-run ("Withdrawn by Re-Run").
+  WITHDRAWN_RERUN
+  /// The report was rejected ("Rejected").
+  REJECTED
 }
 
 /// One row per test-line-within-an-order that has entered the Reporting
@@ -7656,6 +7910,13 @@ model LabReport {
   /// technician can change it. True = `excludedNoteSections` is the choice.
   hasChosenNotePrint Boolean @default(false) @map("has_chosen_note_print")
 
+  /// CR-04 v4.0 group tick box: the result groups (`LabTestResultParam.groupName`, matched by text) the technician UNTICKED on
+  /// this report. An unticked group keeps its values but is left off every printed copy (provisional and final); every group is
+  /// ticked until listed here. A ticked group with no value prints nothing either. The notes and Overall Result of a parameter
+  /// follow its group. Reset with the values: when the report is returned for a repeat and when it is re-run; an Edit Report,
+  /// a Reject or an Error Reported keeps it.
+  unprintedGroups String[] @default([]) @map("unprinted_groups")
+
   status LabReportStatus @default(PENDING)
 
   savedAt     DateTime? @map("saved_at")
@@ -7745,6 +8006,24 @@ model LabReport {
   /// party has taken it. A plain indexed column so the checkbox filter stays a
   /// simple equality and never has to join through OrderSample/SampleTransfer.
   isReferral Boolean @default(false) @map("is_referral")
+
+  /// CR-04 Provisional Report: the report's current released Provisional version
+  /// (`LabReportVersion.id`, logical ref, no relation). Set at release, cleared by
+  /// Reject, Re-Run and the final Approve. While set, Registration / B2B print THIS
+  /// version (never the working copy) and the order treats the report as "provisional
+  /// released" even when Edit Report sent the working copy back to Saved.
+  lastReleasedVersionId String? @map("last_released_version_id")
+
+  /// How many Provisional releases this report has had (next version = this + 1).
+  provisionalCount Int @default(0) @map("provisional_count")
+
+  /// When the FIRST Provisional release happened (kept for TAT reporting; the TAT
+  /// clock itself keeps running until the final Approve).
+  firstProvisionalAt DateTime? @map("first_provisional_at")
+
+  provisionalVersions LabReportVersion[]
+  /// The test name and interpretation texts frozen at validation (W3); none for a report finished before W3.
+  frozenContent       LabReportFrozenContent?
 
   resultValues     LabReportResultValue[]
   overallResults   LabReportOverallResult[]
@@ -8012,6 +8291,118 @@ model LabReportAttachment {
   @@index([tenantId])
   @@index([labReportId])
   @@map("lab_report_attachments")
+}
+
+/// CR-04 Provisional Report: one immutable, numbered version per Provisional release
+/// (Update #1, #2, ...). Never edited after creation except to stamp how it ended
+/// (`endState`). `snapshot` copies RESOLVED TEXT and values (never ids or pointers into
+/// master data), so a later Master Data edit cannot change a released version (decision
+/// B3-b): result rows with their resolved print marks and colours, the five content
+/// sections as resolved at release, Overall Result, test name, Notes-print choice and
+/// the header values as released. The print template LAYOUT and signatures are not stored
+/// (only the template id used). Branch-level tier (tenant + nullable branch).
+model LabReportVersion {
+  id       String  @id @default(uuid())
+  tenantId String  @map("tenant_id")
+  branchId String? @map("branch_id")
+
+  labReportId String    @map("lab_report_id")
+  labReport   LabReport @relation(fields: [labReportId], references: [id], onDelete: Cascade)
+
+  /// 1, 2, 3, ... per report (`LabReport.provisionalCount` + 1 at release).
+  versionNo Int @map("version_no")
+
+  /// The mandatory Provisional Note and the optional "Next update expected" text.
+  note           String
+  nextUpdateText String? @map("next_update_text")
+
+  /// Who released it: the person id and their name as TEXT (so the printed line never
+  /// changes if the person is renamed later).
+  releasedById   String   @map("released_by_id")
+  releasedByName String   @map("released_by_name")
+  releasedAt     DateTime @default(now()) @map("released_at")
+
+  /// The print template used at release (layout itself is not stored).
+  templateId String? @map("template_id")
+
+  /// Resolved copy of everything the print needs (see model comment).
+  snapshot Json
+
+  /// NULL while live. Set when a newer update replaces it, the final Approve
+  /// supersedes it, a Re-Run withdraws it or a Reject rejects it.
+  endState   LabReportVersionEndState? @map("end_state")
+  endedAt    DateTime?                 @map("ended_at")
+  endedById  String?                   @map("ended_by_id")
+  /// Free text for the Audit Trail view only; never printed (for a Reject: the technician's reason).
+  endNote    String?                   @map("end_note")
+
+  /// "Update Results" (CR-04 v4.0): the version was corrected in place, with no new version. Only the last
+  /// time and person are kept here; the old and new values of each correction are in `lab_report_history`
+  /// (action PROVISIONAL_VERSION_UPDATED). NULL = never corrected.
+  correctedAt     DateTime? @map("corrected_at")
+  correctedById   String?   @map("corrected_by_id")
+  correctedByName String?   @map("corrected_by_name")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@unique([labReportId, versionNo])
+  @@index([tenantId])
+  @@index([branchId])
+  @@index([labReportId])
+  @@index([deletedAt])
+  @@map("lab_report_versions")
+}
+
+/// The test name and the five interpretation texts frozen when a report is validated (W3), so a finished
+/// report keeps showing and printing the wording it was validated with.
+///
+/// One row per report (`labReportId` is unique). A ROW means "frozen"; a NULL column inside it means
+/// "there was no text at validation" and is never replaced by today's master text. NO row means "not
+/// frozen" (every report finished before this table existed; there is no backfill), and the screen and
+/// print then follow the master and say so. Read only while the report is printable; cleared (soft
+/// deleted) whenever the report is reopened, rejected, flagged as errored, returned or re-run, and
+/// revived by the next freeze. Tenant-scoped only (a report can change branch).
+model LabReportFrozenContent {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+
+  labReportId String    @unique @map("lab_report_id")
+  labReport   LabReport @relation(fields: [labReportId], references: [id], onDelete: Cascade)
+
+  /// The printed test name (the test's, the panel's, or the free-text direct name).
+  testName                String? @map("test_name")
+  /// Each text as the report showed it at validation: the technician's own override if there was one,
+  /// else the master text. NULL = empty at validation.
+  usefulFor               String? @map("useful_for")
+  interpretationOfResults String? @map("interpretation_of_results")
+  limitations             String?
+  remarks                 String?
+  references              String?
+
+  src      LabReportFreezeSource
+  frozenAt DateTime              @map("frozen_at")
+
+  /// The signatories as they were when the report was APPROVED (the day of signing), written by Approve only
+  /// and only onto an existing row. `signatories` is the printed signature block (name, designation,
+  /// registration number, qualification, certifications and the signature image's file path, in slot order);
+  /// `approver` is the approving Doctor behind the `{report_approved_by_*}` tags (NULL when none). The image
+  /// itself is not copied: uploads get a unique key and no code replaces or deletes one, so the saved path
+  /// keeps pointing at the signature that was valid on that day. NULL `signatories_frozen_at` = not frozen
+  /// (not approved yet, or an old report with no row): print then resolves the signatories live, as before.
+  /// Reset by the next Validate (the row is revived), cleared with the row.
+  signatories         Json?
+  approver            Json?
+  signatoriesFrozenAt DateTime? @map("signatories_frozen_at")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([tenantId])
+  @@index([deletedAt])
+  @@map("lab_report_frozen_contents")
 }
 
 /// Append-only audit trail (LABORATORY.docx §5.11) — every status transition and
@@ -8613,6 +9004,15 @@ model PaymentDetails {
   revertReason   String?   @map("revert_reason")
   revertedAmount Decimal   @default(0) @map("reverted_amount") @db.Decimal(12, 2)
 
+  /// Set ONLY on a row the system wrote to carry a share of a finance INVOICE receipt
+  /// onto one of the invoice's orders (see `InvoiceAllocationService`): the receipt it
+  /// came from. NULL on every ordinary payment. Marked rows are recalculated whenever
+  /// the invoice's receipts change, never edited by hand, and are hidden from the
+  /// Finance -> Payments ledger (the invoice receipt is already shown there).
+  /// `tdsDeduction` on such a row is the TDS part of its share: that part settles the
+  /// order but is not cash collected.
+  invoicePaymentId String?                   @map("invoice_payment_id")
+  invoicePayment   InvoicePayment?           @relation(fields: [invoicePaymentId], references: [id], onDelete: Restrict)
   // Settlement links that consolidated this collected payment (back-relation).
   // A payment may back multiple active links (partial re-settlement); it is
   // ineligible for a new settlement once its collected amount is fully reserved.
@@ -8627,7 +9027,77 @@ model PaymentDetails {
   @@index([orderId])
   @@index([deletedAt])
   @@index([revertedAt])
+  @@index([invoicePaymentId])
   @@map("payment_details")
+}
+
+/// Async staging + audit record for an ONLINE payment-gateway transaction (the
+/// Prisma analog of EzHealthTrack's `PaymentHistory`/`PaymentLogs`). A gateway
+/// payment cannot be written straight to the clean `PaymentDetails` ledger
+/// because it resolves out-of-band: this row is created `INITIATED` when the
+/// payer is handed off to the gateway, carries the request hash + raw callback
+/// for dispute/audit, and on a VERIFIED success is funnelled into a real
+/// `PaymentDetails` row (linked via `paymentDetailsId`) through the existing
+/// `PaymentDetailsService` — so the overpayment guard, status recompute and
+/// `payment.received` acknowledgement are all reused and the ledger stays clean.
+///
+/// Tenant-scoped + branch-level (RLS policy in `prisma/rls.sql`). `orderId` is a
+/// logical reference (no FK — same convention as `PaymentDetails.collectedBy` /
+/// `OrderSample.collectedBy`), so the bill being paid is not coupled by a cascade.
+model PaymentGatewayTransaction {
+  id       String  @id @default(uuid())
+  tenantId String  @map("tenant_id")
+  branchId String? @map("branch_id")
+
+  /// The order (bill) this payment settles. Logical ref — no FK.
+  orderId String @map("order_id")
+
+  provider PaymentGatewayProvider
+  context  PaymentGatewayContext   @default(PUBLIC)
+  status   PaymentGatewayTxnStatus @default(INITIATED)
+
+  /// Amount (rupees, up to 2 decimal places) handed to the gateway. The verified
+  /// callback's amount is checked against this before any ledger write.
+  amount Decimal @map("amount") @db.Decimal(12, 2)
+
+  /// Our own merchant transaction id (the gateway `txnid`). Globally unique — it
+  /// is the idempotency key for the callback (a duplicate callback for a SUCCESS
+  /// row is a no-op) and part of the signed request/response hash.
+  merchantTxnId String @map("merchant_txn_id")
+
+  /// The gateway's own payment id (PayU `mihpayid`) and bank/reference, captured
+  /// from the callback. Null until resolved.
+  providerPaymentId String? @map("provider_payment_id")
+  providerReference String? @map("provider_reference")
+
+  /// SHA-512 request hash we generated at initiation (audit only).
+  requestHash String? @map("request_hash")
+
+  /// Raw provider callback payload, stored verbatim for audit / dispute handling.
+  responseRaw Json? @map("response_raw")
+
+  /// The `PaymentDetails` row created when this transaction succeeded — the link
+  /// between the gateway audit trail and the clean money ledger. Null until SUCCESS.
+  paymentDetailsId String? @map("payment_details_id")
+
+  /// Human-readable failure/cancel reason from the gateway, when not successful.
+  failureReason String? @map("failure_reason")
+
+  /// Acting staff `Person.id` for a STAFF-context initiation; null for public /
+  /// patient-portal payments (no staff actor). Logical ref, no FK.
+  initiatedBy String? @map("initiated_by")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([tenantId])
+  @@index([branchId])
+  @@index([orderId])
+  @@index([status])
+  @@index([merchantTxnId])
+  @@index([deletedAt])
+  @@map("payment_gateway_transactions")
 }
 
 // ── Appointment Status Tracking ─────────────────────────────────────────────────
@@ -10018,6 +10488,45 @@ model MasterDataImportJob {
 }
 
 enum MasterDataImportJobStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+  INTERRUPTED
+}
+
+/// SiteAdmin "Import from Legacy Data" job — a one-shot EzHealthTrack → Kalnostics
+/// migration (departments + lab tests) into a business. PLATFORM-LEVEL (SiteAdmin
+/// run, no RLS): `targetTenantId` is a plain column, not a tenant scope. Polled by
+/// the SiteAdmin UI for live progress.
+model LegacyImportJob {
+  id             String                @id @default(uuid())
+  /// Kalnostics tenant the data is imported INTO (the business on /admin/businesses/:id).
+  targetTenantId String                @map("target_tenant_id")
+  /// Source EzHealthTrack business id entered by the admin.
+  legacyTenantId Int                   @map("legacy_tenant_id")
+  status         LegacyImportJobStatus @default(RUNNING)
+  /// Live progress (phase + counts) — see `LegacyImportProgress` in the service.
+  progress       Json
+  /// Summary once SUCCEEDED: `{ departments: {...}, tests: {...} }`.
+  result         Json?
+  /// `{ code, message }` once FAILED / INTERRUPTED.
+  error          Json?
+  /// SiteAdmin id that started it.
+  startedBy      String?               @map("started_by")
+  /// Backend process running it (`host#pm2-instance`); on startup that process
+  /// marks its own leftover RUNNING jobs INTERRUPTED.
+  runner         String?
+  startedAt      DateTime              @default(now()) @map("started_at")
+  finishedAt     DateTime?             @map("finished_at")
+  createdAt      DateTime              @default(now()) @map("created_at")
+  updatedAt      DateTime              @updatedAt @map("updated_at")
+
+  @@index([targetTenantId, createdAt])
+  @@index([status])
+  @@map("legacy_import_jobs")
+}
+
+enum LegacyImportJobStatus {
   RUNNING
   SUCCEEDED
   FAILED
