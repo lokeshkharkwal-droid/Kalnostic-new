@@ -1,9 +1,10 @@
-import { LabReportStatus } from '@prisma/client';
+import { LabReportStatus, SampleStatus } from '@prisma/client';
 import {
   CANCEL_BLOCKING_REPORT_STATUSES,
   CANCEL_BLOCKING_REPORT_WHERE,
 } from './cancel-rules.util';
 import { BLOCKING_REPORT_STATUSES, isTestDeletable } from './order-item-diff';
+import { deleteEligibility } from './price-sync.util';
 import {
   VALIDATED_REPORT_STATUSES,
   VALIDATED_REPORT_WHERE,
@@ -32,6 +33,36 @@ describe('report-status list invariants', () => {
         !CANCEL_BLOCKING_REPORT_STATUSES.includes(s),
       );
     }
+  });
+
+  it('Update Order removal is at least as strict as Cancel: every cancel-blocking status also blocks removal', () => {
+    // Removal uses the stricter Sync-price rule (an accepted sample or any live report also
+    // blocks it); Cancel keeps its own, looser rule on purpose. The one thing that must hold:
+    // a state that stops a cancel never lets a single test be dropped.
+    for (const s of CANCEL_BLOCKING_REPORT_STATUSES) {
+      expect(
+        deleteEligibility({ reportStatuses: [s], sampleStatuses: [] })
+          .canDelete,
+      ).toBe(false);
+    }
+  });
+
+  it('removal is blocked by ANY live report, and by an accepted sample with no report at all', () => {
+    for (const s of ALL) {
+      expect(
+        deleteEligibility({ reportStatuses: [s], sampleStatuses: [] })
+          .canDelete,
+      ).toBe(false);
+    }
+    expect(
+      deleteEligibility({
+        reportStatuses: [],
+        sampleStatuses: [SampleStatus.ACCEPTED],
+      }).canDelete,
+    ).toBe(false);
+    expect(
+      deleteEligibility({ reportStatuses: [], sampleStatuses: [] }).canDelete,
+    ).toBe(true);
   });
 
   it('a test is not deletable when ANY of its reports (panel members) is blocking', () => {

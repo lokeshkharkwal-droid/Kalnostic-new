@@ -16,6 +16,7 @@ import {
   Gender,
   InvoicePaymentStatus,
   LabReportStatus,
+  SampleStatus,
   MessagingChannel,
   Order,
   OrderDateType,
@@ -118,7 +119,7 @@ import {
   SETTLEMENT_PARTY_OF_FIELD,
   settlementsHoldingOrderPayments,
 } from './utils/settlement-lock.util';
-import { isLineSynced } from './utils/price-sync.util';
+import { deleteEligibility, isLineSynced } from './utils/price-sync.util';
 import { patientOwedForRefund } from './utils/refund-rules.util';
 import {
   PATIENT_DUE_ORDER_SCOPE,
@@ -390,7 +391,6 @@ import {
 import {
   diffOrderItems,
   diffOrderPayments,
-  isTestDeletable,
   isDisallowedOverpayment,
   type IncomingOrderItem,
 } from './utils/order-item-diff';
@@ -6966,12 +6966,73 @@ export class OrderService {
   }
 
   /**
-   * The order lines that can no longer be removed because a report on them is
-   * already released (Result Done, Provisional, Approved, Published or Error
-   * Reported; a live provisional copy counts even if Edit Report sent the working
-   * copy back to Saved). Same rule as the update guard (`isTestDeletable` +
-   * `effectiveReportStatus`), exposed up front so the edit form can lock the
-   * remove button instead of failing on submit.
+   * What decides whether an order line may still be removed: the effective status of every
+   * live report on it and the status of every live sample carrying it (a panel line: every
+   * member's). A live provisional copy counts even if Edit Report sent the working copy back
+   * to Saved. One loader for the edit-form lock list and both update guards, so they never
+   * disagree.
+   * @param client the Prisma client or the open transaction
+   * @param tenantId tenant scope
+   * @param itemIds the order item ids to look at
+   */
+  private async loadRemovalFacts(
+    client: Pick<Prisma.TransactionClient, 'labReport' | 'orderSampleTest'>,
+    tenantId: string,
+    itemIds: string[],
+  ): Promise<
+    Map<
+      string,
+      { reportStatuses: LabReportStatus[]; sampleStatuses: SampleStatus[] }
+    >
+  > {
+    const [reports, links] = await Promise.all([
+      client.labReport.findMany({
+        where: { orderItemId: { in: itemIds }, tenantId, deletedAt: null },
+        select: {
+          orderItemId: true,
+          status: true,
+          lastReleasedVersionId: true,
+        },
+      }),
+      client.orderSampleTest.findMany({
+        where: {
+          orderItemId: { in: itemIds },
+          tenantId,
+          deletedAt: null,
+          sample: { deletedAt: null },
+        },
+        select: { orderItemId: true, sample: { select: { status: true } } },
+      }),
+    ]);
+    const facts = new Map<
+      string,
+      { reportStatuses: LabReportStatus[]; sampleStatuses: SampleStatus[] }
+    >();
+    const slot = (id: string) => {
+      let f = facts.get(id);
+      if (!f) {
+        f = { reportStatuses: [], sampleStatuses: [] };
+        facts.set(id, f);
+      }
+      return f;
+    };
+    for (const r of reports) {
+      // A released Provisional version still out blocks the removal even when Edit Report
+      // sent the working copy back to Saved (CR-04, decision B6-a).
+      slot(r.orderItemId).reportStatuses.push(effectiveReportStatus(r));
+    }
+    for (const l of links)
+      slot(l.orderItemId).sampleStatuses.push(l.sample.status);
+    return facts;
+  }
+
+  /**
+   * The order lines that can no longer be removed on Update Order. Same rule as the Delete
+   * choice in Sync price (`deleteEligibility`): refused once the lab has started on the line,
+   * that is an accepted sample, or any live report (even a Saved or Validation Pending one),
+   * and always once a report is approved or published. A test not collected, or collected but
+   * not yet accepted, can still be removed. Exposed on the get-one response so the edit form
+   * can lock the remove button instead of failing on submit.
    * @param tenantId tenant scope
    * @param orderItemIds live order item ids of the order
    * @returns the ids of the lines whose removal the server would refuse
@@ -6981,59 +7042,42 @@ export class OrderService {
     orderItemIds: string[],
   ): Promise<string[]> {
     if (orderItemIds.length === 0) return [];
-    const reports = await this.prisma.labReport.findMany({
-      where: { orderItemId: { in: orderItemIds }, tenantId, deletedAt: null },
-      select: { orderItemId: true, status: true, lastReleasedVersionId: true },
-    });
-    const byItem = new Map<string, LabReportStatus[]>();
-    for (const r of reports) {
-      const list = byItem.get(r.orderItemId) ?? [];
-      list.push(effectiveReportStatus(r));
-      byItem.set(r.orderItemId, list);
-    }
+    const facts = await this.loadRemovalFacts(
+      this.prisma,
+      tenantId,
+      orderItemIds,
+    );
     return orderItemIds.filter(
-      (itemId) => !isTestDeletable(byItem.get(itemId) ?? []),
+      (itemId) =>
+        !deleteEligibility(
+          facts.get(itemId) ?? { reportStatuses: [], sampleStatuses: [] },
+        ).canDelete,
     );
   }
 
   /**
-   * Guard for Update Order: throw if any of the lines being removed has a report that is
-   * already released (Result Done, Provisional, Approved, Published, Error Reported; a live
-   * provisional copy counts even if Edit Report sent the working copy back to Saved). Called
-   * twice by `update`: first without a lock (fail fast), then inside the transaction after
-   * the lines' reports are locked `FOR UPDATE`.
+   * Guard for Update Order: throw if any of the lines being removed has lab work behind it
+   * (see `removeBlockedItemIds` for the rule). Called twice by `update`: first without a lock
+   * (fail fast), then inside the transaction after the lines' reports are locked `FOR UPDATE`.
    * @param client the Prisma client or the open transaction
    * @param tenantId tenant scope
    * @param removeIds the order item ids the update removes
    * @throws TestNotDeletableAfterReportException (422) the first removed line that is locked
    */
   private async assertRemovedItemsDeletable(
-    client: Pick<Prisma.TransactionClient, 'labReport' | 'orderItem'>,
+    client: Pick<
+      Prisma.TransactionClient,
+      'labReport' | 'orderItem' | 'orderSampleTest'
+    >,
     tenantId: string,
     removeIds: string[],
   ): Promise<void> {
-    const reports = await client.labReport.findMany({
-      where: {
-        orderItemId: { in: removeIds },
-        tenantId,
-        deletedAt: null,
-      },
-      select: {
-        orderItemId: true,
-        status: true,
-        lastReleasedVersionId: true,
-      },
-    });
-    const byItem = new Map<string, LabReportStatus[]>();
-    for (const r of reports) {
-      const list = byItem.get(r.orderItemId) ?? [];
-      // A released Provisional version still out blocks the removal even when Edit Report
-      // sent the working copy back to Saved (CR-04, decision B6-a).
-      list.push(effectiveReportStatus(r));
-      byItem.set(r.orderItemId, list);
-    }
+    const facts = await this.loadRemovalFacts(client, tenantId, removeIds);
     for (const removedId of removeIds) {
-      if (!isTestDeletable(byItem.get(removedId) ?? [])) {
+      const verdict = deleteEligibility(
+        facts.get(removedId) ?? { reportStatuses: [], sampleStatuses: [] },
+      );
+      if (!verdict.canDelete) {
         const li = await client.orderItem.findFirst({
           where: { id: removedId, tenantId },
           select: {
@@ -7047,7 +7091,11 @@ export class OrderService {
           li?.branchLabPanel?.panelName ??
           li?.direct ??
           null;
-        throw new TestNotDeletableAfterReportException(removedId, name);
+        throw new TestNotDeletableAfterReportException(
+          removedId,
+          name,
+          verdict.reason,
+        );
       }
     }
   }
@@ -7840,7 +7888,7 @@ export class OrderService {
    * @throws OrderNotFoundException / reference 422s
    * @throws OrderAlreadyCancelledException (409) if the order is cancelled
    * @throws OrderAlreadyInvoicedException (409) if an invoice exists for the order
-   * @throws TestNotDeletableAfterReportException (422) removing a test whose report is filled/generated
+   * @throws TestNotDeletableAfterReportException (422) removing a test the lab has already started on (accepted sample or live report)
    */
   async update(
     id: string,
