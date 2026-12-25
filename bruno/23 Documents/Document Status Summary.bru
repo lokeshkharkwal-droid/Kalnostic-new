@@ -5,13 +5,13 @@ meta {
 }
 
 get {
-  url: {{baseUrl}}/documents/status-summary
+  url: {{baseUrl}}/documents/status-summary?section=BUSINESS_ADMIN
   body: none
   auth: bearer
 }
 
 params:query {
-  ~branchId: {{branchId}}
+  section: BUSINESS_ADMIN
 }
 
 auth:bearer {
@@ -32,16 +32,16 @@ tests {
 }
 
 docs {
+  `section` (query, REQUIRED) picks whose documents to work with — `BRANCH_ADMIN`
+  (the JWT's active branch; none → 400 `DOCUMENT_BRANCH_REQUIRED`) or
+  `BUSINESS_ADMIN` (the whole business; the active branch is ignored). The sections
+  are independent: a document of the other one → 404. Missing/unknown → 400.
+
   Exact document count per status, computed in the database (not derived from a
   page of results). The response `data` is an object keyed by every
   `DocumentStatus` value — each key is always present (0 when none):
 
       { "DRAFT": 3, "UNDER_REVIEW": 1, "APPROVED": 12, "EXPIRED": 2, "ARCHIVED": 0 }
-
-  Branch scope follows the optional `branchId` query param:
-  - **Present** (Branch Admin) — counts for that branch only (id verified against
-    the caller's tenant; foreign/unknown branch → 404).
-  - **Absent** (Business Admin) — counts across ALL branches of the tenant.
 
   Counts describe the full status distribution for the scope and are NOT narrowed
   by the list filters (status / type / department / search). Powers the status

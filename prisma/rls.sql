@@ -1019,18 +1019,24 @@ CREATE POLICY documents_tenant_isolation ON documents
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());
 
+-- A Branch Admin document always has its branch; a Business Admin one never does.
+ALTER TABLE documents DROP CONSTRAINT IF EXISTS documents_section_branch_check;
+ALTER TABLE documents ADD CONSTRAINT documents_section_branch_check
+  CHECK ((section = 'BRANCH_ADMIN') = (branch_id IS NOT NULL));
+
 -- `document_number` is unique per branch among ACTIVE rows only (a number freed
 -- by a soft-delete can be reused). Prisma can't express partial unique indexes.
--- This index covers branch-level rows; Postgres treats NULL branch_id as
--- distinct, so tenant-level docs are handled by the companion index below.
+-- This index covers Branch Admin rows; Postgres treats NULL branch_id as
+-- distinct, so Business Admin docs are handled by the companion index below.
 CREATE UNIQUE INDEX IF NOT EXISTS documents_branch_number_active_unique
   ON documents (tenant_id, branch_id, document_number) WHERE deleted_at IS NULL;
 
--- Tenant-level documents (branch_id IS NULL, managed by a Business Admin) are
--- unique per (tenant, number) among ACTIVE rows.
+-- Business Admin documents (branch_id IS NULL) are unique per (tenant, number)
+-- among ACTIVE rows. Copies made when the sections were separated are exempt: two
+-- branches may already have used the same number, and copies keep theirs.
 CREATE UNIQUE INDEX IF NOT EXISTS documents_tenant_number_active_unique
   ON documents (tenant_id, document_number)
-  WHERE deleted_at IS NULL AND branch_id IS NULL;
+  WHERE deleted_at IS NULL AND branch_id IS NULL AND copied_from_id IS NULL;
 
 -- ── document_versions ─────────────────────────────────────────────────────────
 ALTER TABLE document_versions ENABLE ROW LEVEL SECURITY;

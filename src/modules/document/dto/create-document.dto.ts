@@ -12,11 +12,12 @@ import {
 
 /**
  * Payload to create a controlled document. `tenantId`/`branchId` are NOT
- * accepted — they come from the request context (CLAUDE.md §4.7). Creation seeds
+ * accepted — they come from the request context (CLAUDE.md §4.7), and the section
+ * from the required `section` query parameter. Creation seeds
  * version 1 of the document's preserved history.
  */
 export class CreateDocumentDto {
-  /** Required human-facing document number (unique per branch among active rows). */
+  /** Required human-facing document number (unique among the section's active rows). */
   @IsString()
   @MinLength(1)
   @MaxLength(120)
