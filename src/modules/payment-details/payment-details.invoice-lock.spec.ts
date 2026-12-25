@@ -20,13 +20,11 @@ function build(opts: { invoiced: boolean }) {
     .fn()
     .mockImplementation((_t: string, fn: (tx: unknown) => unknown) => fn(tx));
   // A stored row for the response mapper: every money field is a Decimal, the ids are the ones used here.
-  const row = new Proxy(
-    { id: 'p1', orderId: 'o1' },
-    {
-      get: (target, key: string) =>
-        key in target ? (target[key] as unknown) : new Prisma.Decimal(0),
-    },
-  );
+  const stored: Record<string, unknown> = { id: 'p1', orderId: 'o1' };
+  const row = new Proxy(stored, {
+    get: (target, key: string) =>
+      key in target ? target[key] : new Prisma.Decimal(0),
+  });
   // the in-transaction re-check locks the order row and looks the invoice link up through the same `tx`
   const tx = {
     paymentDetails: { update: jest.fn().mockResolvedValue(row) },

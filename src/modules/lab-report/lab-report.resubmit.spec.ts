@@ -93,7 +93,7 @@ describe('resubmit() sends the report back to Saved for correction', () => {
   it('does not stamp submittedAt / submittedBy (the later Submit does) and never sets Validation Pending', async () => {
     const { svc, tx } = build({ status: LabReportStatus.ERROR_REPORTED });
     await svc.resubmit('r1', T, 'b1', 'actor');
-    const arg = tx.labReport.update.mock.calls[0][0] as {
+    const arg = tx.labReport.update.mock.calls[0]![0] as {
       data: Record<string, unknown>;
     };
     expect(arg.data).not.toHaveProperty('submittedAt');
