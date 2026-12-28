@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import {
   DEFAULT_LAB_TEST_FIELD_PERMISSIONS,
   LabTestFieldPermissionsMap,
+  MOVED_LAB_TEST_FIELDS,
 } from './constants/lab-test-field-permissions.default';
 import { UpdateLabTestFieldPermissionDto } from './dto/update-lab-test-field-permission.dto';
 
@@ -62,7 +63,8 @@ export class LabTestFieldPermissionsService {
    * registry. Unknown sections/fields and non-boolean leaves are dropped —
    * only booleans for known {@link DEFAULT_LAB_TEST_FIELD_PERMISSIONS}
    * section/field pairs survive, so the result always matches the current
-   * registry shape exactly.
+   * registry shape exactly. A field that moved section falls back to the value
+   * stored under its old one ({@link MOVED_LAB_TEST_FIELDS}).
    */
   private merge(
     stored?: Prisma.JsonValue | null,
@@ -75,7 +77,10 @@ export class LabTestFieldPermissionsService {
     )) {
       result[section] = { ...fields };
       for (const field of Object.keys(fields)) {
-        const storedValue = storedMap?.[section]?.[field];
+        const movedFrom = MOVED_LAB_TEST_FIELDS[section]?.[field];
+        const storedValue =
+          storedMap?.[section]?.[field] ??
+          (movedFrom ? storedMap?.[movedFrom]?.[field] : undefined);
         if (typeof storedValue === 'boolean')
           result[section][field] = storedValue;
         const patchValue = patch?.[section]?.[field];

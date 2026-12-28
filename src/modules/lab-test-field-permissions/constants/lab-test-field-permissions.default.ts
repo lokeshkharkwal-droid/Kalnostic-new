@@ -44,10 +44,16 @@ export const DEFAULT_LAB_TEST_FIELD_PERMISSIONS: LabTestFieldPermissionsMap = {
     'Price Maximum',
     'Price Minimum',
     'Price Original',
+    // Shown as "Franchisee Price – Walk-in" / "Emergency Price – Walk-in" /
+    // "Allow Discount"; the stored keys stay, so saved settings keep applying.
     'Franchise Price',
+    'Franchisee Price – B2B',
     'Emergency Price',
+    'Emergency Price – B2B',
+    'Allow Discounts',
     'Discount Cap',
     'Allow Price Override',
+    'Allow Partial Billing',
   ]),
   TAT: allTrue([
     'TAT Minimum',
@@ -64,7 +70,6 @@ export const DEFAULT_LAB_TEST_FIELD_PERMISSIONS: LabTestFieldPermissionsMap = {
   ]),
   Flags: allTrue([
     'Bill Only Test',
-    'Allow Discounts',
     'Outsource',
     'Preference Test',
     'Sample Flow',
@@ -140,4 +145,13 @@ export const DEFAULT_LAB_TEST_FIELD_PERMISSIONS: LabTestFieldPermissionsMap = {
     'Modified By',
     'Approved By',
   ]),
+};
+
+/**
+ * Fields that moved to another section: `new section → field → old section`.
+ * A value saved before the move is still stored under the old section, so it is
+ * read from there until the tenant saves the settings again.
+ */
+export const MOVED_LAB_TEST_FIELDS: Record<string, Record<string, string>> = {
+  Pricing: { 'Allow Discounts': 'Flags' },
 };

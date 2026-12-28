@@ -1710,6 +1710,10 @@ model UserBranchPermission {
   permissionKey String  @map("permission_key")
   allowed       Boolean
 
+  /// Whole-number percentage of a numeric permission (Miscellaneous › "Discount
+  /// allowed (%)"); NULL for every yes/no permission.
+  numberValue Int? @map("number_value")
+
   setBy String? @map("set_by")
 
   createdAt DateTime  @default(now()) @map("created_at")
@@ -1738,6 +1742,10 @@ model BranchRolePermission {
   moduleKey     String   @map("module_key")
   permissionKey String   @map("permission_key")
   allowed       Boolean
+
+  /// Whole-number percentage of a numeric permission (Miscellaneous › "Discount
+  /// allowed (%)"); NULL for every yes/no permission.
+  numberValue Int? @map("number_value")
 
   setBy String? @map("set_by")
 
@@ -2912,18 +2920,27 @@ model LabTest {
   allowProvisionalReport Boolean @default(false) @map("allow_provisional_report")
 
   // Pricing (integer minor units)
-  priceMsrp            Int     @default(0) @map("price_msrp")
-  priceMaximum         Int     @default(0) @map("price_maximum")
-  priceMinimum         Int     @default(0) @map("price_minimum")
-  priceOriginal        Int     @default(0) @map("price_original")
-  franchisePrice       Int     @default(0) @map("franchise_price")
-  emergencyPrice       Int     @default(0) @map("emergency_price")
+  priceMsrp             Int     @default(0) @map("price_msrp")
+  priceMaximum          Int     @default(0) @map("price_maximum")
+  priceMinimum          Int     @default(0) @map("price_minimum")
+  priceOriginal         Int     @default(0) @map("price_original")
+  // Walk-in / B2B pairs. `franchisePrice` and `emergencyPrice` are the original
+  // single columns, shown as "… – Walk-in". Emergency Pricing bills
+  // `emergencyPrice` on every order; the B2B columns are stored and shown only.
+  // Franchisee prices are Business Admin owned; emergency prices are editable
+  // by the branch.
+  franchisePrice        Int     @default(0) @map("franchise_price")
+  franchisePriceB2b     Int     @default(0) @map("franchise_price_b2b")
+  emergencyPrice        Int     @default(0) @map("emergency_price")
+  emergencyPriceB2b     Int     @default(0) @map("emergency_price_b2b")
   // Per-order commission for Fixed Amount / Order Wise referral commission
   // (doc §9.2). NULL = not set yet (shown as "—"), distinct from an actual ₹0.
-  commissionPrice      Int?    @map("commission_price")
-  discountCapPct       Int     @default(0) @map("discount_cap_pct")
-  isAllowPriceOverride Boolean @default(false) @map("is_allow_price_override")
-  isAllowDiscounts     Boolean @default(true) @map("is_allow_discounts")
+  commissionPrice       Int?    @map("commission_price")
+  discountCapPct        Int     @default(0) @map("discount_cap_pct")
+  isAllowPriceOverride  Boolean @default(false) @map("is_allow_price_override")
+  isAllowDiscounts      Boolean @default(true) @map("is_allow_discounts")
+  // Stored and shown only: nothing in Registration reads it yet.
+  isAllowPartialBilling Boolean @default(false) @map("is_allow_partial_billing")
 
   // TAT
   tatMinValue Int?     @map("tat_min_value")
@@ -3575,18 +3592,27 @@ model BranchLabTest {
   allowProvisionalReport Boolean @default(false) @map("allow_provisional_report")
 
   // Pricing (integer minor units)
-  priceMsrp            Int     @default(0) @map("price_msrp")
-  priceMaximum         Int     @default(0) @map("price_maximum")
-  priceMinimum         Int     @default(0) @map("price_minimum")
-  priceOriginal        Int     @default(0) @map("price_original")
-  franchisePrice       Int     @default(0) @map("franchise_price")
-  emergencyPrice       Int     @default(0) @map("emergency_price")
+  priceMsrp             Int     @default(0) @map("price_msrp")
+  priceMaximum          Int     @default(0) @map("price_maximum")
+  priceMinimum          Int     @default(0) @map("price_minimum")
+  priceOriginal         Int     @default(0) @map("price_original")
+  // Walk-in / B2B pairs. `franchisePrice` and `emergencyPrice` are the original
+  // single columns, shown as "… – Walk-in". Emergency Pricing bills
+  // `emergencyPrice` on every order; the B2B columns are stored and shown only.
+  // Franchisee prices are Business Admin owned; emergency prices are editable
+  // by the branch.
+  franchisePrice        Int     @default(0) @map("franchise_price")
+  franchisePriceB2b     Int     @default(0) @map("franchise_price_b2b")
+  emergencyPrice        Int     @default(0) @map("emergency_price")
+  emergencyPriceB2b     Int     @default(0) @map("emergency_price_b2b")
   // Per-order commission for Fixed Amount / Order Wise referral commission
   // (doc §9.2). NULL = not set yet (shown as "—"), distinct from an actual ₹0.
-  commissionPrice      Int?    @map("commission_price")
-  discountCapPct       Int     @default(0) @map("discount_cap_pct")
-  isAllowPriceOverride Boolean @default(false) @map("is_allow_price_override")
-  isAllowDiscounts     Boolean @default(true) @map("is_allow_discounts")
+  commissionPrice       Int?    @map("commission_price")
+  discountCapPct        Int     @default(0) @map("discount_cap_pct")
+  isAllowPriceOverride  Boolean @default(false) @map("is_allow_price_override")
+  isAllowDiscounts      Boolean @default(true) @map("is_allow_discounts")
+  // Stored and shown only: nothing in Registration reads it yet.
+  isAllowPartialBilling Boolean @default(false) @map("is_allow_partial_billing")
 
   // Effective selling price for this list (minor units). Seeded on import
   // (= priceMsrp) and on New-List creation (source column × % or copied as-is).
@@ -8390,11 +8416,11 @@ model LabReportVersion {
 
   /// NULL while live. Set when a newer update replaces it, the final Approve
   /// supersedes it, a Re-Run withdraws it or a Reject rejects it.
-  endState   LabReportVersionEndState? @map("end_state")
-  endedAt    DateTime?                 @map("ended_at")
-  endedById  String?                   @map("ended_by_id")
+  endState  LabReportVersionEndState? @map("end_state")
+  endedAt   DateTime?                 @map("ended_at")
+  endedById String?                   @map("ended_by_id")
   /// Free text for the Audit Trail view only; never printed (for a Reject: the technician's reason).
-  endNote    String?                   @map("end_note")
+  endNote   String?                   @map("end_note")
 
   /// "Update Results" (CR-04 v4.0): the version was corrected in place, with no new version. Only the last
   /// time and person are kept here; the old and new values of each correction are in `lab_report_history`

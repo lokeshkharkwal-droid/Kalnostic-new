@@ -119,10 +119,13 @@ export interface LabTestPricingRow {
   priceMaximum: number;
   priceOriginal: number;
   franchisePrice: number;
+  franchisePriceB2b: number;
   emergencyPrice: number;
+  emergencyPriceB2b: number;
   discountCapPct: number;
   isAllowPriceOverride: boolean;
   isAllowDiscounts: boolean;
+  isAllowPartialBilling: boolean;
 }
 
 /** TAT view: turnaround, schedule, processing, and approval windows. */
