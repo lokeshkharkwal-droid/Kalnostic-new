@@ -287,6 +287,39 @@ describe('UsersService branch assignments', () => {
     expect(db.userBranchPermission).toHaveLength(0);
   });
 
+  it('keeps Miscellaneous overrides when the assigned modules change', async () => {
+    const { service, db } = makeService();
+    await service.assignBranches(
+      TENANT,
+      PERSON,
+      [assign(NZB, 'receptionist', ['registration'])],
+      ACTOR,
+    );
+    const override = (moduleKey: string) => ({
+      tenantId: TENANT,
+      personId: PERSON,
+      branchId: NZB,
+      moduleKey,
+      permissionKey: `${moduleKey}:x`,
+      allowed: true,
+    });
+    db.userBranchPermission!.push(
+      override('registration'),
+      override('miscellaneous'),
+    );
+
+    await service.assignBranches(
+      TENANT,
+      PERSON,
+      [assign(NZB, 'receptionist', ['sales'])],
+      ACTOR,
+    );
+
+    expect(db.userBranchPermission!.map((r) => r.moduleKey)).toEqual([
+      'miscellaneous',
+    ]);
+  });
+
   it('omits assignments on a soft-deleted branch from the edit form', async () => {
     const { service, db } = makeService();
     await service.assignBranches(

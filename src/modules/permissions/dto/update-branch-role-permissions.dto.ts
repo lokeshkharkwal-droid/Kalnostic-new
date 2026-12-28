@@ -1,5 +1,14 @@
 import { Type } from 'class-transformer';
-import { IsArray, IsBoolean, IsString, ValidateNested } from 'class-validator';
+import {
+  IsArray,
+  IsBoolean,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+  ValidateNested,
+} from 'class-validator';
 
 /** A single module-grouped permission grant for a (branch + role). */
 export class BranchRolePermissionItemDto {
@@ -12,6 +21,13 @@ export class BranchRolePermissionItemDto {
   /** true = granted, false = denied (overrides the static role baseline). */
   @IsBoolean()
   allowed: boolean;
+
+  /** Whole-number percentage; only used by Miscellaneous › "Discount allowed (%)". */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100)
+  value?: number;
 }
 
 /**

@@ -1710,6 +1710,10 @@ model UserBranchPermission {
   permissionKey String  @map("permission_key")
   allowed       Boolean
 
+  /// Whole-number percentage of a numeric permission (Miscellaneous › "Discount
+  /// allowed (%)"); NULL for every yes/no permission.
+  numberValue Int? @map("number_value")
+
   setBy String? @map("set_by")
 
   createdAt DateTime  @default(now()) @map("created_at")
@@ -1738,6 +1742,10 @@ model BranchRolePermission {
   moduleKey     String   @map("module_key")
   permissionKey String   @map("permission_key")
   allowed       Boolean
+
+  /// Whole-number percentage of a numeric permission (Miscellaneous › "Discount
+  /// allowed (%)"); NULL for every yes/no permission.
+  numberValue Int? @map("number_value")
 
   setBy String? @map("set_by")
 

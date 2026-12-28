@@ -38,6 +38,16 @@ import {
   derivedDefaultAllowed,
 } from '../permissions/constants/module-permissions.constant';
 import {
+  MISCELLANEOUS_MODULE_KEY,
+  isMiscellaneousPermissionKey,
+  permissionNumberValue,
+  resolveMiscellaneousPermissions,
+} from '../permissions/constants/miscellaneous-permissions.constant';
+import type {
+  MiscellaneousControl,
+  StoredPermissionOverride,
+} from '../permissions/constants/miscellaneous-permissions.constant';
+import {
   isValidModuleKey,
   moduleLabel,
   SYSTEM_MODULES,
@@ -195,6 +205,12 @@ export interface ResolvedBranchPermission {
   label: string;
   baseline: boolean;
   allowed: boolean; // effective value (override ?? baseline)
+  /** Miscellaneous items only: which control edits the item. */
+  control?: MiscellaneousControl;
+  /** "Discount allowed (%)" only: effective number, null = not set. */
+  value?: number | null;
+  /** "Discount allowed (%)" only: the number that applies without an own override. */
+  baselineValue?: number | null;
 }
 
 /** A module with its allowed permission keys (grouped output). */
@@ -1991,6 +2007,7 @@ export class UsersService {
    * Such overrides are already inert (assigned modules gate access — see
    * {@link getMyPermissions}); pruning keeps the table from carrying dead grants
    * that would silently come back if the module were re-assigned later.
+   * Miscellaneous items belong to no module, so they are always kept.
    */
   private async pruneOverridesOutsideModules(
     tx: Prisma.TransactionClient,
@@ -2009,7 +2026,7 @@ export class UsersService {
         tenantId,
         personId,
         branchId,
-        moduleKey: { notIn: [...moduleKeys] },
+        moduleKey: { notIn: [...moduleKeys, MISCELLANEOUS_MODULE_KEY] },
       },
     });
   }
@@ -2056,10 +2073,13 @@ export class UsersService {
     );
     // Tier-2: branch-level role overrides for this branch + role. Resolution is
     // user override ?? branch-role override ?? role baseline (§ permission plan).
-    const branchRoleMap = await this.getBranchRoleOverrideMap(
+    const branchRoleOverrides = await this.getBranchRoleOverrides(
       tenantId,
       branchId,
       profile.authRoleId,
+    );
+    const branchRoleMap = new Map(
+      branchRoleOverrides.map((o) => [o.permissionKey, o.allowed]),
     );
 
     // A dependency's effective value for a derived default (CR-04 "Release provisional report").
@@ -2068,7 +2088,7 @@ export class UsersService {
       branchRoleMap.get(permissionKey) ??
       baseline.has(permissionKey);
 
-    return MODULE_PERMISSION_CATALOG.filter(
+    const modulePermissions = MODULE_PERMISSION_CATALOG.filter(
       (e) =>
         enabledModules.has(e.moduleKey) && assignedModules.has(e.moduleKey),
     ).map((e) => {
@@ -2088,6 +2108,12 @@ export class UsersService {
           base,
       };
     });
+    // Miscellaneous is not a module, so it is always last and never gated by the
+    // branch's or the user's modules.
+    return [
+      ...modulePermissions,
+      ...resolveMiscellaneousPermissions(overrides, branchRoleOverrides),
+    ];
   }
 
   /**
@@ -2100,11 +2126,24 @@ export class UsersService {
     branchId: string,
     authRoleId: string | null | undefined,
   ): Promise<Map<string, boolean>> {
-    if (!authRoleId) return new Map();
-    const rows = await this.prisma.branchRolePermission.findMany({
+    const rows = await this.getBranchRoleOverrides(
+      tenantId,
+      branchId,
+      authRoleId,
+    );
+    return new Map(rows.map((r) => [r.permissionKey, r.allowed]));
+  }
+
+  /** The stored tier-2 override rows for a (branch + role); none without a role. */
+  private async getBranchRoleOverrides(
+    tenantId: string,
+    branchId: string,
+    authRoleId: string | null | undefined,
+  ): Promise<StoredPermissionOverride[]> {
+    if (!authRoleId) return [];
+    return this.prisma.branchRolePermission.findMany({
       where: { tenantId, branchId, authRoleId, deletedAt: null },
     });
-    return new Map(rows.map((r) => [r.permissionKey, r.allowed]));
   }
 
   /**
@@ -2359,6 +2398,20 @@ export class UsersService {
     );
 
     for (const item of dto.items) {
+      if (item.moduleKey === MISCELLANEOUS_MODULE_KEY) {
+        // Not a module: nothing to enable or assign, but the user must still hold a
+        // role at the branch and the key must be one of the six items.
+        if (!profile) {
+          throw new ModuleNotAssignedToUserException(
+            item.moduleKey,
+            dto.branchId,
+          );
+        }
+        if (!isMiscellaneousPermissionKey(item.permissionKey)) {
+          throw new InvalidModuleKeyException(item.moduleKey);
+        }
+        continue;
+      }
       if (!isValidModuleKey(item.moduleKey)) {
         throw new InvalidModuleKeyException(item.moduleKey);
       }
@@ -2392,6 +2445,7 @@ export class UsersService {
             moduleKey: item.moduleKey,
             permissionKey: item.permissionKey,
             allowed: item.allowed,
+            numberValue: permissionNumberValue(item),
             setBy,
           })),
         });
