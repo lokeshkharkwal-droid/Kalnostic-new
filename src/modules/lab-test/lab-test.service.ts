@@ -257,8 +257,10 @@ const META_KEYS = [
  * tenant value only on Import = **Yes** (`overrideBranchEditable`). Everything
  * NOT listed here is business-owned and always wins. `isActive` is intentionally
  * business-owned (not listed) — Business Admin controls activation (spec §3).
- * Fields named in the spec with no column today (B2B price, CPT, outsource
- * price, pregnancy/gender/high-risk restriction) are simply absent.
+ * The franchisee prices (`franchisePrice` = Walk-in, `franchisePriceB2b`) are
+ * business-owned too: a Branch Admin only views them.
+ * Fields named in the spec with no column today (CPT, outsource price,
+ * pregnancy/gender/high-risk restriction) are simply absent.
  */
 export const BRANCH_EDITABLE_TEST_KEYS = [
   // (a) Branch Details
@@ -271,6 +273,7 @@ export const BRANCH_EDITABLE_TEST_KEYS = [
   'priceMinimum',
   'priceOriginal',
   'emergencyPrice',
+  'emergencyPriceB2b',
   'discountCapPct',
   'isAllowPriceOverride',
   // (c) TAT
@@ -304,8 +307,20 @@ export const BRANCH_EDITABLE_TEST_KEYS = [
   'mandatoryCatId',
   'mandatorySubcatId',
   'isAllowDiscounts',
+  'isAllowPartialBilling',
   'isBillOnlyTest',
   'isOutsource',
+] as const;
+
+/**
+ * Columns the Site Admin template form has no input for. A template always holds
+ * their default (0 / false), so re-syncing a tenant test from its template must
+ * leave the tenant's own values alone instead of resetting them.
+ */
+const TEMPLATE_UNMANAGED_KEYS = [
+  'franchisePriceB2b',
+  'emergencyPriceB2b',
+  'isAllowPartialBilling',
 ] as const;
 
 /**
@@ -1039,10 +1054,13 @@ export class LabTestService {
           priceMaximum: t.priceMaximum,
           priceOriginal: t.priceOriginal,
           franchisePrice: t.franchisePrice,
+          franchisePriceB2b: t.franchisePriceB2b,
           emergencyPrice: t.emergencyPrice,
+          emergencyPriceB2b: t.emergencyPriceB2b,
           discountCapPct: t.discountCapPct,
           isAllowPriceOverride: t.isAllowPriceOverride,
           isAllowDiscounts: t.isAllowDiscounts,
+          isAllowPartialBilling: t.isAllowPartialBilling,
         }));
 
       case LabTestListView.TAT:
@@ -3387,10 +3405,14 @@ export class LabTestService {
           // are preserved via `stripMeta` (it drops id/tenant/branch/masterData/
           // source/clonedFromId/templateSyncedAt/versionHistory). The template's
           // SITE_ADMIN classification is re-pointed at the tenant's own rows.
+          const templateScalars = this.stripMeta(template);
+          for (const key of TEMPLATE_UNMANAGED_KEYS) {
+            delete templateScalars[key];
+          }
           await tx.labTest.update({
             where: { id: test.id },
             data: {
-              ...this.stripMeta(template),
+              ...templateScalars,
               ...(await this.adoptTemplateClassification(
                 tx,
                 template,

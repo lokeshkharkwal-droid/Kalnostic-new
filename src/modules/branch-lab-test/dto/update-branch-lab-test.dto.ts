@@ -70,15 +70,20 @@ export class UpdateBranchLabTestDto {
   @Min(0)
   priceOriginal?: number;
 
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  franchisePrice?: number;
+  // Franchisee prices (Walk-in and B2B) are set by the Business Admin only, so this
+  // body deliberately has no field for them (the global `forbidNonWhitelisted`
+  // pipe rejects them with a 400).
 
   @IsOptional()
   @IsInt()
   @Min(0)
   emergencyPrice?: number;
+
+  /** Emergency Price – B2B (minor units), stored only; `emergencyPrice` (Walk-in) is the one billed. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  emergencyPriceB2b?: number;
 
   @IsOptional()
   @IsInt()
@@ -98,6 +103,11 @@ export class UpdateBranchLabTestDto {
   @IsOptional()
   @IsBoolean()
   isAllowDiscounts?: boolean;
+
+  /** Allow Partial Billing (stored only). */
+  @IsOptional()
+  @IsBoolean()
+  isAllowPartialBilling?: boolean;
 
   // TAT
   @IsOptional()

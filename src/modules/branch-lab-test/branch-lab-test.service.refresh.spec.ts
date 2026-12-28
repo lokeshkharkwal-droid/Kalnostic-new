@@ -109,6 +109,33 @@ describe('BranchLabTestService.refreshListCopiesFromBranchTest', () => {
     expect(updates[0]!.data).not.toHaveProperty('emergencyPrice');
   });
 
+  it('franchisee prices always follow Business Admin; Emergency – B2B, discount and partial billing stay with the branch', async () => {
+    const source = {
+      ...prev,
+      franchisePrice: 70,
+      franchisePriceB2b: 60,
+      emergencyPriceB2b: 999,
+      isAllowDiscounts: false,
+      isAllowPartialBilling: true,
+    };
+    const rows = [
+      { ...prev, id: 'a', listPrice: 100, list: WALK_IN, isDuplicate: false },
+    ];
+    const { svc, updates } = build(rows, source);
+    await svc.refreshListCopiesFromBranchTest(params());
+    expect(updates[0]!.data).toMatchObject({
+      franchisePrice: 70,
+      franchisePriceB2b: 60,
+    });
+    for (const key of [
+      'emergencyPriceB2b',
+      'isAllowDiscounts',
+      'isAllowPartialBilling',
+    ]) {
+      expect(updates[0]!.data).not.toHaveProperty(key);
+    }
+  });
+
   it('applies isActive only when Business Admin changed it; inherits uncustomised TAT only', async () => {
     const source = { ...prev, isActive: false, tatMaxValue: 5 };
     const rows = [

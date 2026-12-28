@@ -475,6 +475,41 @@ describe('LabTestService — template classification', () => {
     });
   });
 
+  it('syncTemplates pulls the template prices but leaves the fields the Site Admin form does not have', async () => {
+    prisma.labTest.findMany.mockResolvedValueOnce([
+      {
+        id: 'tenant-test',
+        tenantId: TENANT,
+        branchId: null,
+        testName: 'CBC Test',
+        clonedFromId: 'tpl-1',
+        versionHistory: [],
+      },
+    ]);
+    prisma.labTest.findFirst.mockResolvedValueOnce({
+      ...template(),
+      franchisePrice: 70,
+      emergencyPrice: 90,
+      franchisePriceB2b: 0,
+      emergencyPriceB2b: 0,
+      isAllowPartialBilling: false,
+    });
+
+    await service.syncTemplates(TENANT, 'actor-1', { masterDataId: 'md-1' });
+
+    const [[{ data }]] = prisma.labTest.update.mock.calls as [
+      [{ data: Record<string, unknown> }],
+    ];
+    expect(data).toMatchObject({ franchisePrice: 70, emergencyPrice: 90 });
+    for (const key of [
+      'franchisePriceB2b',
+      'emergencyPriceB2b',
+      'isAllowPartialBilling',
+    ]) {
+      expect(data).not.toHaveProperty(key);
+    }
+  });
+
   it('reports a classification clash as such, not as a test-name clash', () => {
     const clash = new Prisma.PrismaClientKnownRequestError('dup', {
       code: 'P2002',
