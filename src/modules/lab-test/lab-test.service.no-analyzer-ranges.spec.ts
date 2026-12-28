@@ -3,6 +3,7 @@ import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * Adding a reference range WITHOUT an analyzer. Like a range with an analyzer, two ranges only conflict when they share the exact same
@@ -19,6 +20,7 @@ describe('LabTestService — reference ranges without an analyzer: method and un
     {} as never,
     {} as never,
     {} as never,
+    sampleMasterStub(),
   );
   const priv = service as unknown as {
     assertParam: (p: unknown) => void;

@@ -8,6 +8,7 @@ import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { CreateLabTestDto } from './dto/create-lab-test.dto';
 import { UpdateLabTestDto } from './dto/update-lab-test.dto';
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * A SITE_ADMIN template lab test may carry a department / category /
@@ -167,6 +168,7 @@ describe('LabTestService — template classification', () => {
       departmentService as unknown as DepartmentService,
       categoryService as unknown as CategoryService,
       subCategoryService as unknown as SubCategoryService,
+      sampleMasterStub(),
     );
     // Child-row plumbing is out of scope here.
     const spyable = service as unknown as Record<string, unknown>;

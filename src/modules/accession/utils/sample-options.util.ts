@@ -1,39 +1,4 @@
-import {
-  STANDARD_SAMPLE_NAMES,
-  sampleNameMatchKey,
-} from '../../lab-test/utils/sample-name.util';
-
-/**
- * Standard sample types: the default Accession Settings → Master Data → "Sample Types" list
- * (`DEFAULT_ACCESSION_SETTINGS.MasterData_SampleTypes`), which feeds the Master Data → Add/Edit
- * Sample → "Sample Type" dropdown. Like the names it is NOT enforced - `sample_type` is free text.
- * Here it also decides which filter options are "standard" and which are tagged "Other".
- */
-export const STANDARD_SAMPLE_TYPES: readonly string[] = [
-  'Whole Blood',
-  'Serum',
-  'Plasma',
-  'Urine',
-  'Stool',
-  'Sputum',
-  'Saliva',
-  'Sweat',
-  'Breath',
-  'Swab',
-  'Body Fluid',
-  'Pus',
-  'Semen',
-  'Tissue',
-  'Smear',
-  'Bone Marrow',
-  'Skin',
-  'Hair',
-  'Nail',
-  'Dried Blood Spot',
-  'Clinical Specimen',
-  'Culture Medium / Isolate',
-  'Dried Blood Spot (DBS)',
-];
+import { sampleKey } from '../../sample-master/sample-key.util';
 
 /** What a filter dropdown lists for Sample Name or Sample Type. */
 export type SampleOptionField = 'name' | 'type';
@@ -51,13 +16,13 @@ export interface SampleValueCount {
 export interface SampleOption {
   /** Stable id of the entry (the normalised spelling). */
   key: string;
-  /** The standard spelling when there is one, else the most used spelling. */
+  /** The spelling of the tenant's list when it is on it, else the most used spelling. */
   label: string;
   /** Every stored spelling the entry stands for. */
   values: string[];
   /** Samples holding any of the spellings. */
   count: number;
-  /** True when the entry matches the standard list; the rest are shown as "Other". */
+  /** True when the entry is on the tenant's list (Accession Settings, enabled); the rest are shown as "Other". */
   isStandard: boolean;
 }
 
@@ -75,25 +40,19 @@ const compareLabels = (a: SampleOption, b: SampleOption): number =>
 /**
  * Fold the distinct stored values of a column into dropdown entries: variants that differ only in
  * capitals, spacing or punctuation merge (same rule as the Excel import), "Not set" is counted
- * apart, and a standard entry is only listed when the branch actually has it.
+ * apart, and an entry of the tenant's list is only offered when the branch actually has it.
  * @param rows the distinct stored values with their sample counts
- * @param field which standard list to compare against
+ * @param standard the enabled Sample Names (or Types) of the tenant
  * @param search optional text; keeps entries whose label or any spelling contains it
  */
 export function buildSampleOptions(
   rows: readonly SampleValueCount[],
-  field: SampleOptionField,
+  standard: readonly string[],
   search?: string,
 ): SampleOptionList {
-  const standard =
-    field === 'name' ? STANDARD_SAMPLE_NAMES : STANDARD_SAMPLE_TYPES;
-  const standardByKey = new Map<string, string>();
-  for (const s of standard) {
-    const key = sampleNameMatchKey(s);
-    // A key two standard entries share is left out, so nothing maps to one picked by chance.
-    if (standardByKey.has(key)) standardByKey.set(key, '');
-    else standardByKey.set(key, s);
-  }
+  const standardByKey = new Map(
+    standard.map((name) => [sampleKey(name), name]),
+  );
 
   let notSetCount = 0;
   const groups = new Map<string, SampleValueCount[]>();
@@ -103,7 +62,7 @@ export function buildSampleOptions(
       continue;
     }
     // A value with no letters or digits ("-") keeps itself as its key.
-    const key = sampleNameMatchKey(row.value) || row.value;
+    const key = sampleKey(row.value) || row.value;
     const list = groups.get(key) ?? [];
     list.push(row);
     groups.set(key, list);

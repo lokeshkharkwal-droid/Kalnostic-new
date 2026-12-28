@@ -12,12 +12,19 @@ describe('OrderSampleService.sampleOptions', () => {
     Promise<unknown[]>,
     [{ by: string[]; where: Prisma.OrderSampleWhereInput }]
   >();
+  // The tenant's enabled Sample Names / Types (Accession Settings).
+  const listed = jest.fn(() =>
+    Promise.resolve([{ name: 'Stool' }, { name: 'Saliva' }]),
+  );
   let service: OrderSampleService;
 
   beforeEach(() => {
     groupBy.mockReset();
     service = new OrderSampleService(
-      { orderSample: { groupBy } } as never,
+      {
+        orderSample: { groupBy },
+        sampleMasterEntry: { findMany: listed },
+      } as never,
       undefined as never,
       undefined as never,
       undefined as never,

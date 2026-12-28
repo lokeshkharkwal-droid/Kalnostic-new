@@ -2624,6 +2624,8 @@ export class SampleTransferService {
         containerType: source.containerType,
         sampleGroupLabel: source.sampleGroupLabel,
         sampleName: source.sampleName,
+        sampleNameId: source.sampleNameId,
+        sampleTypeId: source.sampleTypeId,
         priority: source.priority,
         status: SampleStatus.ACCEPTED,
         originBranchId: source.originBranchId ?? source.branchId,

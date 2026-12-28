@@ -172,6 +172,21 @@ export class LabReportOverallResultNotEditableException extends KaltrosException
 }
 
 /**
+ * 409 — a new sample was assigned to this test after its result was entered (the test's Sample Name had changed), so the values
+ * belong to the old tube. Only a Re-run is possible until then.
+ */
+export class LabReportRerunRequiredException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'LAB_REPORT_RERUN_REQUIRED',
+      'A new sample was assigned to this test, so this result belongs to the old sample. Re-run the test first.',
+      { id },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/**
  * 409 — a Re-run is only possible from Result Done, Result Rejected or Error Reported. The message says what to do
  * first for the statuses a technician is most likely to be on (Validation Pending, Approved, Published).
  */

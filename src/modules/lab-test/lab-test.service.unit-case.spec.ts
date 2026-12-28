@@ -3,6 +3,7 @@ import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * Units are compared ignoring letter case and surrounding spaces ("g/dL" = "g/dl") wherever a
@@ -16,6 +17,7 @@ describe('LabTestService — a unit differing only in letter case or spaces is t
     {} as never,
     {} as never,
     {} as never,
+    sampleMasterStub(),
   );
   const priv = service as unknown as {
     assertParam: (p: unknown) => void;

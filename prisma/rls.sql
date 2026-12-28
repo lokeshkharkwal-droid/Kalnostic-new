@@ -2380,3 +2380,15 @@ DROP POLICY IF EXISTS lab_report_frozen_contents_tenant_isolation ON lab_report_
 CREATE POLICY lab_report_frozen_contents_tenant_isolation ON lab_report_frozen_contents
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── sample_master_entries ─────────────────────────────────────────────────────
+-- Sample Names / Sample Types managed in Accession Settings. Tenant-scoped, never global. The partial unique index is what
+-- stops duplicates: the key ignores capitals, spacing and punctuation (see src/modules/sample-master/sample-key.util.ts).
+ALTER TABLE sample_master_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sample_master_entries FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS sample_master_entries_tenant_isolation ON sample_master_entries;
+CREATE POLICY sample_master_entries_tenant_isolation ON sample_master_entries
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS sample_master_entries_key_active_unique
+  ON sample_master_entries (tenant_id, kind, normalized_key) WHERE deleted_at IS NULL;

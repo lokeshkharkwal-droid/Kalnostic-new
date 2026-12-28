@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../../prisma/prisma.module';
+import { SampleMasterModule } from '../sample-master/sample-master.module';
 import { SecurityModule } from '../security/security.module';
 import { AuditModule } from '../audit/audit.module';
 import { AuthRoleModule } from '../auth-role/auth-role.module';
@@ -33,6 +34,7 @@ import { ExchangeTenantIdService } from './exchange-tenant-id.service';
     ExchangeModule,
     SubscriptionModule,
     TenantTimeZoneModule,
+    SampleMasterModule, // a new tenant starts with the standard Sample Names / Types
   ],
   controllers: [
     TenantController,

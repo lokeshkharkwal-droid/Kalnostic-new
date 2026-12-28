@@ -2,6 +2,7 @@ import { AgeUnit, ReferenceGender } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * Re-importing a test from Excel must not erase what the sheet cannot carry. The import's update path
@@ -48,6 +49,7 @@ function build(previousRanges: Fields[] = []) {
     {} as never,
     {} as never,
     {} as never,
+    sampleMasterStub(),
   );
   const run = (
     params: unknown[],

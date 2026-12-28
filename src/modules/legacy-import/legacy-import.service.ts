@@ -708,7 +708,14 @@ export class LegacyImportService implements OnModuleInit {
     dto: ReturnType<typeof transformLabTest>['dto'],
   ): Promise<{ id: string }> {
     return this.prisma.runWithTenant(tenantId, () =>
-      this.labTestService.create(masterDataId, tenantId, actorId, dto),
+      // Copied from the old system: a Sample Name / Type the tenant does not have yet is added to its lists.
+      this.labTestService.create(
+        masterDataId,
+        tenantId,
+        actorId,
+        dto,
+        'ADD_MISSING',
+      ),
     );
   }
 
