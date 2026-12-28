@@ -441,13 +441,12 @@ export interface ImportXlsxUnresolvedClassification {
   name: string;
 }
 
-/** A Sample Name in the uploaded file that is not spelled like one of the standard sample names. Informational
- * only: nothing is rejected, the name is saved either way. */
+/** A Sample Name in the uploaded file that is on the tenant's list (Accession Settings) under another spelling, and was saved
+ * with the list's spelling. A name that is not on the list, or is disabled, skips its test instead (see `skipped`). */
 export interface ImportXlsxSampleNameNotice {
   /** The name exactly as typed in the sheet. */
   name: string;
-  /** Set when the name was saved under the standard spelling (it differed only by capitals, spacing or
-   * punctuation). Absent when the name is not a standard name and was saved exactly as typed. */
+  /** The list's spelling it was saved under (it differed only by capitals, spacing or punctuation). */
   mappedTo?: string;
   /** How many imported tests used it (a skipped test is not counted). */
   tests: number;

@@ -17,7 +17,15 @@ import { LabReportNotFoundException } from '../lab-report/exceptions/lab-report.
 import { OrderSampleService } from './accession-sample.service';
 import { AccessionSettingsService } from './accession-settings.service';
 import { clearBarcodeForRepeatInTx } from './utils/repeat-barcode.util';
-import { ReRunFreshNotAllowedException } from './exceptions/accession.exceptions';
+import {
+  NoSampleAssignedException,
+  ReRunFreshNotAllowedException,
+  noSampleAssignedMessage,
+} from './exceptions/accession.exceptions';
+import {
+  findSampleMismatches,
+  type SampleMismatch,
+} from './utils/sample-match.util';
 import type { ReRunFreshDto } from './dto/re-run-fresh.dto';
 
 /** Where a test's sample is, which decides how the fresh sample is arranged. */
@@ -218,7 +226,11 @@ export class ReRunFreshService {
           ).length > 0;
         const verdict = outside
           ? { reason: 'This test is not in your department.', kind: null }
-          : this.evaluate(r, tubes);
+          : this.evaluate(
+              r,
+              tubes,
+              await this.mismatchesOf(tx, tenantId, tubes),
+            );
         tests.push({
           reportId: r.id,
           testName: this.testName(r),
@@ -291,7 +303,14 @@ export class ReRunFreshService {
       const refusals: { reportId: string; reason: string }[] = [];
       for (const r of reports) {
         const tubes = await this.tubesOf(tx, tenantId, r);
-        const v = this.evaluate(r, tubes);
+        const v = this.evaluate(
+          r,
+          tubes,
+          await this.mismatchesOf(tx, tenantId, tubes),
+        );
+        // Its own error code, so the screen can offer "Assign New Sample".
+        if (v.noSampleFor)
+          throw new NoSampleAssignedException(v.noSampleFor, v.reason!);
         if (v.reason !== null || v.kind === null) {
           refusals.push({
             reportId: r.id,
@@ -475,11 +494,20 @@ export class ReRunFreshService {
    * Whether a test can be re-run with a fresh sample now, and how its tubes are arranged. `reason` is null when it can.
    * @param report the report with its order line and order
    * @param tubes the report's live samples at the holder branch
+   * @param mismatches the tubes whose Sample Name is no longer the test's. An in-house one is refused ("No Sample Assigned": a
+   *   new sample is assigned first); one from or at another branch / lab is not, because its sender draws the fresh tube under
+   *   the new name.
    */
   private evaluate(
     report: ReportRow,
     tubes: TubeRow[],
-  ): { reason: string | null; kind: ReRunFreshKind | null } {
+    mismatches: Map<string, SampleMismatch>,
+  ): {
+    reason: string | null;
+    kind: ReRunFreshKind | null;
+    /** The tube that needs a new sample first, when that is the reason. */
+    noSampleFor?: string;
+  } {
     const no = (reason: string) => ({ reason, kind: null });
     if (report.orderItem.order.status === 'CANCELLED')
       return no('The order is cancelled.');
@@ -519,7 +547,28 @@ export class ReRunFreshService {
         'The samples of this test are in different places. Use Repeat in Accession.',
       );
     }
-    return { reason: null, kind: [...kinds][0]! };
+    const kind = [...kinds][0]!;
+    const outdated = [...mismatches.values()][0];
+    if (kind === 'IN_HOUSE' && outdated) {
+      return {
+        reason: noSampleAssignedMessage(outdated),
+        kind: null,
+        noSampleFor: outdated.sampleId,
+      };
+    }
+    return { reason: null, kind };
+  }
+
+  private mismatchesOf(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    tubes: TubeRow[],
+  ): Promise<Map<string, SampleMismatch>> {
+    return findSampleMismatches(
+      tx,
+      tenantId,
+      tubes.map((t) => t.id),
+    );
   }
 
   /** The sample status in words for a message. */

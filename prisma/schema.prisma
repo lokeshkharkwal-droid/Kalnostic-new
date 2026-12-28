@@ -601,6 +601,8 @@ enum LabMetaCodeType {
   METHOD
   RESULT_UNIT
   SAMPLE_TYPE
+  /// Standard sample names (`codeType` STANDARD) copied to every new tenant's Sample Names list (`SampleMasterEntry`).
+  SAMPLE_NAME
   RESULT_VALUE
   GENDER
   GENDER_OPTION
@@ -3049,8 +3051,10 @@ model LabTest {
 }
 
 /// A sample requirement for a lab test. Many per test; at most one `isDefault`
-/// per test (partial unique index in prisma/rls.sql). `sampleNameId` is a nullable
-/// logical ref to the (not-yet-built) sample-types catalogue.
+/// per test (partial unique index in prisma/rls.sql). `sampleNameId` / `sampleTypeId`
+/// are logical refs to the tenant's `SampleMasterEntry` rows (Accession Settings ›
+/// Sample Names / Sample Types); the text beside them is that entry's name. NULL ids =
+/// a SITE_ADMIN template, or a blank value.
 model LabTestSample {
   id        String  @id @default(uuid())
   // NULL when the parent lab test is a SITE_ADMIN template.
@@ -3059,6 +3063,7 @@ model LabTestSample {
   labTestId String  @map("lab_test_id")
 
   sampleNameId               String?        @map("sample_name_id")
+  sampleTypeId               String?        @map("sample_type_id")
   sampleName                 String?        @map("sample_name")
   sampleType                 String?        @map("sample_type")
   containerType              ContainerType? @map("container_type")
@@ -3080,8 +3085,42 @@ model LabTestSample {
   @@index([tenantId])
   @@index([branchId])
   @@index([labTestId])
+  @@index([sampleNameId])
+  @@index([sampleTypeId])
   @@index([deletedAt])
   @@map("lab_test_samples")
+}
+
+/// Which list a `SampleMasterEntry` belongs to.
+enum SampleMasterKind {
+  SAMPLE_NAME
+  SAMPLE_TYPE
+}
+
+/// One Sample Name or Sample Type of a tenant: the single source for the Sample Name / Sample Type dropdowns of Add / Edit
+/// Test, managed in Business Admin › Business Settings › Accession Settings. Tenant-level (every branch shares it).
+/// `normalizedKey` is the name in lower case with punctuation and spaces folded (`sampleKey()`); it is unique per tenant and
+/// kind among rows that are not deleted (partial unique index in prisma/rls.sql), so "Serum-Gel" and "serum gel" cannot both
+/// exist. `isActive` = false (disabled) hides it from the dropdowns; tests that already use it keep it. A delete is soft, so
+/// old orders keep pointing at the entry they were collected with. RLS policy in prisma/rls.sql.
+model SampleMasterEntry {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+
+  kind          SampleMasterKind
+  name          String
+  normalizedKey String           @map("normalized_key")
+  isActive      Boolean          @default(true) @map("is_active")
+
+  createdBy String?   @map("created_by")
+  updatedBy String?   @map("updated_by")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([tenantId, kind])
+  @@index([deletedAt])
+  @@map("sample_master_entries")
 }
 
 /// A result parameter for a lab test. `parameterCode` is unique per test among
@@ -7919,6 +7958,10 @@ model LabReport {
   /// report is returned for a repeat and when it is re-run.
   excludedNoteSections String[] @default([]) @map("excluded_note_sections")
 
+  /// Set when a new sample was assigned to this test while it already had a result (the test's Sample Name had changed): the
+  /// values belong to the OLD tube, so the report can only be re-run until then. Cleared by the Re-run. Null = no such block.
+  rerunRequiredAt DateTime? @map("rerun_required_at")
+
   /// Whether the technician (or the approval, which freezes the default) has
   /// settled which Notes sections print. False = no choice yet: the branch's
   /// Technician setting (`TechnicianSetting.isLabTestNotesSelectable` for a test
@@ -9369,7 +9412,11 @@ model OrderSample {
   barcode        String? @map("barcode")
   orderIdBarcode String? @map("order_id_barcode")
 
-  // Sample identity (snapshotted from the resolved LabTestSample).
+  // Sample identity (snapshotted from the resolved LabTestSample). The ids point at the tenant's `SampleMasterEntry` rows
+  // (logical refs). The TEXT is what was printed on the tube, so a later rename in Accession Settings never changes it; the
+  // ids say it is still the same sample.
+  sampleNameId     String?        @map("sample_name_id")
+  sampleTypeId     String?        @map("sample_type_id")
   sampleName       String?        @map("sample_name")
   sampleType       String?        @map("sample_type")
   containerType    ContainerType? @map("container_type")
@@ -9433,6 +9480,10 @@ model OrderSample {
   /// has a barcode again it lets the search say "replaced by <new barcode>". Written only when the sample had a barcode.
   barcodeBeforeRepeat String? @map("barcode_before_repeat")
 
+  /// When this row last took a DIFFERENT Sample Name than the tube it was collected with: a new sample was assigned after the
+  /// test's Sample Name changed ("No Sample Assigned"), or it was collected again after a Repeat under the new name. Null = never.
+  sampleReassignedAt DateTime? @map("sample_reassigned_at")
+
   tests         OrderSampleTest[]
   statusHistory OrderSampleStatusHistory[]
   transfers     SampleTransfer[]
@@ -9448,6 +9499,8 @@ model OrderSample {
   @@index([orderId])
   @@index([labTestId])
   @@index([labTestSampleId])
+  @@index([sampleNameId])
+  @@index([sampleTypeId])
   @@index([departmentId])
   @@index([status])
   @@index([barcode])

@@ -1,7 +1,8 @@
-import {
-  STANDARD_SAMPLE_TYPES,
-  buildSampleOptions,
-} from './sample-options.util';
+import { buildSampleOptions } from './sample-options.util';
+
+/** The tenant's enabled entries (Accession Settings). */
+const NAMES = ['Serum-Plain', 'Serum-Gel', 'Pleural Fluid', 'WB-EDTA', 'Stool'];
+const TYPES = ['Whole Blood', 'Serum', 'Plasma'];
 
 describe('buildSampleOptions', () => {
   it('counts null and blank values as "Not set", never as options', () => {
@@ -11,7 +12,7 @@ describe('buildSampleOptions', () => {
         { value: '', count: 2 },
         { value: 'Serum-Plain', count: 1 },
       ],
-      'name',
+      NAMES,
     );
     expect(r.notSetCount).toBe(7);
     expect(r.options.map((o) => o.label)).toEqual(['Serum-Plain']);
@@ -24,7 +25,7 @@ describe('buildSampleOptions', () => {
         { value: 'Serum-Plain', count: 179 },
         { value: 'serum plain', count: 1 },
       ],
-      'name',
+      NAMES,
     );
     expect(r.options).toHaveLength(1);
     expect(r.options[0]).toMatchObject({
@@ -38,7 +39,7 @@ describe('buildSampleOptions', () => {
   });
 
   it('lists a standard entry only when the branch has it', () => {
-    const r = buildSampleOptions([{ value: 'Stool', count: 3 }], 'name');
+    const r = buildSampleOptions([{ value: 'Stool', count: 3 }], NAMES);
     expect(r.options.map((o) => o.label)).toEqual(['Stool']);
   });
 
@@ -49,7 +50,7 @@ describe('buildSampleOptions', () => {
         { value: 'Urine-R', count: 4 },
         { value: 'Stool', count: 3 },
       ],
-      'name',
+      NAMES,
     );
     expect(r.options.map((o) => [o.label, o.isStandard])).toEqual([
       ['Stool', true],
@@ -64,7 +65,7 @@ describe('buildSampleOptions', () => {
         { value: 'X-ray', count: 2 },
         { value: 'X-Ray', count: 9 },
       ],
-      'name',
+      NAMES,
     );
     expect(r.options).toHaveLength(1);
     expect(r.options[0]).toMatchObject({ label: 'X-Ray', count: 11 });
@@ -76,19 +77,18 @@ describe('buildSampleOptions', () => {
         { value: '-', count: 1 },
         { value: '--', count: 1 },
       ],
-      'name',
+      NAMES,
     );
     expect(r.options.map((o) => o.label).sort()).toEqual(['-', '--']);
   });
 
   it('uses the sample type list for the type field', () => {
-    expect(STANDARD_SAMPLE_TYPES).toHaveLength(23);
     const r = buildSampleOptions(
       [
         { value: 'whole blood', count: 4 },
         { value: 'Blood', count: 147 },
       ],
-      'type',
+      TYPES,
     );
     expect(r.options.map((o) => [o.label, o.isStandard])).toEqual([
       ['Whole Blood', true],
@@ -102,7 +102,7 @@ describe('buildSampleOptions', () => {
       { value: 'Stool', count: 1 },
       { value: null, count: 9 },
     ];
-    const r = buildSampleOptions(rows, 'name', ' PLAIN ');
+    const r = buildSampleOptions(rows, NAMES, ' PLAIN ');
     expect(r.options.map((o) => o.label)).toEqual(['Serum-Plain']);
     expect(r.notSetCount).toBe(9);
   });

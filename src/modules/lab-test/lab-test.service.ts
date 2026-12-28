@@ -18,6 +18,7 @@ import {
   RepeatIntervalUnit,
   ResultRounding,
   ResultType,
+  SampleMasterKind,
   SamplePriority,
   TatUnit,
 } from '@prisma/client';
@@ -104,10 +105,16 @@ import {
   ReflexTestRef,
 } from './entities/lab-test.entity';
 import {
-  resolveSampleName,
   summariseSampleNameNotes,
   type SampleNameNote,
 } from './utils/sample-name.util';
+import {
+  SampleMasterService,
+  type SampleMasterIndex,
+  type SampleValuePolicy,
+  type SampleValues,
+} from '../sample-master/sample-master.service';
+import { sampleValueProblem } from '../sample-master/exceptions/sample-master.exceptions';
 import { blankNotesToNull } from './utils/param-notes.util';
 import { resolveAgeRestriction } from './utils/age-restriction.util';
 import { ImportLabTestTemplatesDto } from './dto/import-lab-test-templates.dto';
@@ -397,13 +404,19 @@ export function mirroredDisplayName(
   dto: { testName?: string; testDisplayName?: string },
 ): string | undefined {
   const norm = (v: string | null | undefined) => (v ?? '').trim().toLowerCase();
-  if (dto.testName === undefined || norm(dto.testName) === norm(existing.testName)) {
+  if (
+    dto.testName === undefined ||
+    norm(dto.testName) === norm(existing.testName)
+  ) {
     return undefined; // not a rename
   }
   if (norm(existing.testDisplayName) !== norm(existing.testName)) {
     return undefined; // customised (or empty → falls back to the name anyway)
   }
-  if (dto.testDisplayName !== undefined && norm(dto.testDisplayName) !== norm(existing.testDisplayName)) {
+  if (
+    dto.testDisplayName !== undefined &&
+    norm(dto.testDisplayName) !== norm(existing.testDisplayName)
+  ) {
     return undefined; // the editor explicitly changed it
   }
   return dto.testName.trim();
@@ -422,6 +435,8 @@ export class LabTestService {
     private readonly departmentService: DepartmentService,
     private readonly categoryService: CategoryService,
     private readonly subCategoryService: SubCategoryService,
+    // The tenant's Sample Names / Types: every sample a tenant's test is saved with is checked against them.
+    private readonly sampleMaster: SampleMasterService,
   ) {}
 
   /** Wire the Lab Test List refresh step into the Tenant→Branch propagation. */
@@ -438,6 +453,8 @@ export class LabTestService {
    * @param tenantId tenant scope
    * @param actorId person id recorded as `modifiedBy` on the seeded v1
    * @param dto validated payload
+   * @param samplePolicy `ADD_MISSING` for a system copy (legacy import): a Sample Name / Type that is not on the tenant's list is
+   *   added to it instead of refusing the test
    * @returns the created lab test with all children
    * @throws MasterDataNotFoundException if the master data is missing/other tenant
    * @throws ValidationException on a cross-field invariant violation
@@ -448,6 +465,7 @@ export class LabTestService {
     tenantId: string,
     actorId: string,
     dto: CreateLabTestDto,
+    samplePolicy: SampleValuePolicy = 'STRICT',
   ): Promise<LabTestWithChildren> {
     const masterData = await this.masterDataService.findById(
       masterDataId,
@@ -502,6 +520,7 @@ export class LabTestService {
           masterData.branchId,
           labTest.id,
           samples,
+          { policy: samplePolicy },
         );
         await this.createParams(
           tx,
@@ -1555,8 +1574,14 @@ export class LabTestService {
           );
         }
         if (samples !== undefined) {
+          const where = { labTestId, tenantId, deletedAt: null };
+          // A Sample Name / Type this test already has may stay although it was disabled since.
+          const current = await tx.labTestSample.findMany({
+            where,
+            select: { sampleName: true, sampleType: true },
+          });
           await tx.labTestSample.updateMany({
-            where: { labTestId, tenantId, deletedAt: null },
+            where,
             data: { deletedAt: now },
           });
           await this.createSamples(
@@ -1565,6 +1590,7 @@ export class LabTestService {
             existing.branchId,
             labTestId,
             samples,
+            { current },
           );
         }
         if (resultParams !== undefined) {
@@ -2624,19 +2650,7 @@ export class LabTestService {
     },
   ): Promise<void> {
     const { tenantId, branchId, labTestId } = target;
-    const samples = await tx.labTestSample.findMany({
-      where: { labTestId: srcTestId, tenantId: srcTenantId, deletedAt: null },
-    });
-    if (samples.length) {
-      await tx.labTestSample.createMany({
-        data: samples.map((s) => ({
-          ...this.stripMeta(s),
-          tenantId,
-          branchId,
-          labTestId,
-        })),
-      });
-    }
+    await this.copySamples(tx, srcTestId, srcTenantId, target);
 
     const params = await tx.labTestResultParam.findMany({
       where: { labTestId: srcTestId, tenantId: srcTenantId, deletedAt: null },
@@ -2710,19 +2724,7 @@ export class LabTestService {
     },
   ): Promise<void> {
     const { tenantId, branchId, labTestId } = target;
-    const samples = await tx.labTestSample.findMany({
-      where: { labTestId: srcTestId, tenantId: srcTenantId, deletedAt: null },
-    });
-    if (samples.length) {
-      await tx.labTestSample.createMany({
-        data: samples.map((s) => ({
-          ...this.stripMeta(s),
-          tenantId,
-          branchId,
-          labTestId,
-        })),
-      });
-    }
+    await this.copySamples(tx, srcTestId, srcTenantId, target);
 
     const existingParams = await tx.labTestResultParam.findMany({
       where: { labTestId, tenantId, deletedAt: null },
@@ -2840,6 +2842,47 @@ export class LabTestService {
         data: { deletedAt: now },
       });
     }
+  }
+
+  /**
+   * Copy a test's sample rows onto another test. Inside one tenant the Sample Name / Type ids come along. From a SITE_ADMIN
+   * template (no tenant, no ids) each value is matched to the tenant's lists, and one that is missing is added: it is a system
+   * copy, not something a person typed. A copy INTO a template carries no ids.
+   */
+  private async copySamples(
+    tx: Prisma.TransactionClient,
+    srcTestId: string,
+    srcTenantId: string | null,
+    target: {
+      tenantId: string | null;
+      branchId: string | null;
+      labTestId: string;
+    },
+  ): Promise<void> {
+    const rows = await tx.labTestSample.findMany({
+      where: { labTestId: srcTestId, tenantId: srcTenantId, deletedAt: null },
+    });
+    if (!rows.length) return;
+    const { tenantId, branchId, labTestId } = target;
+    const samples =
+      tenantId === null
+        ? rows.map((s) => ({ ...s, sampleNameId: null, sampleTypeId: null }))
+        : srcTenantId === tenantId
+          ? rows
+          : await this.sampleMaster.resolveSamplesInTx(
+              tx,
+              tenantId,
+              rows,
+              'ADD_MISSING',
+            );
+    await tx.labTestSample.createMany({
+      data: samples.map((s) => ({
+        ...this.stripMeta(s),
+        tenantId,
+        branchId,
+        labTestId,
+      })),
+    });
   }
 
   // ── Site Admin global templates ─────────────────────────────────────────────────
@@ -4023,14 +4066,22 @@ export class LabTestService {
 
     // ── 4. Assemble each span into one `ImportXlsxTestRowDto`. ─────────────
     const assembled: { dto: ImportXlsxTestRowDto; span: TestSpan }[] = [];
-    // Sample names that were tidied or are not standard names, per test row-span (reported, never rejected).
+    // Sample Names saved under the list's own spelling, per test row-span (reported to the user).
     const sampleNameNotesBySpan = new Map<string, SampleNameNote[]>();
+    // The tenant's Sample Names / Types (Accession Settings). A value that is not on them, or is disabled, skips its test.
+    const sampleIndex = await this.sampleMaster.loadIndex(tenantId);
     for (const span of spans) {
       const firstRow = span.rows[0]!;
       if (firstRow.v[COL.testName] === '') continue; // already reported
       const dto = this.buildTestScalarsDto(firstRow, span.rowLabel);
       const sampleNameNotes: SampleNameNote[] = [];
-      dto.samples = this.buildSamplesForSpan(span.rows, COL, sampleNameNotes);
+      dto.samples = this.buildSamplesForSpan(
+        span.rows,
+        COL,
+        sampleIndex,
+        sampleNameNotes,
+        (message, column) => recordError(span.rowLabel, message, column),
+      );
       sampleNameNotesBySpan.set(span.rowLabel, sampleNameNotes);
       dto.resultParams = this.buildParamsForSpan(
         span.rows,
@@ -5148,14 +5199,34 @@ export class LabTestService {
    * POSITIONALLY — the Nth row of the span (that has any non-blank Sample
    * column) contributes the Nth sample. A row with every Sample column blank
    * contributes no sample (the Parameter/Range/Value "track" may simply be
-   * longer for that test).
+   * longer for that test). Sample Name and Type are matched to the tenant's lists
+   * (capitals, spaces and punctuation ignored) and take the list's spelling.
+   * @param sampleIndex the tenant's Sample Names / Types
+   * @param sampleNameNotes collects the names saved under another spelling
+   * @param reportProblem called for a value that is not on the lists, or is disabled
    */
   private buildSamplesForSpan(
     rows: { rowNum: number; v: string[] }[],
     COL: ColumnIndex,
-    sampleNameNotes?: SampleNameNote[],
+    sampleIndex: SampleMasterIndex,
+    sampleNameNotes: SampleNameNote[],
+    reportProblem: (message: string, column: string) => void,
   ): ImportXlsxSampleRowDto[] {
     const samples: ImportXlsxSampleRowDto[] = [];
+    const listed = (
+      kind: SampleMasterKind,
+      typed: string,
+      rowNum: number,
+    ): string | undefined => {
+      if (!typed) return undefined;
+      const entry = SampleMasterService.match(sampleIndex, kind, typed);
+      if (entry?.isActive) return entry.name;
+      reportProblem(
+        `Row ${rowNum}: ${sampleValueProblem(kind, entry?.name ?? typed, !!entry)}`,
+        kind === SampleMasterKind.SAMPLE_NAME ? 'Sample Name' : 'Sample Type',
+      );
+      return typed;
+    };
     for (const row of rows) {
       const v = row.v;
       const sampleName = v[COL.sampleName] ?? '';
@@ -5177,20 +5248,18 @@ export class LabTestService {
       if (!hasAny) continue;
       const dto = new ImportXlsxSampleRowDto();
       dto.rowLabel = `Row ${row.rowNum}`;
-      if (sampleName) {
-        // A name that is a standard one apart from capitals / spacing /
-        // punctuation gets the standard spelling; any other name is kept
-        // exactly as typed (never rejected - real data holds many names that
-        // are not on the standard list).
-        const resolved = resolveSampleName(sampleName);
-        dto.sampleName = resolved.name;
-        if (resolved.status === 'mapped') {
-          sampleNameNotes?.push({ typed: sampleName, mappedTo: resolved.name });
-        } else if (resolved.status === 'custom') {
-          sampleNameNotes?.push({ typed: sampleName });
-        }
-      }
-      dto.sampleType = sampleType || undefined;
+      dto.sampleName = listed(
+        SampleMasterKind.SAMPLE_NAME,
+        sampleName,
+        row.rowNum,
+      );
+      if (dto.sampleName && dto.sampleName !== sampleName)
+        sampleNameNotes.push({ typed: sampleName, mappedTo: dto.sampleName });
+      dto.sampleType = listed(
+        SampleMasterKind.SAMPLE_TYPE,
+        sampleType,
+        row.rowNum,
+      );
       dto.containerType = this.coerceCellValue(
         'containerType',
         v[COL.containerType] ?? '',
@@ -5668,6 +5737,11 @@ export class LabTestService {
   /**
    * Insert a test's sample rows (no-op for an empty/absent list). `tenantId` /
    * `branchId` are NULL when the parent test is a SITE_ADMIN template.
+   * A tenant's Sample Names / Types must be on its lists (Accession Settings) and enabled; the row stores the entry ids and the
+   * list's spelling. A client-sent id is ignored. A template has no tenant, so its values are free text.
+   * @param opts.policy how a missing value is treated (default: refused)
+   * @param opts.current the test's samples before this save (a disabled value it already has may stay)
+   * @throws SampleValueNotAvailableException
    */
   private async createSamples(
     tx: Prisma.TransactionClient,
@@ -5675,12 +5749,26 @@ export class LabTestService {
     branchId: string | null,
     labTestId: string,
     samples: CreateLabTestDto['samples'] | undefined,
+    opts: {
+      policy?: SampleValuePolicy;
+      current?: readonly SampleValues[];
+    } = {},
   ): Promise<void> {
     if (!samples?.length) {
       return;
     }
+    const resolved =
+      tenantId === null
+        ? samples.map((s) => ({ ...s, sampleNameId: null, sampleTypeId: null }))
+        : await this.sampleMaster.resolveSamplesInTx(
+            tx,
+            tenantId,
+            samples,
+            opts.policy ?? 'STRICT',
+            opts.current,
+          );
     await tx.labTestSample.createMany({
-      data: samples.map((s) => ({ ...s, tenantId, branchId, labTestId })),
+      data: resolved.map((s) => ({ ...s, tenantId, branchId, labTestId })),
     });
   }
 

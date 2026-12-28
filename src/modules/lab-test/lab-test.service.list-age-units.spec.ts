@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestListView } from './entities/lab-test.entity';
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * The Reference Range / Reference Value list views return each age bound WITH its unit: a bare number
@@ -21,6 +22,7 @@ describe('LabTestService list views — age units', () => {
     {} as never,
     {} as never,
     {} as never,
+    sampleMasterStub(),
   );
   const project = (view: LabTestListView) =>
     (

@@ -9,8 +9,14 @@ import { Prisma, SampleStatus } from '@prisma/client';
 export const BARCODE_REMOVED_ACTION = 'barcode-removed';
 export const BARCODE_RESTORED_ACTION = 'barcode-restored';
 export const BARCODE_RESTORE_SKIPPED_ACTION = 'barcode-restore-skipped';
+/** The audit-trail action of "Assign New Sample": a new tube replaced one collected under the test's old Sample Name. */
+export const NEW_SAMPLE_ACTION = 'assign-new-sample';
+/** The audit-trail action of a repeated tube collected under the test's new Sample Name. */
+export const SAMPLE_NAME_UPDATED_ACTION = 'sample-name-updated';
 /** The audit-trail actions that are shown even though the status does not change. */
 export const BARCODE_AUDIT_ACTIONS: readonly string[] = [
+  NEW_SAMPLE_ACTION,
+  SAMPLE_NAME_UPDATED_ACTION,
   BARCODE_REMOVED_ACTION,
   BARCODE_RESTORED_ACTION,
   BARCODE_RESTORE_SKIPPED_ACTION,
@@ -29,6 +35,26 @@ export function barcodeRemovedNote(barcode: string): string {
 export function barcodeRemovedByRetrieveNote(barcode: string): string {
   return `Barcode removed: ${barcode} (Retrieve back into Repeat). A new barcode is made when the sample is collected again.`;
 }
+
+/**
+ * The note written when a new sample replaces the tube. Worded so that {@link barcodeRemovedFrom} never reads it: the old
+ * tube's barcode must not come back. {@link replacedBarcodeNotePrefix} finds it again when someone types that barcode.
+ */
+export function barcodeRemovedByNewSampleNote(barcode: string): string {
+  return `${replacedBarcodeNotePrefix(barcode)}. The old tube must not be used any more.`;
+}
+export const replacedBarcodeNotePrefix = (barcode: string): string =>
+  `Barcode removed: ${barcode} (New sample assigned)`;
+
+/** The note of a repeated tube collected under the test's new Sample Name; it starts with the barcode of the old tube, if any. */
+export const sampleNameUpdatedNote = (
+  oldBarcode: string | null,
+  oldName: string,
+  newName: string | null,
+): string =>
+  `${oldBarcode ? `${outdatedBarcodeNotePrefix(oldBarcode)} ` : ''}Collected as "${newName ?? ''}" (was "${oldName}"): the Sample Name of the test changed.`;
+export const outdatedBarcodeNotePrefix = (barcode: string): string =>
+  `Old barcode ${barcode} must not be used any more.`;
 
 /**
  * The barcode named in a Repeat's "barcode removed" note, or null when the note does not carry one. The barcode is any run of
@@ -76,8 +102,11 @@ export async function clearBarcodeForRepeatInTx(
     personId: string | null;
     sampleIds: string[];
     batchId?: string;
-    /** `'retrieve'` when a Retrieve puts the tube back INTO Repeat (the note then says so); omitted for a Repeat. */
-    via?: 'retrieve';
+    /**
+     * `'retrieve'` when a Retrieve puts the tube back INTO Repeat, `'new-sample'` when a new sample replaces the tube (the note
+     * then says so); omitted for a Repeat.
+     */
+    via?: 'retrieve' | 'new-sample';
   },
 ): Promise<RepeatBarcodeResult> {
   const { tenantId, personId } = params;
@@ -120,7 +149,9 @@ export async function clearBarcodeForRepeatInTx(
         notes:
           params.via === 'retrieve'
             ? barcodeRemovedByRetrieveNote(row.barcode)
-            : barcodeRemovedNote(row.barcode),
+            : params.via === 'new-sample'
+              ? barcodeRemovedByNewSampleNote(row.barcode)
+              : barcodeRemovedNote(row.barcode),
         changedBy: personId,
       },
     });

@@ -1,14 +1,14 @@
 import ExcelJS from 'exceljs';
 import { LabTestService } from './lab-test.service';
 import { XLSX_COLUMNS, XLSX_SHEET_NAME } from './dto/import-lab-tests-xlsx.dto';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
- * Excel import of the Sample Name column, end to end: a real workbook with the real headers goes through the real
- * import code; only the database calls are stubbed.
+ * Excel import of the Sample Name / Sample Type columns, end to end: a real workbook with the real headers goes through the
+ * real import code; only the database calls are stubbed.
  *
- * Rule under test: a name that is a standard sample name apart from capitals, spacing or punctuation is saved
- * with the standard spelling; every other name is saved exactly as typed; nothing is ever rejected for its
- * sample name, and the result lists the names that are not standard (`sampleNameNotices`).
+ * Rule under test: a value on the tenant's list (Accession Settings) is saved with the list's spelling, whatever its capitals,
+ * spacing or punctuation. A value that is not on the list, or is disabled, skips that test only, naming the row and the value.
  */
 describe('LabTestService.importXlsx — Sample Name', () => {
   type SampleArg = { sampleName?: string };
@@ -93,6 +93,17 @@ describe('LabTestService.importXlsx — Sample Name', () => {
       {} as never,
       {} as never,
       {} as never,
+      sampleMasterStub({
+        names: [
+          'Serum-Gel',
+          'Serum-Plain',
+          'Pleural Fluid',
+          'WB-EDTA',
+          'Ascitic Fluid',
+          '!Old Tube',
+        ],
+        types: ['Whole Blood', '!Blood'],
+      }),
     );
     const internals = service as unknown as Internals;
     jest.spyOn(internals, 'namesToIds').mockResolvedValue(new Map());
@@ -127,47 +138,50 @@ describe('LabTestService.importXlsx — Sample Name', () => {
     ]);
   });
 
-  it('accepts a name that is not a standard name, saves it exactly as typed, and reports it', async () => {
+  it('skips only the test whose name is not on the list, and says which row and name', async () => {
     const result = await run([
-      test('T1', 'X-Ray'),
+      test('T1', 'Serum-Gel'),
       test('T2', 'X-Ray'),
-      test('T3', 'Urine-R'),
+      test('T3', 'WB EDTA'),
     ]);
 
-    expect(result.skipped).toEqual([]); // nothing is rejected
-    expect(result.created).toBe(3);
-    expect(savedNames(0)).toEqual(['X-Ray']);
-    expect(savedNames(2)).toEqual(['Urine-R']);
-    expect(result.sampleNameNotices).toEqual([
-      { name: 'X-Ray', tests: 2 },
-      { name: 'Urine-R', tests: 1 },
+    expect(result.created).toBe(2);
+    expect([0, 1].map((i) => savedNames(i)[0])).toEqual([
+      'Serum-Gel',
+      'WB-EDTA',
+    ]);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped[0]!.rowLabel).toBe('Row 3');
+    expect(result.skipped[0]!.errors).toEqual([
+      {
+        column: 'Sample Name',
+        message:
+          'Row 3: Sample Name "X-Ray" is not in the Sample Names list of Accession Settings. Choose one from the list, or add it there first.',
+      },
     ]);
   });
 
-  it('handles a mix in one file, with the standard names left alone', async () => {
+  it('skips a test that uses a disabled name or type', async () => {
     const result = await run([
-      test('T1', 'Serum-Gel'),
-      test('T2', 'WB-EDTA'),
-      test('T3', 'Ascitic fluid'),
-      test('T4', 'Body Height'),
+      test('T1', 'old tube'),
+      { ...test('T2', 'Serum-Gel'), 'Sample Type': 'Blood' },
+      { ...test('T3', 'Serum-Gel'), 'Sample Type': 'whole blood' },
     ]);
 
-    expect(result.created).toBe(4);
-    expect(result.skipped).toEqual([]);
-    expect([0, 1, 2, 3].map((i) => savedNames(i)[0])).toEqual([
-      'Serum-Gel',
-      'WB-EDTA',
-      'Ascitic Fluid',
-      'Body Height',
+    expect(result.created).toBe(1);
+    expect(createSamples.mock.calls[0]![4]).toMatchObject([
+      { sampleName: 'Serum-Gel', sampleType: 'Whole Blood' },
     ]);
-    expect(result.sampleNameNotices.map((n) => n.name).sort()).toEqual([
-      'Ascitic fluid',
-      'Body Height',
+    expect(result.skipped.map((s) => s.errors[0]!.message)).toEqual([
+      'Row 2: Sample Name "Old Tube" is disabled in Accession Settings. Choose another one, or enable it there.',
+      'Row 3: Sample Type "Blood" is disabled in Accession Settings. Choose another one, or enable it there.',
     ]);
   });
 
   it('still allows a sample that has no name (only a type)', async () => {
-    const result = await run([{ ...test('T1', ''), 'Sample Type': 'Blood' }]);
+    const result = await run([
+      { ...test('T1', ''), 'Sample Type': 'Whole Blood' },
+    ]);
 
     expect(result.skipped).toEqual([]);
     expect(result.created).toBe(1);
@@ -175,16 +189,18 @@ describe('LabTestService.importXlsx — Sample Name', () => {
     expect(result.sampleNameNotices).toEqual([]);
   });
 
-  it('does not report a name from a test that was skipped for another reason', async () => {
+  it('does not report a tidied name from a test that was skipped for another reason', async () => {
     // The same Test Code twice: both rows are skipped as duplicates, so nothing they held was saved.
     const result = await run([
-      test('DUP', 'X-Ray'),
-      test('DUP', 'X-Ray'),
-      test('OK', 'Urine-R'),
+      test('DUP', 'serum gel'),
+      test('DUP', 'serum gel'),
+      test('OK', 'wb edta'),
     ]);
 
     expect(result.skipped.length).toBeGreaterThan(0);
     expect(result.created).toBe(1);
-    expect(result.sampleNameNotices).toEqual([{ name: 'Urine-R', tests: 1 }]);
+    expect(result.sampleNameNotices).toEqual([
+      { name: 'wb edta', mappedTo: 'WB-EDTA', tests: 1 },
+    ]);
   });
 });

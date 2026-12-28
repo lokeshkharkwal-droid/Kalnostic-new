@@ -12,6 +12,7 @@ import { UserDepartmentScopeService } from '../department/user-department-scope.
 import { AppointmentService } from '../appointment/appointment.service';
 import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import {
+  BarcodeOfReplacedSampleException,
   BarcodeReservedByRepeatException,
   refusalMessage,
 } from './exceptions/accession.exceptions';
@@ -63,7 +64,10 @@ describe('OrderSampleService.assignBarcode - typed barcode', () => {
           return Promise.resolve({ count: 1 });
         }),
       },
-      orderSampleStatusHistory: { create: jest.fn().mockResolvedValue({}) },
+      orderSampleStatusHistory: {
+        create: jest.fn().mockResolvedValue({}),
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
     };
     const prisma = {
       withTenant: jest.fn((_t: string, cb: (t: typeof tx) => unknown) =>
@@ -119,6 +123,55 @@ describe('OrderSampleService.assignBarcode - typed barcode', () => {
     expect(tx.orderSample.updateMany).not.toHaveBeenCalled();
   });
 
+  it('refuses the barcode of a tube that a new sample replaced, on any sample of the tenant', async () => {
+    const { service, tx } = build();
+    tx.orderSampleStatusHistory.findFirst.mockResolvedValue({ id: 'h1' });
+    await expect(
+      service.assignBarcode(['s1'], 't1', 'p1', { barcode: '10001' }),
+    ).rejects.toBeInstanceOf(BarcodeOfReplacedSampleException);
+    expect(tx.orderSample.updateMany).not.toHaveBeenCalled();
+    const [args] = tx.orderSampleStatusHistory.findFirst.mock
+      .calls[0] as unknown as [{ where: Record<string, unknown> }];
+    expect(args.where).toMatchObject({
+      tenantId: 't1',
+      OR: [
+        {
+          action: 'barcode-removed',
+          notes: {
+            startsWith: 'Barcode removed: 10001 (New sample assigned)',
+            mode: 'insensitive',
+          },
+        },
+        {
+          action: 'sample-name-updated',
+          notes: {
+            startsWith: 'Old barcode 10001 must not be used any more.',
+            mode: 'insensitive',
+          },
+        },
+      ],
+    });
+    expect(args.where).not.toHaveProperty('sampleId');
+  });
+
+  it('while another test of the group still carries that tube, only the replaced sample itself is refused it', async () => {
+    const { service, tx } = build();
+    const row = {
+      status: SampleStatus.COLLECTED,
+      branchId: 'b1',
+      orderId: 'o1',
+      sourceTransferId: null,
+    };
+    tx.orderSample.findMany.mockResolvedValue([
+      { id: 's1', barcode: '10001', ...row },
+      { id: 's2', barcode: null, ...row },
+    ]);
+    await service.assignBarcode(['s1', 's2'], 't1', 'p1', { barcode: '10001' });
+    const [args] = tx.orderSampleStatusHistory.findFirst.mock
+      .calls[0] as unknown as [{ where: Record<string, unknown> }];
+    expect(args.where).toMatchObject({ sampleId: { in: ['s1', 's2'] } });
+  });
+
   it('locks the tenant row BEFORE the clash check and the write, so simultaneous typed barcodes take turns', async () => {
     const { service, order } = build();
     await service.assignBarcode(['s1'], 't1', 'p1', { barcode: 'NEW-1' });
@@ -169,7 +222,10 @@ describe('OrderSampleService.assignBarcode - a number held by a Repeat', () => {
           ),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
-      orderSampleStatusHistory: { create: jest.fn().mockResolvedValue({}) },
+      orderSampleStatusHistory: {
+        create: jest.fn().mockResolvedValue({}),
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
     };
     const prisma = {
       withTenant: jest.fn((_t: string, cb: (t: typeof tx) => unknown) =>

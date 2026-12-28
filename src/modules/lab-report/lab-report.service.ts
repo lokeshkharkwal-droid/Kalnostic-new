@@ -152,6 +152,7 @@ import {
   InvalidSignatoryAuthorityException,
   LabReportLockedException,
   LabReportRerunNotAllowedException,
+  LabReportRerunRequiredException,
   LabReportPrintOrderCancelledException,
   LabReportPrintItemRemovedException,
   LabReportPrintNotApprovedForPanelException,
@@ -237,6 +238,16 @@ import {
 import { pickDisplayBranchId } from './utils/display-branch.util';
 import { findReceiverReturns } from '../accession/utils/returned-by-receiver.util';
 import { escapeLike } from '../accession/utils/like-escape.util';
+import {
+  NOT_DRAWN_STATUSES,
+  findReportTubes,
+  findSampleMismatches,
+  isAway,
+} from '../accession/utils/sample-match.util';
+import {
+  NoSampleAssignedException,
+  noSampleAssignedMessage,
+} from '../accession/exceptions/accession.exceptions';
 import {
   externalCenterWhere,
   internalCenterWhere,
@@ -1007,6 +1018,7 @@ export class LabReportService {
         // The values are wiped, so the group ticks start over (every group ticked).
         unprintedGroups: [],
         lastReleasedVersionId: null,
+        rerunRequiredAt: null,
         status: LabReportStatus.PENDING,
         savedAt: null,
         savedBy: null,
@@ -4868,6 +4880,7 @@ export class LabReportService {
    * `lockReportForWrite`.
    * @returns the status found under the lock (undefined if the row is gone), for a caller that records it in the history
    * @throws InvalidLabReportTransitionException when the report's status no longer allows the action
+   * @throws LabReportRerunRequiredException when a new sample was assigned and the test was not re-run yet
    */
   private async assertTransitionUnderLock(
     tx: Prisma.TransactionClient,
@@ -4876,9 +4889,10 @@ export class LabReportService {
   ): Promise<LabReportStatus | undefined> {
     const locked = await tx.labReport.findUnique({
       where: { id },
-      select: { status: true },
+      select: { status: true, rerunRequiredAt: true },
     });
     if (locked) this.assertTransition(action, locked.status);
+    if (locked?.rerunRequiredAt) throw new LabReportRerunRequiredException(id);
     return locked?.status;
   }
 
@@ -8461,9 +8475,11 @@ export class LabReportService {
       // Edit Report) cannot both freeze and finish the same report.
       const locked = await tx.labReport.findUnique({
         where: { id },
-        select: { status: true },
+        select: { status: true, rerunRequiredAt: true },
       });
       if (locked) this.assertTransition('validate', locked.status);
+      if (locked?.rerunRequiredAt)
+        throw new LabReportRerunRequiredException(id);
       // The print is frozen below with today's group names: a tick that matches none of them would print its group.
       await this.assertNoStaleGroupSelection(tx, tenantId, id);
       // The report becomes printable here, so this is the moment its print is frozen: the same
@@ -8581,10 +8597,12 @@ export class LabReportService {
           lastReleasedVersionId: true,
           provisionalCount: true,
           firstProvisionalAt: true,
+          rerunRequiredAt: true,
         },
       });
       if (!locked) throw new LabReportNotFoundException(id);
       this.assertTransition('provisional', locked.status);
+      if (locked.rerunRequiredAt) throw new LabReportRerunRequiredException(id);
       // Same status and same last save / submit as when the copy was built, or the copy may be stale.
       if (
         locked.status !== report.status ||
@@ -9935,6 +9953,65 @@ export class LabReportService {
   }
 
   /**
+   * "No Sample Assigned": a Re-run keeps the tube, so every drawn tube of the test must still carry the Sample Name the test asks
+   * for now. When it was changed since, a new sample is assigned first (`SampleAssignmentService`).
+   * @throws NoSampleAssignedException
+   */
+  private async assertTubesMatchTest(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    reportId: string,
+  ): Promise<void> {
+    const tubes = (await findReportTubes(tx, tenantId, reportId)).filter(
+      (t) => !NOT_DRAWN_STATUSES.includes(t.status),
+    );
+    const mismatches = await findSampleMismatches(
+      tx,
+      tenantId,
+      tubes.map((t) => t.id),
+    );
+    const outdated = tubes.find((t) => mismatches.has(t.id));
+    if (!outdated) return;
+    throw new NoSampleAssignedException(
+      outdated.id,
+      noSampleAssignedMessage(mismatches.get(outdated.id)!, !isAway(outdated)),
+    );
+  }
+
+  /**
+   * A new sample was assigned to tests that already have a result: their values stay readable, but only a Re-run may follow
+   * (every other status change is refused with `LAB_REPORT_RERUN_REQUIRED`). Call with the reports locked.
+   */
+  async requireRerunInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    reportIds: string[],
+    actorId: string,
+    note: string,
+  ): Promise<void> {
+    const reports = await tx.labReport.findMany({
+      where: { id: { in: reportIds }, tenantId, deletedAt: null },
+      select: { id: true, status: true },
+    });
+    for (const r of reports) {
+      await tx.labReport.update({
+        where: { id: r.id },
+        data: { rerunRequiredAt: new Date() },
+      });
+      await this.recordHistory(
+        tx,
+        tenantId,
+        r.id,
+        r.status,
+        r.status,
+        'new_sample_assigned',
+        actorId,
+        note,
+      );
+    }
+  }
+
+  /**
    * Clears all `LabReportResultValue` rows and returns the report to PENDING.
    * Allowed only from Result Done, Result Rejected or Error Reported
    * (`LAB_REPORT_ALLOWED_FROM.reRun`, the manager's rule): from Validation
@@ -9976,6 +10053,7 @@ export class LabReportService {
       });
       const statusNow = current?.status ?? report.status;
       this.assertRerunAllowed(id, statusNow);
+      await this.assertTubesMatchTest(tx, tenantId, id);
       // The result is being redone: a released provisional copy is withdrawn.
       await this.endLiveVersion(
         tx,
@@ -10028,6 +10106,7 @@ export class LabReportService {
           hasChosenNotePrint: false,
           // The values are wiped, so the group ticks start over (every group ticked).
           unprintedGroups: [],
+          rerunRequiredAt: null,
           status: LabReportStatus.PENDING,
           savedAt: null,
           savedBy: null,

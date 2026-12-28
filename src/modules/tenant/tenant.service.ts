@@ -17,6 +17,7 @@ import { randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PasswordService } from '../security/password.service';
 import { AuditService } from '../audit/audit.service';
+import { SampleMasterService } from '../sample-master/sample-master.service';
 import { AuthRoleService } from '../auth-role/auth-role.service';
 import { BranchService } from '../branch/branch.service';
 import { CountryService } from '../location/country.service';
@@ -117,6 +118,7 @@ export class TenantService {
     private readonly eventEmitter: EventEmitter2,
     private readonly exchangeTenantIdService: ExchangeTenantIdService,
     private readonly auditService: AuditService,
+    private readonly sampleMaster: SampleMasterService,
   ) {}
 
   /**
@@ -325,6 +327,9 @@ export class TenantService {
         // tenant_id = current_tenant_id() and the tenant didn't exist to scope
         // to until `created` above.
         await tx.$executeRaw`SELECT set_config('app.current_tenant_id', ${created.id}, true)`;
+
+        // The standard Sample Names / Types (Accession Settings), so Add Test has options from the first day.
+        await this.sampleMaster.seedStandardInTx(tx, created.id);
 
         await tx.userBranchProfile.create({
           data: {

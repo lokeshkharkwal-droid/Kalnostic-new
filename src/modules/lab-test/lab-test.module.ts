@@ -4,6 +4,7 @@ import { MasterDataModule } from '../master-data/master-data.module';
 import { LabTestSettingsModule } from '../lab-test-settings/lab-test-settings.module';
 import { DepartmentModule } from '../department/department.module';
 import { CategoryModule } from '../category/category.module';
+import { SampleMasterModule } from '../sample-master/sample-master.module';
 import { SubCategoryModule } from '../sub-category/sub-category.module';
 import { LabTestController } from './lab-test.controller';
 import { LabTestOptionsController } from './lab-test-options.controller';
@@ -20,7 +21,8 @@ import { LabTestService } from './lab-test.service';
  * Imports `DepartmentModule` / `CategoryModule` / `SubCategoryModule` so adopting
  * a SITE_ADMIN template lab test can adopt its SITE_ADMIN department / category /
  * sub-category into the tenant (their `cloneTemplateWithinTx`); none of them
- * depends on this module, so no cycle.
+ * depends on this module, so no cycle. Imports `SampleMasterModule` so every Sample
+ * Name / Type is checked against the tenant's lists (Accession Settings).
  */
 @Module({
   imports: [
@@ -30,6 +32,7 @@ import { LabTestService } from './lab-test.service';
     DepartmentModule,
     CategoryModule,
     SubCategoryModule,
+    SampleMasterModule,
   ],
   controllers: [
     LabTestController,

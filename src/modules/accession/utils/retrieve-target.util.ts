@@ -1,6 +1,8 @@
 import { SampleStatus } from '@prisma/client';
 import {
   BARCODE_REMOVED_ACTION,
+  NEW_SAMPLE_ACTION,
+  SAMPLE_NAME_UPDATED_ACTION,
   barcodeRemovedFrom,
 } from './repeat-barcode.util';
 
@@ -40,6 +42,11 @@ export interface RetrieveTarget {
   consistent: boolean;
   /** The barcode to put back when the sample is in Repeat and a Retrieve undoes that Repeat. */
   repeatBarcode: RepeatBarcodeUndo;
+  /**
+   * True when the step to undo is the one that brought a NEW sample under the test's new Sample Name. The tube before it is the
+   * old sample, whose name and barcode must not come back, so there is nothing to go back to.
+   */
+  startsWithNewSample: boolean;
 }
 
 /** One step of the replay: a status the sample was in, and (for a Repeat) the barcode that Repeat took off. */
@@ -149,8 +156,23 @@ export function resolveRetrieveTarget(
   const top = (): Entry | undefined => stack[stack.length - 1];
   // a real Repeat was the last status line, so a "barcode removed" line that follows belongs to it
   let repeatLineOpen = false;
+  // how deep the stack was when a new sample came: what lies below belongs to the old tube
+  let floor = 0;
   for (const r of rows) {
     if (r.action === 'order-cancelled') continue;
+    if (
+      r.action === NEW_SAMPLE_ACTION ||
+      r.action === SAMPLE_NAME_UPDATED_ACTION
+    ) {
+      stack.length = 0;
+      // a repeated tube may still go back to "waiting to be collected", but not to before its Repeat
+      if (r.action === SAMPLE_NAME_UPDATED_ACTION)
+        stack.push({ status: SampleStatus.REPEAT, barcode: null, real: false });
+      stack.push({ status: r.toStatus, barcode: null, real: false });
+      floor = 1;
+      repeatLineOpen = false;
+      continue;
+    }
     if (r.action === BARCODE_REMOVED_ACTION) {
       const t = top();
       if (
@@ -170,6 +192,7 @@ export function resolveRetrieveTarget(
       // born (generate / a transferred copy born Accepted): the history starts here
       stack.length = 0;
       stack.push({ status: r.toStatus, barcode: null, real: false });
+      floor = 0;
       repeatLineOpen = false;
       continue;
     }
@@ -195,6 +218,7 @@ export function resolveRetrieveTarget(
       t && t.status === SampleStatus.REPEAT && t.real
         ? { known: true, barcode: t.barcode }
         : { known: false, barcode: null },
+    startsWithNewSample: floor > 0 && stack.length <= floor,
   };
 }
 

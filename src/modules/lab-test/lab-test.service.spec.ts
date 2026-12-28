@@ -6,6 +6,7 @@ import {
   MASTER_DATA_SYNC_ADDITIVE,
   MASTER_DATA_SYNC_FULL,
 } from './master-data-sync-progress';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * Unit coverage for the Site Admin bulk-import orchestration: per-template
@@ -54,6 +55,7 @@ describe('LabTestService.importTemplates', () => {
       {} as never,
       {} as never,
       {} as never,
+      sampleMasterStub(),
     );
   });
 
@@ -228,6 +230,7 @@ describe('LabTestService.syncTestsIntoBranch', () => {
       {} as never,
       {} as never,
       {} as never,
+      sampleMasterStub(),
     );
   });
 

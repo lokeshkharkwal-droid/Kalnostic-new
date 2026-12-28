@@ -23,6 +23,8 @@ import { ReRunFreshService } from './re-run-fresh.service';
 import { BarcodeService } from './barcode.service';
 import { SampleSearchController } from './sample-search.controller';
 import { SampleSearchService } from './sample-search.service';
+import { SampleAssignmentController } from './sample-assignment.controller';
+import { SampleAssignmentService } from './sample-assignment.service';
 
 /**
  * Accession module — the sample-lifecycle hub (post-order). Tenant-scoped +
@@ -60,6 +62,7 @@ import { SampleSearchService } from './sample-search.service';
     AccessionDashboardController,
     ReRunFreshController,
     SampleSearchController,
+    SampleAssignmentController,
   ],
   providers: [
     OrderSampleService,
@@ -70,6 +73,7 @@ import { SampleSearchService } from './sample-search.service';
     ReRunFreshService,
     BarcodeService,
     SampleSearchService,
+    SampleAssignmentService,
   ],
   exports: [OrderSampleService, BarcodeService],
 })

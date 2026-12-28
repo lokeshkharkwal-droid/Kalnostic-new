@@ -2,6 +2,21 @@ import { LabReportStatus, Prisma } from '@prisma/client';
 import { LabReportService } from './lab-report.service';
 import { LabReportParameterNoteNotEditableException } from './exceptions/lab-report.exceptions';
 import { assertReportWritable } from './utils/sent-out-report.util';
+import {
+  findReportTubes,
+  findSampleMismatches,
+} from '../accession/utils/sample-match.util';
+
+// The match rule has its own spec; here it says which tubes are out of date.
+jest.mock('../accession/utils/sample-match.util', () => ({
+  ...jest.requireActual<object>('../accession/utils/sample-match.util'),
+  findSampleMismatches: jest.fn(),
+  findReportTubes: jest.fn(),
+}));
+beforeEach(() => {
+  jest.mocked(findReportTubes).mockReset().mockResolvedValue([]);
+  jest.mocked(findSampleMismatches).mockReset().mockResolvedValue(new Map());
+});
 
 // The write locks (sent out / cancelled order / awaiting sample) have their own spec.
 jest.mock('./utils/sent-out-report.util', () => ({

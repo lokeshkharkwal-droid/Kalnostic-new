@@ -1,12 +1,28 @@
-import { LabReportStatus, Prisma } from '@prisma/client';
+import { LabReportStatus, Prisma, SampleStatus } from '@prisma/client';
 import { LabReportService } from './lab-report.service';
 import { ReRunService } from './re-run.service';
 import { LAB_REPORT_ALLOWED_FROM } from './entities/lab-report.entity';
 import {
   LabReportLockedException,
   LabReportRerunNotAllowedException,
+  LabReportRerunRequiredException,
 } from './exceptions/lab-report.exceptions';
 import { assertReportWritable } from './utils/sent-out-report.util';
+import {
+  findReportTubes,
+  findSampleMismatches,
+} from '../accession/utils/sample-match.util';
+
+// The match rule has its own spec; here it says which tubes are out of date.
+jest.mock('../accession/utils/sample-match.util', () => ({
+  ...jest.requireActual<object>('../accession/utils/sample-match.util'),
+  findSampleMismatches: jest.fn(),
+  findReportTubes: jest.fn(),
+}));
+beforeEach(() => {
+  jest.mocked(findReportTubes).mockReset().mockResolvedValue([]);
+  jest.mocked(findSampleMismatches).mockReset().mockResolvedValue(new Map());
+});
 
 // The write locks (sent out / cancelled order / awaiting sample) have their own spec.
 jest.mock('./utils/sent-out-report.util', () => ({
@@ -349,4 +365,119 @@ describe('ReRunService.raise — nothing is recorded for a refused Re-run', () =
     await svc.raise('r1', 't1', 'b1', 'p1', { notes: 'x' });
     expect(create).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('LabReportService.resetForRerun — the Sample Name of the test was changed after collection', () => {
+  const tubeAt = (
+    over: Partial<{ status: SampleStatus; sourceTransferId: string }> = {},
+  ) => ({
+    id: 's1',
+    status: SampleStatus.ACCEPTED,
+    sourceTransferId: null,
+    ...over,
+  });
+  const names = {
+    sampleId: 's1',
+    accessionNo: 'ACC-1',
+    barcode: '10001',
+    testName: 'Glucose',
+    oldName: 'Serum-Gel',
+    required: {
+      labTestSampleId: 'def-2',
+      sampleNameId: 'n2',
+      sampleName: 'WB-EDTA',
+      sampleTypeId: null,
+      sampleType: null,
+      containerType: null,
+    },
+  };
+
+  it('is refused with "No Sample Assigned" and wipes nothing', async () => {
+    jest.mocked(findReportTubes).mockResolvedValue([tubeAt()]);
+    jest
+      .mocked(findSampleMismatches)
+      .mockResolvedValue(new Map([['s1', names]]));
+    const { svc, tx } = makeService(LabReportStatus.RESULT_DONE);
+    await expect(
+      svc.resetForRerun('r1', 't1', 'b1', 'p1'),
+    ).rejects.toMatchObject({
+      errorCode: 'NO_SAMPLE_ASSIGNED',
+      response: {
+        error: {
+          message: expect.stringContaining('Assign a new sample') as string,
+        },
+      },
+    });
+    expect(tx.labReport.update).not.toHaveBeenCalled();
+    expect(tx.labReportResultValue.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('a tube received from another branch: the message says to use a fresh sample instead', async () => {
+    jest
+      .mocked(findReportTubes)
+      .mockResolvedValue([tubeAt({ sourceTransferId: 'tr-1' })]);
+    jest
+      .mocked(findSampleMismatches)
+      .mockResolvedValue(new Map([['s1', names]]));
+    const { svc } = makeService(LabReportStatus.RESULT_DONE);
+    await expect(
+      svc.resetForRerun('r1', 't1', 'b1', 'p1'),
+    ).rejects.toMatchObject({
+      response: {
+        error: { message: expect.stringContaining('fresh sample') as string },
+      },
+    });
+  });
+
+  it('a tube that is only waiting to be collected again is not compared', async () => {
+    jest
+      .mocked(findReportTubes)
+      .mockResolvedValue([tubeAt({ status: SampleStatus.REPEAT })]);
+    const { svc, tx } = makeService(LabReportStatus.RESULT_DONE);
+    await svc.resetForRerun('r1', 't1', 'b1', 'p1');
+    expect(findSampleMismatches).toHaveBeenCalledWith(tx, 't1', []);
+  });
+
+  it('a Re-run ends the "re-run first" lock of a newly assigned sample', async () => {
+    const { svc, tx } = makeService(LabReportStatus.RESULT_DONE);
+    await svc.resetForRerun('r1', 't1', 'b1', 'p1');
+    const [args] = tx.labReport.update.mock.calls[0] as unknown as [
+      { data: Record<string, unknown> },
+    ];
+    expect(args.data.rerunRequiredAt).toBeNull();
+  });
+});
+
+describe('LabReportService — a new sample was assigned and the test was not re-run yet', () => {
+  type Guard = {
+    assertTransitionUnderLock: (
+      tx: unknown,
+      id: string,
+      action: string,
+    ) => Promise<unknown>;
+  };
+  const guard = (rerunRequiredAt: Date | null, status: LabReportStatus) => {
+    const svc = Object.create(LabReportService.prototype) as unknown as Guard;
+    const row = { status, rerunRequiredAt };
+    const tx = {
+      labReport: {
+        findFirst: jest.fn().mockResolvedValue(row),
+        findUnique: jest.fn().mockResolvedValue(row),
+      },
+    };
+    return (action: string) => svc.assertTransitionUnderLock(tx, 'r1', action);
+  };
+
+  it.each([
+    ['approve', LabReportStatus.RESULT_DONE],
+    ['resubmit', LabReportStatus.RESULT_REJECTED],
+  ])(
+    '%s is refused: the values belong to the old tube',
+    async (action, status) => {
+      await expect(guard(new Date(), status)(action)).rejects.toBeInstanceOf(
+        LabReportRerunRequiredException,
+      );
+      await expect(guard(null, status)(action)).resolves.toBe(status);
+    },
+  );
 });

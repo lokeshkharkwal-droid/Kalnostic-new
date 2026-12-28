@@ -273,16 +273,18 @@ export class TransferWrongBranchException extends KaltrosException {
 export class RetrieveBlockedException extends InvalidSampleTransitionException {
   constructor(
     from: SampleStatus,
-    reason: 'RECEIVED' | 'RETURNED' | 'SENT_BACK',
+    reason: 'RECEIVED' | 'RETURNED' | 'SENT_BACK' | 'NEW_SAMPLE',
   ) {
     super(
       'retrieve',
       from,
       reason === 'RECEIVED'
         ? 'The receiving branch has already received this sample, so it can no longer be retrieved.'
-        : reason === 'SENT_BACK'
-          ? 'The receiving branch has already sent this sample back, so there is nothing to retrieve. Repeat it (if the receiving branch asked for a repeat) or flag it as an error (if it rejected it).'
-          : 'This sample is no longer at another branch, so there is nothing to retrieve. Collect it again if it needs repeating.',
+        : reason === 'NEW_SAMPLE'
+          ? 'This is a new sample, taken because the Sample Name of the test changed. The old tube cannot be brought back, so this step cannot be undone.'
+          : reason === 'SENT_BACK'
+            ? 'The receiving branch has already sent this sample back, so there is nothing to retrieve. Repeat it (if the receiving branch asked for a repeat) or flag it as an error (if it rejected it).'
+            : 'This sample is no longer at another branch, so there is nothing to retrieve. Collect it again if it needs repeating.',
       'SAMPLE_RETRIEVE_BLOCKED',
     );
   }
@@ -336,6 +338,72 @@ export class SampleRepeatBlockedException extends InvalidSampleTransitionExcepti
       from,
       'The result of this test is already done (Result Done, Approved or Published), so the sample cannot be repeated. Use Re-run to redo a validated result.',
       'SAMPLE_REPEAT_BLOCKED',
+    );
+  }
+}
+
+/** The error code of every "No Sample Assigned" refusal (accession Repeat, technician Re-run). */
+export const NO_SAMPLE_ASSIGNED = 'NO_SAMPLE_ASSIGNED';
+
+/** "No Sample Assigned" in words: which tube, what changed, and what to do. */
+export function noSampleAssignedMessage(
+  m: {
+    testName: string | null;
+    oldName: string;
+    barcode: string | null;
+    required: { sampleName: string | null };
+  },
+  /** False when the tube is at another branch / centre: its barcode is locked, a new one can only be drawn by a fresh sample. */
+  canAssign = true,
+): string {
+  const tube = `${m.oldName}${m.barcode ? `, barcode ${m.barcode}` : ''}`;
+  return (
+    `No Sample Assigned${m.testName ? ` for ${m.testName}` : ''}. The Sample Name of this test is now "${m.required.sampleName ?? ''}", ` +
+    `but the collected sample is ${tube}. ` +
+    (canAssign
+      ? 'Assign a new sample and print its barcode first, then repeat.'
+      : 'This sample came from, or is at, another branch or lab, so re-run the test with a fresh sample.')
+  );
+}
+
+/**
+ * 422 — Repeat refused: the test's Sample Name was changed after this tube was collected, so the tube and its barcode belong to
+ * the old Sample Name. A new sample must be assigned first (`assignNewSample`). Skippable by group "skip invalid" actions, so
+ * the rest of a group is still repeated and this tube is named with the reason.
+ */
+export class NoSampleAssignedForRepeatException extends InvalidSampleTransitionException {
+  constructor(from: SampleStatus, message: string) {
+    super('repeat', from, message, NO_SAMPLE_ASSIGNED);
+  }
+}
+
+/** 409 — the same refusal for a technician's Re-run. */
+export class NoSampleAssignedException extends KaltrosException {
+  constructor(sampleId: string, message: string) {
+    super(NO_SAMPLE_ASSIGNED, message, { sampleId }, HttpStatus.CONFLICT);
+  }
+}
+
+/** 409 — "Assign New Sample" on a sample that needs none, or cannot take one now. The message says why. */
+export class AssignNewSampleRefusedException extends KaltrosException {
+  constructor(sampleId: string, message: string) {
+    super(
+      'ASSIGN_NEW_SAMPLE_REFUSED',
+      message,
+      { sampleId },
+      HttpStatus.CONFLICT,
+    );
+  }
+}
+
+/** 422 — a typed barcode belongs to a tube that was replaced by a new sample; it must not come back on this one. */
+export class BarcodeOfReplacedSampleException extends KaltrosException {
+  constructor(barcode: string) {
+    super(
+      'BARCODE_OF_REPLACED_SAMPLE',
+      `Barcode "${barcode}" was on the old tube, before a new sample was assigned to this test. It cannot be used again: use another barcode, or leave it empty for a new number.`,
+      { barcode },
+      HttpStatus.UNPROCESSABLE_ENTITY,
     );
   }
 }

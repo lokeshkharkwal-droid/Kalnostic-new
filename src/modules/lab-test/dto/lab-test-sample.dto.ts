@@ -16,12 +16,12 @@ import {
  * test may have `isDefault: true` (enforced by a partial unique index).
  */
 export class LabTestSampleDto {
-  // Logical ref to the (not-yet-built) sample-types catalogue.
+  // Accepted for older clients and ignored: the server finds the entry from `sampleName` (see `SampleMasterService`).
   @IsUUID()
   @IsOptional()
   sampleNameId?: string;
 
-  // Human-readable sample name chosen in the form (e.g. "Blood (EDTA)"). Kept
+  // Sample name chosen in the form (e.g. "Blood (EDTA)"): an enabled Sample Name of Accession Settings. Kept
   // alongside `sampleType` because one sampleType (e.g. "Blood") can back several
   // sample names, so it can't be derived on read-back.
   @IsString()
