@@ -275,6 +275,27 @@ export class ListOrdersDto extends PaginationQueryDto {
   @IsUUID()
   branchId?: string;
 
+  /**
+   * Multi-branch filter (comma-separated branch ids, e.g. `id1,id2`). When
+   * present it scopes the list to exactly these branches (combined) and takes
+   * precedence over the single `branchId` and the active-branch default. Each id
+   * is still AND-scoped to the caller's tenant (+ RLS), so a foreign/invalid
+   * branch simply matches no rows — it can only ever narrow within the tenant.
+   * Powers the Finance reports' branch multi-select.
+   */
+  @IsOptional()
+  @Transform(({ value }: TransformFnParams): string[] | undefined => {
+    if (typeof value === 'string') {
+      return value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    return value as string[] | undefined;
+  })
+  @IsUUID('all', { each: true })
+  branchIds?: string[];
+
   /** `isBillGenerated` filter (query strings `'true'`/`'false'` are coerced). */
   @IsOptional()
   @ToBoolean()

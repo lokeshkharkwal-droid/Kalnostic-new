@@ -1275,8 +1275,15 @@ export class InvoiceService {
     activeBranchId: string | null,
   ): Prisma.InvoiceWhereInput {
     const where: Prisma.InvoiceWhereInput = { tenantId, deletedAt: null };
-    const branchId = query.branchId ?? activeBranchId;
-    if (branchId) where.branchId = branchId;
+    // Multi-branch selection wins; else a single branch; else the active branch
+    // (default). Every branch is ANDed with `tenantId`, so a foreign id matches
+    // nothing.
+    if (query.branchIds && query.branchIds.length > 0) {
+      where.branchId = { in: query.branchIds };
+    } else {
+      const branchId = query.branchId ?? activeBranchId;
+      if (branchId) where.branchId = branchId;
+    }
     if (query.invoiceType) where.partyType = query.invoiceType;
     if (query.partyId) where.partyId = query.partyId;
     // B2B Referral Panel isolation: force partyType=B2B + this panel (overrides

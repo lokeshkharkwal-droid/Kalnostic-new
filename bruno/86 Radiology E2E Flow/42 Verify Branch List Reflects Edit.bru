@@ -1,0 +1,48 @@
+meta {
+  name: 42 Verify Branch List Reflects Edit
+  type: http
+  seq: 42
+}
+
+get {
+  url: {{baseUrl}}/branch-radiology-tests?page=1&limit=50
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 50
+}
+
+auth:bearer {
+  token: {{operatorToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("branch list copy reflects the master edit (name, code, modality)", function () {
+    const data = res.getBody() && res.getBody().data;
+    const copy = data.find(function (t) { return t.id === bru.getVar("branchRadiologyTestId"); });
+    expect(copy, "branch copy present").to.be.an("object");
+    expect(copy.testName).to.equal(bru.getVar("syncName"));
+    expect(copy.testCode).to.equal(bru.getVar("syncCode"));
+    expect(copy.modality).to.equal(bru.getVar("syncModality"));
+  });
+  test("branch variant flag (isDefault) preserved through sync", function () {
+    const data = res.getBody() && res.getBody().data;
+    const copy = data.find(function (t) { return t.id === bru.getVar("branchRadiologyTestId"); });
+    expect(copy.isDefault).to.equal(true);
+  });
+}
+
+docs {
+  Radiology live-sync verify 3 — the branch Radiology Test List copy (same id
+  captured in step 11) now shows the edited name/code/modality, proving a
+  Business-Admin master edit reflects in the Branch Admin radiology list. The
+  copy's `isDefault` is unchanged, proving the sync overwrites only business-owned
+  fields and preserves branch-specific settings (per the requirement: "do not
+  unintentionally overwrite branch-specific settings when synchronizing").
+}

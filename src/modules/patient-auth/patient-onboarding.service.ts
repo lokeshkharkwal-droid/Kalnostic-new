@@ -37,7 +37,6 @@ export interface PatientOnboardingOutcome {
   /** Why a step was skipped, or `null` when everything ran. */
   skippedReason:
     | 'login_not_possible'
-    | 'no_identity'
     | 'login_already_existed'
     | 'no_email'
     | 'email_enqueue_failed'
@@ -79,8 +78,9 @@ const AUTO_ONBOARD_ACTOR = 'auto-registration';
  *   roll back (or be retried into duplicating) the already-committed patient.
  * - **Email only for a NEW login** — an existing login (e.g. the same person is
  *   already a patient at another business) never triggers a credentials email.
- * - **Graceful with no email** — a patient without an email still gets a login;
- *   the notification is skipped and the reason logged.
+ * - **Everyone gets a login** — a patient with neither a phone nor an email still
+ *   gets one, keyed on a generated `PTL-` username; with no email the credentials
+ *   notification is skipped and the reason logged.
  */
 @Injectable()
 export class PatientOnboardingService {
@@ -135,35 +135,14 @@ export class PatientOnboardingService {
   ): Promise<PatientOnboardingOutcome> {
     const enrolledBy = actorId ?? AUTO_ONBOARD_ACTOR;
 
-    // Decided 2026-11-26: the automatic step works only on a patient that already
-    // has a platform identity (registration set it). A patient WITHOUT one (no valid
-    // phone, a migrated or family row) gets no automatic login; staff create it with
-    // an explicit action, which makes a NEW separate identity. This step never
-    // looks up an existing person by phone or email.
-    let hasIdentity: boolean;
-    try {
-      hasIdentity = await this.patientHasIdentity(tenantId, patientId);
-    } catch (err) {
-      this.logger.warn(
-        `Could not read patient ${patientId} for onboarding: ${this.describe(err)}`,
-      );
-      return {
-        loginCreated: false,
-        emailQueued: false,
-        skippedReason: 'login_not_possible',
-      };
-    }
-    if (!hasIdentity) {
-      this.logger.log(
-        `Patient ${patientId} has no platform identity; no automatic portal login (staff can enable it explicitly).`,
-      );
-      return {
-        loginCreated: false,
-        emailQueued: false,
-        skippedReason: 'no_identity',
-      };
-    }
-
+    // Decided 2026-12-29: EVERY newly-registered patient gets a portal login. One
+    // with a phone and/or email logs in by that handle; one with neither is given a
+    // generated `PTL-` username — `ensureLoginCredentials` creates her platform
+    // identity (a fresh, isolated one; it never attaches to an existing person by a
+    // matching phone or email) and her credentials in the same step. Family rows and
+    // migrated rows never reach here: they are created outside `PatientService.create`
+    // and raise no `patient.created` event (family logins come from
+    // `PatientService.createFamilyMemberLogin`), so this never auto-onboards them.
     let credential: PatientCredentialResult;
     try {
       credential = await this.patientCredentialService.ensureLoginCredentials(
@@ -232,24 +211,6 @@ export class PatientOnboardingService {
       emailQueued,
       skippedReason: emailQueued ? null : 'email_enqueue_failed',
     };
-  }
-
-  /**
-   * Whether the patient row is already linked to a platform `Person`. A tenant
-   * scoped read under RLS (`runWithTenant`, `async` so the lazy query runs inside
-   * the tenant context).
-   */
-  private patientHasIdentity(
-    tenantId: string,
-    patientId: string,
-  ): Promise<boolean> {
-    return this.prisma.runWithTenant(tenantId, async () => {
-      const patient = await this.prisma.patient.findFirst({
-        where: { id: patientId, tenantId, deletedAt: null },
-        select: { personId: true },
-      });
-      return !!patient?.personId;
-    });
   }
 
   /**

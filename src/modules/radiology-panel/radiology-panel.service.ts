@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import {
   DataSource,
   Prisma,
@@ -63,6 +63,24 @@ interface PanelPrices {
 }
 
 /**
+ * Refreshes a branch's Radiology Panel List rows (`BranchRadiologyPanel` + their
+ * member joins) from a Branch Master Data radiology panel that a Business Admin
+ * edit just propagated into. Registered by `BranchRadiologyPanelService` (which
+ * owns the operational list snapshot + member-remap logic and already depends on
+ * this service — a direct injection here would be circular). The panel twin of
+ * the radiology test `BranchRadiologyListRefresher`.
+ */
+export type BranchRadiologyPanelListRefresher = (params: {
+  tenantId: string;
+  branchId: string;
+  /** The Branch Master Data panel (already updated) whose list copies to refresh. */
+  branchPanelId: string;
+  /** The Branch Master Data panel as it was BEFORE this propagation. */
+  prevCopy: RadiologyPanel;
+  actorId: string | null;
+}) => Promise<number>;
+
+/**
  * Radiology-panel configuration management. Tenant-scoped + branch-level; every
  * panel lives inside a master data (`masterDataId`) whose tenant/branch it
  * inherits. A panel groups several radiology tests (managed nested via
@@ -75,11 +93,22 @@ interface PanelPrices {
  */
 @Injectable()
 export class RadiologyPanelService {
+  private readonly logger = new Logger(RadiologyPanelService.name);
+  private branchRadiologyPanelListRefresher: BranchRadiologyPanelListRefresher | null =
+    null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly masterDataService: MasterDataService,
     private readonly radiologyTestService: RadiologyTestService,
   ) {}
+
+  /** Wire the Radiology Panel List refresh step into the Tenant→Branch propagation. */
+  registerBranchRadiologyPanelListRefresher(
+    refresher: BranchRadiologyPanelListRefresher,
+  ): void {
+    this.branchRadiologyPanelListRefresher = refresher;
+  }
 
   /**
    * Create a radiology panel inside a master data, with its included tests. The
@@ -725,7 +754,7 @@ export class RadiologyPanelService {
         branchId,
         panelId,
         members,
-        async (m) => testIdMap.get(m.radiologyTestId),
+        (m) => Promise.resolve(testIdMap.get(m.radiologyTestId)),
       );
     }
 
@@ -742,6 +771,190 @@ export class RadiologyPanelService {
     }
 
     return { created, updated, deleted };
+  }
+
+  /**
+   * Sync one Tenant Master Data radiology panel to every branch that already
+   * holds a copy of it — the server side of the Business Admin "edit → auto-sync"
+   * flow (the panel twin of `RadiologyTestService.propagateTestToAllBranches`).
+   * For each branch that has imported (holds a Branch Master Data):
+   * - an updated source fully overwrites the branch copy's scalars (a panel is
+   *   business-owned — nothing is branch-editable) and rebuilds its membership
+   *   remapped onto the branch's own test copies; then the branch's operational
+   *   Radiology Panel List copies are refreshed via the registered refresher;
+   * - a soft-deleted source removes the branch copy and its list copies.
+   * Brand-new panels are NOT pushed — a branch pulls those in via "Import Master
+   * Data". Each branch runs in its OWN `withTenant` transaction, so one branch's
+   * failure doesn't roll back the others. Call this right AFTER the Tenant Master
+   * Data edit/delete has been saved.
+   * @param tenantId tenant scope
+   * @param masterDataId the Tenant Master Data the edited panel belongs to
+   * @param tenantRadiologyPanelId the edited/removed Tenant Master Data panel id
+   * @param actorId person recorded as updated-by on refreshed list copies (or null)
+   * @returns branch + list copy counts
+   * @throws RadiologyPanelNotFoundException if the panel isn't in that master data/tenant
+   */
+  async propagatePanelToAllBranches(
+    tenantId: string,
+    masterDataId: string,
+    tenantRadiologyPanelId: string,
+    actorId: string | null,
+  ): Promise<{
+    branchesUpdated: number;
+    branchesDeleted: number;
+    listCopiesUpdated: number;
+    listRefreshFailures: number;
+  }> {
+    // Look the source up INCLUDING soft-deleted so a Business Admin delete can
+    // cascade; scoped to the given (tenant-level) master data.
+    const source = await this.prisma.radiologyPanel.findFirst({
+      where: { id: tenantRadiologyPanelId, masterDataId, tenantId },
+    });
+    if (!source) {
+      throw new RadiologyPanelNotFoundException(tenantRadiologyPanelId);
+    }
+    const isDeleted = source.deletedAt !== null;
+    const branches = await this.prisma.branch.findMany({
+      where: { tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    let branchesUpdated = 0;
+    let branchesDeleted = 0;
+    let listCopiesUpdated = 0;
+    let listRefreshFailures = 0;
+    for (const { id: branchId } of branches) {
+      const branchMd = await this.masterDataService.findBranchMasterData(
+        tenantId,
+        branchId,
+      );
+      if (!branchMd) continue; // branch never imported — nothing to sync
+      const outcome = await this.prisma.withTenant(tenantId, (tx) =>
+        this.propagatePanelIntoBranch(tx, {
+          tenantId,
+          branchId,
+          branchMasterDataId: branchMd.id,
+          source,
+          isDeleted,
+        }),
+      );
+      if (outcome.result === 'updated') {
+        branchesUpdated += 1;
+        // Carry the edit on into the branch's Radiology Panel List rows.
+        if (this.branchRadiologyPanelListRefresher) {
+          try {
+            listCopiesUpdated += await this.branchRadiologyPanelListRefresher({
+              tenantId,
+              branchId,
+              branchPanelId: outcome.copyId,
+              prevCopy: outcome.prevCopy,
+              actorId,
+            });
+          } catch (e) {
+            listRefreshFailures += 1;
+            this.logger.error(
+              `Radiology Panel List refresh failed for branch ${branchId}, panel ${outcome.copyId}: ${(e as Error).message}`,
+            );
+          }
+        }
+      } else if (outcome.result === 'deleted') branchesDeleted += 1;
+    }
+    return {
+      branchesUpdated,
+      branchesDeleted,
+      listCopiesUpdated,
+      listRefreshFailures,
+    };
+  }
+
+  /**
+   * Apply one Tenant→Branch radiology-panel propagation inside the caller's
+   * transaction: find the branch copy (source link, then panel code), then either
+   * fully overwrite its scalars and rebuild its membership (remapped onto the
+   * branch's own Branch Master Data test copies; members with no branch copy are
+   * dropped), or soft-delete it (and its operational list copies) when the source
+   * is gone. Returns which happened (`'skipped'` when the branch holds no copy).
+   */
+  private async propagatePanelIntoBranch(
+    tx: Prisma.TransactionClient,
+    params: {
+      tenantId: string;
+      branchId: string;
+      branchMasterDataId: string;
+      source: RadiologyPanel;
+      isDeleted: boolean;
+    },
+  ): Promise<
+    | { result: 'skipped' }
+    | { result: 'deleted' }
+    | { result: 'updated'; copyId: string; prevCopy: RadiologyPanel }
+  > {
+    const { tenantId, branchId, branchMasterDataId, source, isDeleted } =
+      params;
+    const copy =
+      (await tx.radiologyPanel.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          sourceMasterRadiologyPanelId: source.id,
+          deletedAt: null,
+        },
+      })) ??
+      (await tx.radiologyPanel.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          panelCode: source.panelCode,
+          deletedAt: null,
+        },
+      }));
+    if (!copy) {
+      return { result: 'skipped' };
+    }
+
+    if (isDeleted) {
+      const now = new Date();
+      await this.cascadeDeletePanel(tx, copy.id, tenantId, now);
+      await this.cascadeDeleteBranchRadiologyPanelCopies(
+        tx,
+        tenantId,
+        branchId,
+        copy.id,
+        now,
+      );
+      return { result: 'deleted' };
+    }
+
+    // Full overwrite (panels carry no branch-editable fields), then rebuild the
+    // Branch Master Data membership onto this branch's own test copies.
+    await tx.radiologyPanel.update({
+      where: { id: copy.id },
+      data: {
+        ...this.stripMeta(source),
+        sourceMasterRadiologyPanelId: source.id,
+      },
+    });
+    const members = await tx.radiologyPanelTest.findMany({
+      where: { radiologyPanelId: source.id, tenantId, deletedAt: null },
+      orderBy: { sortOrder: 'asc' },
+    });
+    const testIdMap = await this.resolveBranchTestIdMap(
+      tx,
+      tenantId,
+      branchMasterDataId,
+      members.map((m) => m.radiologyTestId),
+    );
+    await tx.radiologyPanelTest.deleteMany({
+      where: { radiologyPanelId: copy.id, tenantId },
+    });
+    await this.createRemappedMembers(
+      tx,
+      tenantId,
+      branchId,
+      copy.id,
+      members,
+      (m) => Promise.resolve(testIdMap.get(m.radiologyTestId)),
+    );
+    return { result: 'updated', copyId: copy.id, prevCopy: copy };
   }
 
   // ── Site Admin global templates ─────────────────────────────────────────────────
@@ -1510,6 +1723,97 @@ export class RadiologyPanelService {
       delete copy[key];
     }
     return copy;
+  }
+
+  /**
+   * Build a `tenant test id → branch Master Data test id` map for a panel's
+   * member tests during propagation — so a Branch Master Data panel's membership
+   * points at the branch's own copies of the tenant tests. Matched by
+   * `sourceMasterRadiologyTestId` first, then `testCode` (adopts a legacy branch
+   * row); a tenant test with no branch copy is simply absent (its member is
+   * dropped). The branch-copy test sync runs separately (branch admins import
+   * tests), so this only reads the already-synced Branch Master Data tests.
+   */
+  private async resolveBranchTestIdMap(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchMasterDataId: string,
+    tenantTestIds: string[],
+  ): Promise<Map<string, string>> {
+    if (!tenantTestIds.length) {
+      return new Map();
+    }
+    const tenantTests = await tx.radiologyTest.findMany({
+      where: { id: { in: tenantTestIds }, tenantId, deletedAt: null },
+      select: { id: true, testCode: true },
+    });
+    const codeByTenantId = new Map(tenantTests.map((t) => [t.id, t.testCode]));
+    const codes = tenantTests.map((t) => t.testCode);
+    const branchCopies = await tx.radiologyTest.findMany({
+      where: {
+        masterDataId: branchMasterDataId,
+        tenantId,
+        deletedAt: null,
+        OR: [
+          { sourceMasterRadiologyTestId: { in: tenantTestIds } },
+          { testCode: { in: codes } },
+        ],
+      },
+      select: { id: true, sourceMasterRadiologyTestId: true, testCode: true },
+    });
+    const bySource = new Map<string, string>();
+    const byCode = new Map<string, string>();
+    for (const c of branchCopies) {
+      if (c.sourceMasterRadiologyTestId)
+        bySource.set(c.sourceMasterRadiologyTestId, c.id);
+      if (!byCode.has(c.testCode)) byCode.set(c.testCode, c.id);
+    }
+    const map = new Map<string, string>();
+    for (const tid of tenantTestIds) {
+      const branchTestId =
+        bySource.get(tid) ?? byCode.get(codeByTenantId.get(tid) ?? '');
+      if (branchTestId) {
+        map.set(tid, branchTestId);
+      }
+    }
+    return map;
+  }
+
+  /**
+   * Soft-delete the branch's operational `BranchRadiologyPanel` copies (Radiology
+   * Panel List) — and their member joins — whose `sourceRadiologyPanelId` points
+   * at a Branch Master Data panel that was just soft-deleted (its tenant source is
+   * gone). Removes the whole variant group from every list (user duplicates
+   * included). Runs inside the caller's tx.
+   */
+  private async cascadeDeleteBranchRadiologyPanelCopies(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string,
+    branchPanelId: string,
+    now: Date,
+  ): Promise<void> {
+    const copies = await tx.branchRadiologyPanel.findMany({
+      where: {
+        tenantId,
+        branchId,
+        deletedAt: null,
+        sourceRadiologyPanelId: branchPanelId,
+      },
+      select: { id: true },
+    });
+    if (!copies.length) {
+      return;
+    }
+    const ids = copies.map((c) => c.id);
+    await tx.branchRadiologyPanelTest.updateMany({
+      where: { branchRadiologyPanelId: { in: ids }, tenantId, deletedAt: null },
+      data: { deletedAt: now },
+    });
+    await tx.branchRadiologyPanel.updateMany({
+      where: { id: { in: ids }, tenantId },
+      data: { deletedAt: now },
+    });
   }
 
   /**

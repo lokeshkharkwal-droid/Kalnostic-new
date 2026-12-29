@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, OnModuleInit } from '@nestjs/common';
 import {
   BranchRadiologyPanel,
   Prisma,
@@ -9,6 +9,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { MasterDataService } from '../master-data/master-data.service';
+import { RadiologyPanelService } from '../radiology-panel/radiology-panel.service';
 import { BranchRadiologyPanelListService } from '../branch-radiology-panel-list/branch-radiology-panel-list.service';
 import { ImportBranchRadiologyPanelsDto } from './dto/import-branch-radiology-panels.dto';
 import { SyncBranchRadiologyPanelsDto } from './dto/sync-branch-radiology-panels.dto';
@@ -64,12 +65,115 @@ interface MemberPlan {
  * the (flat-test) radiology model; bulk-edit is intentionally dropped.
  */
 @Injectable()
-export class BranchRadiologyPanelService {
+export class BranchRadiologyPanelService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly masterDataService: MasterDataService,
+    private readonly radiologyPanelService: RadiologyPanelService,
     private readonly panelListService: BranchRadiologyPanelListService,
   ) {}
+
+  /**
+   * Hook this service into the Business Admin → Branch Master Data propagation
+   * (`RadiologyPanelService.propagatePanelToAllBranches`) so an edit also reaches
+   * the Radiology Panel List. Registered here (not injected the other way)
+   * because this service already depends on `RadiologyPanelService`. Mirrors
+   * `BranchRadiologyTestService.onModuleInit`.
+   */
+  onModuleInit(): void {
+    this.radiologyPanelService.registerBranchRadiologyPanelListRefresher((p) =>
+      this.refreshListCopiesFromBranchPanel(p),
+    );
+  }
+
+  /**
+   * Refresh EVERY Radiology Panel List row of a branch (all lists; user
+   * duplicates excluded) copied from a Branch Master Data panel that a Business
+   * Admin edit just propagated into. Re-snapshots the business-owned scalars and
+   * rebuilds the member composition against the branch's own `BranchRadiologyTest`
+   * copies — the same snapshot + member-remap as {@link syncFromMasterData},
+   * except a branch-customised list price is preserved (it no longer equals the
+   * price the previous Master Data MSRP produced) and `isActive` follows Business
+   * Admin only when it actually changed (so a branch that disabled a row isn't
+   * silently re-enabled by an unrelated edit). Called by
+   * `RadiologyPanelService.propagatePanelToAllBranches` after the branch's Master
+   * Data tx commits; isolated in its own `withTenant` tx.
+   * @returns how many list rows were updated
+   */
+  async refreshListCopiesFromBranchPanel(params: {
+    tenantId: string;
+    branchId: string;
+    branchPanelId: string;
+    prevCopy: RadiologyPanel;
+    actorId: string | null;
+  }): Promise<number> {
+    const { tenantId, branchId, branchPanelId, prevCopy, actorId } = params;
+    // Read the just-updated Branch Master Data panel fresh (before opening the tx).
+    const source = await this.prisma.radiologyPanel.findFirst({
+      where: { id: branchPanelId, tenantId, deletedAt: null },
+    });
+    if (!source) return 0;
+    const copies = await this.prisma.branchRadiologyPanel.findMany({
+      where: {
+        tenantId,
+        branchId,
+        sourceRadiologyPanelId: branchPanelId,
+        deletedAt: null,
+        isDuplicate: false,
+      },
+      select: {
+        id: true,
+        listPrice: true,
+        tenantId: true,
+        branchId: true,
+      },
+    });
+    if (copies.length === 0) return 0;
+
+    const members = await this.planMembers(source.id, tenantId);
+    const branchTestBySource = await this.loadBranchTestMap(tenantId, branchId);
+    const plans = copies.map((copy) => {
+      const data = this.buildPanelSyncData(source, actorId);
+      // `buildPanelSyncData` sets listPrice to the new MSRP; keep a branch-
+      // customised list price (one that no longer equals the previous MSRP).
+      if (copy.listPrice !== prevCopy.priceMsrp) delete data.listPrice;
+      if (source.isActive === prevCopy.isActive) delete data.isActive;
+      return {
+        id: copy.id,
+        tenantId: copy.tenantId,
+        branchId: copy.branchId,
+        data,
+      };
+    });
+
+    await this.prisma.withTenant(tenantId, async (tx) => {
+      for (const plan of plans) {
+        await tx.branchRadiologyPanel.update({
+          where: { id: plan.id },
+          data: plan.data,
+        });
+        // Rebuild membership: retire existing active joins, then re-create.
+        await tx.branchRadiologyPanelTest.updateMany({
+          where: {
+            branchRadiologyPanelId: plan.id,
+            tenantId,
+            deletedAt: null,
+          },
+          data: { deletedAt: new Date() },
+        });
+        await this.createJoins(
+          tx,
+          tenantId,
+          plan.tenantId,
+          plan.branchId,
+          plan.id,
+          members,
+          branchTestBySource,
+        );
+      }
+    });
+    return plans.length;
+  }
 
   /**
    * Persist-import the selected Master Data radiology panels into the active

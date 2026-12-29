@@ -1,4 +1,4 @@
-import { OrderStatus, Prisma } from '@prisma/client';
+import { OrderKind, OrderSection, OrderStatus, Prisma } from '@prisma/client';
 import { OrderService } from './order.service';
 import { ListOrdersDto } from './dto/list-orders.dto';
 
@@ -37,23 +37,31 @@ describe('OrderService — Billings scope hides drafts and quotations', () => {
     status: { notIn: [OrderStatus.DRAFT, OrderStatus.QUOTE] },
   };
 
-  // The DIAGNOSTICS section is scoped by ITEMS now (an order with ≥1 lab test/
-  // panel or free-text line) — parallel to RADIOLOGY — rather than the old
-  // `diagnostics` relation. The relation is created whenever the create form's
-  // Diagnostics toggle is on (the default, even for a radiology order), so the
-  // relation filter leaked radiology orders into the Diagnostics list; the
-  // item-based scope keeps them out and still shows a mixed order in both.
+  // The DIAGNOSTICS section is scoped by ITEMS (an order with ≥1 lab test/panel
+  // or free-text line) — parallel to RADIOLOGY — rather than the old `diagnostics`
+  // relation. The relation is created whenever the create form's Diagnostics
+  // toggle is on (the default, even for a radiology order), so the relation filter
+  // leaked radiology orders into the Diagnostics list; the item-based scope keeps
+  // them out and still shows a mixed order in both. A combined CHILD sub-order is
+  // ALSO matched by its own `section` (OR arm), so a refund-pending child emptied
+  // of its items still stays in its section's panel.
   const DIAGNOSTICS_SCOPE = {
-    items: {
-      some: {
-        deletedAt: null,
-        OR: [
-          { branchLabTestId: { not: null } },
-          { branchLabPanelId: { not: null } },
-          { direct: { not: null } },
-        ],
+    OR: [
+      { orderKind: OrderKind.CHILD, section: OrderSection.DIAGNOSTICS },
+      {
+        orderKind: { not: OrderKind.CHILD },
+        items: {
+          some: {
+            deletedAt: null,
+            OR: [
+              { branchLabTestId: { not: null } },
+              { branchLabPanelId: { not: null } },
+              { direct: { not: null } },
+            ],
+          },
+        },
       },
-    },
+    ],
   };
 
   beforeEach(() => {

@@ -6141,6 +6141,13 @@ model RegistrationSetting {
   // party, so the patient's own number may be unknown. Non-B2B orders are
   // unaffected and still require a mobile. Default false = existing behaviour.
   Patients_AllowB2bPatientWithoutMobile         Boolean          @default(false) @map("patients_allow_b2b_patient_without_mobile")
+  // When true (the default), a mobile number is MANDATORY during patient
+  // registration (the original behaviour). When a Branch Admin sets it false,
+  // patients may be registered without a mobile (their portal login then falls
+  // back to a generated username). Gates the Create Patient + Register Patient
+  // forms; the B2B-without-mobile flag above is a narrower exception that still
+  // applies when this is true. Default true = existing behaviour.
+  Patients_IsMobileMandatory                    Boolean          @default(true) @map("patients_is_mobile_mandatory")
   // External patient-id (UMID) auto-increment format (same option set as the
   // order id; generated id is prefixed with a fixed "PAT"). NONE = operator
   // types the UMID manually (required).

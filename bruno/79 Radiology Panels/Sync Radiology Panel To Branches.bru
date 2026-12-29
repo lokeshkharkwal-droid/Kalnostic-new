@@ -1,0 +1,62 @@
+meta {
+  name: Sync Radiology Panel To Branches
+  type: http
+  seq: 13
+}
+
+post {
+  url: {{baseUrl}}/master-data/{{masterDataId}}/radiology-panels/{{radiologyPanelId}}/sync-to-branches
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+tests {
+  test("2xx sync", function () {
+    expect([200, 201]).to.include(res.getStatus());
+  });
+  test("returns branch + list copy counts", function () {
+    const data = res.getBody() && res.getBody().data;
+    expect(data).to.be.an("object");
+    expect(data.branchesUpdated).to.be.a("number");
+    expect(data.branchesDeleted).to.be.a("number");
+    expect(data.listCopiesUpdated).to.be.a("number");
+    expect(data.listRefreshFailures).to.be.a("number");
+  });
+}
+
+docs {
+  🔒 **RBAC:** requires **any of** `business_admin:master_data__update_lab_panel`
+  OR `business_admin:master_data__edit_the_panel` (`@RequireAnyPermission`) —
+  enforced by `PermissionGuard`; admins bypass. (Reuses the master-data lab-panel
+  permission keys — no radiology-specific keys exist.)
+
+  **"Second API" of the Business Admin edit → sync flow** (the frontend auto-calls
+  it after every Master Data panel edit/delete, so no manual "Import Master Data"
+  is needed). The panel twin of
+  `POST /master-data/:id/radiology-tests/:id/sync-to-branches`, and mirrors the lab
+  `POST /master-data/:id/lab-panels/:id/sync-to-branches`. No request body — the
+  tenant comes from the JWT and the panel from the path.
+
+  For every branch that already holds a copy of this Tenant Master Data panel
+  (branches that never imported are skipped):
+    1. Branch Master Data — FULLY overwrites the branch copy's scalars (a panel is
+       business-owned: name, code, classification, applicability, pricing, TAT,
+       instructions, flags, active) and REBUILDS its membership, remapping each
+       member tenant test onto the branch's own Branch Master Data test copy
+       (members with no branch copy are dropped).
+    2. Radiology Panel List — refreshes the branch's operational
+       `BranchRadiologyPanel` copies (every list, user duplicates excluded): scalars
+       re-snapshotted + member joins rebuilt against the branch's `BranchRadiologyTest`
+       copies, a branch-customised list price kept, and `isActive` followed only
+       when it actually changed in Master Data.
+  A soft-deleted source removes the branch copy and its list copies instead.
+
+  Response `data`: { branchesUpdated, branchesDeleted, listCopiesUpdated,
+  listRefreshFailures } — each branch runs in its own transaction, so a single
+  branch's list-refresh failure is counted (`listRefreshFailures`) rather than
+  rolling back the others. 404 `RADIOLOGY_PANEL_NOT_FOUND`.
+}

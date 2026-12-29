@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { DataSource, Prisma, RadiologyTest } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
@@ -60,6 +60,63 @@ const TEMPLATE_NULLED_REFS = {
 } as const;
 
 /**
+ * The `RadiologyTest` scalar columns a BRANCH may customise on its own Branch
+ * Master Data copy — pricing overrides, TAT/schedule, report template, workflow,
+ * and the CMS/outsource/bill-only flags. The master-data propagation
+ * (`propagateTestToAllBranches`) PRESERVES these (keeps the branch's value) so a
+ * Business Admin edit never clobbers a branch customisation; everything NOT
+ * listed here is business-owned and always wins. `isActive` is intentionally
+ * business-owned (not listed) — Business Admin controls activation. Mirrors
+ * lab's `BRANCH_EDITABLE_TEST_KEYS`, intersected with the flat radiology columns
+ * (RadiologyTest has no pdf/image settings, processing/approval/reporting
+ * windows, or mandatory refs). Shared with `BranchRadiologyTestService`, which
+ * preserves the same keys when refreshing the operational Radiology Test List.
+ */
+export const BRANCH_EDITABLE_RADIOLOGY_TEST_KEYS = [
+  // (a) Branch Details
+  'reportTemplateId',
+  'approvalWorkflow',
+  // (b) Pricing
+  'priceMaximum',
+  'priceMinimum',
+  'priceOriginal',
+  'emergencyPrice',
+  'discountCapPct',
+  'isAllowPriceOverride',
+  'isAllowDiscounts',
+  // (c) TAT
+  'tatMinValue',
+  'tatMinUnit',
+  'tatMaxValue',
+  'tatMaxUnit',
+  // (d) Branch Schedule
+  'scheduleDays',
+  'scheduleFrom',
+  'scheduleTo',
+  // (e) Flags
+  'isEnableCms',
+  'isBillOnlyTest',
+  'isOutsource',
+] as const;
+
+/**
+ * Refreshes a branch's Radiology Test List rows (`BranchRadiologyTest`) from a
+ * Branch Master Data radiology test that a Business Admin edit just propagated
+ * into. Registered by `BranchRadiologyTestService` (which owns the list snapshot
+ * logic and already depends on this service — a direct injection here would be
+ * circular). Mirrors lab's `BranchListRefresher`.
+ */
+export type BranchRadiologyListRefresher = (params: {
+  tenantId: string;
+  branchId: string;
+  /** The Branch Master Data test (already updated) whose list copies to refresh. */
+  branchTestId: string;
+  /** The Branch Master Data test as it was BEFORE this propagation. */
+  prevCopy: RadiologyTest;
+  actorId: string | null;
+}) => Promise<number>;
+
+/**
  * Radiology-test configuration management. Tenant-scoped + branch-level; every
  * test lives inside a master data (`masterDataId`) whose tenant/branch it
  * inherits. The radiology model is FLAT (no samples/result-params/reference
@@ -70,10 +127,21 @@ const TEMPLATE_NULLED_REFS = {
  */
 @Injectable()
 export class RadiologyTestService {
+  private readonly logger = new Logger(RadiologyTestService.name);
+  private branchRadiologyListRefresher: BranchRadiologyListRefresher | null =
+    null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly masterDataService: MasterDataService,
   ) {}
+
+  /** Wire the Radiology Test List refresh step into the Tenant→Branch propagation. */
+  registerBranchRadiologyListRefresher(
+    refresher: BranchRadiologyListRefresher,
+  ): void {
+    this.branchRadiologyListRefresher = refresher;
+  }
 
   /**
    * Create a radiology test inside a master data. The master data is validated to
@@ -742,6 +810,226 @@ export class RadiologyTestService {
     return { testIdMap, created, updated, deleted };
   }
 
+  /**
+   * Sync one Tenant Master Data radiology test to every branch that already holds
+   * a copy of it — the server side of the Business Admin "edit → auto-sync" flow
+   * (mirrors `LabTestService.propagateTestToAllBranches`). For each branch that
+   * has imported (holds a Branch Master Data):
+   * - an updated source overwrites the branch copy's business-owned fields while
+   *   its branch-editable fields ({@link BRANCH_EDITABLE_RADIOLOGY_TEST_KEYS}) are
+   *   preserved (prices clamped), bumping its version history; then the branch's
+   *   operational Radiology Test List copies are refreshed via the registered
+   *   refresher;
+   * - a soft-deleted source (a Business Admin delete) soft-deletes the branch copy
+   *   and its list copies.
+   * Brand-new tests are NOT pushed — a branch pulls those in via "Import Master
+   * Data". Each branch runs in its OWN `withTenant` transaction, so one branch's
+   * failure doesn't roll back the others. Call this right AFTER the Tenant Master
+   * Data edit/delete has been saved.
+   * @param tenantId tenant scope
+   * @param masterDataId the Tenant Master Data the edited test belongs to
+   * @param tenantRadiologyTestId the edited/removed Tenant Master Data test id
+   * @param actorId person recorded on the branch copy's version bump (or null)
+   * @returns branch + list copy counts
+   * @throws RadiologyTestNotFoundException if the test isn't in that master data/tenant
+   */
+  async propagateTestToAllBranches(
+    tenantId: string,
+    masterDataId: string,
+    tenantRadiologyTestId: string,
+    actorId: string | null,
+  ): Promise<{
+    branchesUpdated: number;
+    branchesDeleted: number;
+    listCopiesUpdated: number;
+    listRefreshFailures: number;
+  }> {
+    // Look the source up INCLUDING soft-deleted so a Business Admin delete can
+    // cascade; scoped to the given (tenant-level) master data.
+    const source = await this.prisma.radiologyTest.findFirst({
+      where: { id: tenantRadiologyTestId, masterDataId, tenantId },
+    });
+    if (!source) {
+      throw new RadiologyTestNotFoundException(tenantRadiologyTestId);
+    }
+    const isDeleted = source.deletedAt !== null;
+    const branches = await this.prisma.branch.findMany({
+      where: { tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    let branchesUpdated = 0;
+    let branchesDeleted = 0;
+    let listCopiesUpdated = 0;
+    let listRefreshFailures = 0;
+    for (const { id: branchId } of branches) {
+      const branchMd = await this.masterDataService.findBranchMasterData(
+        tenantId,
+        branchId,
+      );
+      if (!branchMd) continue; // branch never imported — nothing to sync
+      const outcome = await this.prisma.withTenant(tenantId, (tx) =>
+        this.propagateTestIntoBranch(tx, {
+          tenantId,
+          branchId,
+          branchMasterDataId: branchMd.id,
+          source,
+          isDeleted,
+          actorId,
+        }),
+      );
+      if (outcome.result === 'updated') {
+        branchesUpdated += 1;
+        // Carry the edit on into the branch's Radiology Test List rows (every
+        // list, user duplicates excluded). Runs after the branch's Master Data tx
+        // commits and is isolated per branch.
+        if (this.branchRadiologyListRefresher) {
+          try {
+            listCopiesUpdated += await this.branchRadiologyListRefresher({
+              tenantId,
+              branchId,
+              branchTestId: outcome.copyId,
+              prevCopy: outcome.prevCopy,
+              actorId,
+            });
+          } catch (e) {
+            listRefreshFailures += 1;
+            this.logger.error(
+              `Radiology Test List refresh failed for branch ${branchId}, test ${outcome.copyId}: ${(e as Error).message}`,
+            );
+          }
+        }
+      } else if (outcome.result === 'deleted') branchesDeleted += 1;
+    }
+    return {
+      branchesUpdated,
+      branchesDeleted,
+      listCopiesUpdated,
+      listRefreshFailures,
+    };
+  }
+
+  /**
+   * Apply one Tenant→Branch radiology-test propagation inside the caller's
+   * transaction: find the branch copy (source link, then test code), then either
+   * overwrite its business-owned fields (branch-editable preserved; prices
+   * clamped) — bumping its version history — or soft-delete it (and its
+   * operational list copies) when the source is gone. Returns which happened
+   * (`'skipped'` when the branch holds no copy). The radiology model is FLAT, so
+   * there are no child rows to rebuild.
+   */
+  private async propagateTestIntoBranch(
+    tx: Prisma.TransactionClient,
+    params: {
+      tenantId: string;
+      branchId: string;
+      branchMasterDataId: string;
+      source: RadiologyTest;
+      isDeleted: boolean;
+      actorId: string | null;
+    },
+  ): Promise<
+    | { result: 'skipped' }
+    | { result: 'deleted' }
+    | { result: 'updated'; copyId: string; prevCopy: RadiologyTest }
+  > {
+    const {
+      tenantId,
+      branchId,
+      branchMasterDataId,
+      source,
+      isDeleted,
+      actorId,
+    } = params;
+    const copy =
+      (await tx.radiologyTest.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          sourceMasterRadiologyTestId: source.id,
+          deletedAt: null,
+        },
+      })) ??
+      (await tx.radiologyTest.findFirst({
+        where: {
+          masterDataId: branchMasterDataId,
+          tenantId,
+          testCode: source.testCode,
+          deletedAt: null,
+        },
+      }));
+    if (!copy) {
+      return { result: 'skipped' };
+    }
+
+    if (isDeleted) {
+      const now = new Date();
+      await tx.radiologyTest.update({
+        where: { id: copy.id },
+        data: { deletedAt: now },
+      });
+      await this.cascadeDeleteBranchRadiologyTestCopies(
+        tx,
+        tenantId,
+        branchId,
+        copy.id,
+        now,
+      );
+      return { result: 'deleted' };
+    }
+
+    // Business-owned fields win; branch-editable preserved. Close the open
+    // version entry and open a new one, mirroring the Import path.
+    const history = this.readVersionHistory(copy.versionHistory);
+    const today = new Date().toISOString().slice(0, 10);
+    const open = history.find((e) => e.effectiveTo === null);
+    if (open) open.effectiveTo = this.previousDay(today);
+    const nextVersion =
+      history.reduce((max, e) => Math.max(max, e.version), 0) + 1;
+    history.push({
+      version: nextVersion,
+      effectiveFrom: today,
+      effectiveTo: null,
+      modifiedBy: actorId,
+      approvedBy: null,
+    });
+    const syncData = this.buildBranchSyncData(source, false);
+    this.clampBranchPrices(syncData, copy, false);
+    await tx.radiologyTest.update({
+      where: { id: copy.id },
+      data: {
+        ...syncData,
+        sourceMasterRadiologyTestId: source.id,
+        versionHistory: history as unknown as Prisma.InputJsonValue,
+      },
+    });
+    return { result: 'updated', copyId: copy.id, prevCopy: copy };
+  }
+
+  /**
+   * Soft-delete the branch's operational `BranchRadiologyTest` copies (Radiology
+   * Test List) whose `sourceRadiologyTestId` points at a Branch Master Data test
+   * that was just soft-deleted (its tenant source is gone). Removes the whole
+   * variant group from every list (user duplicates included) — the group's source
+   * is gone. Runs inside the caller's tx.
+   */
+  private async cascadeDeleteBranchRadiologyTestCopies(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string,
+    branchTestId: string,
+    now: Date,
+  ): Promise<void> {
+    await tx.branchRadiologyTest.updateMany({
+      where: {
+        tenantId,
+        branchId,
+        deletedAt: null,
+        sourceRadiologyTestId: branchTestId,
+      },
+      data: { deletedAt: now },
+    });
+  }
+
   // ── SITE_ADMIN templates ──────────────────────────────────────────────────
 
   /**
@@ -1309,6 +1597,54 @@ export class RadiologyTestService {
       delete copy[key];
     }
     return copy;
+  }
+
+  /**
+   * Build the scalar UPDATE payload for syncing a Tenant Master Data radiology
+   * test onto an existing Branch Master Data copy. Starts from `stripMeta` (all
+   * scalars, identity/scope dropped) and — unless `overrideBranchEditable` — also
+   * drops the {@link BRANCH_EDITABLE_RADIOLOGY_TEST_KEYS} so the branch's own
+   * pricing/TAT/schedule/template/flag customisations survive the sync.
+   * Business-owned fields always win. The caller still sets
+   * `sourceMasterRadiologyTestId` / `versionHistory`.
+   * @param src the tenant (source) radiology test row
+   * @param overrideBranchEditable when true, branch-editable columns are also overwritten
+   */
+  private buildBranchSyncData(
+    src: RadiologyTest,
+    overrideBranchEditable: boolean,
+  ): Record<string, unknown> {
+    const data = this.stripMeta(src);
+    if (!overrideBranchEditable) {
+      for (const key of BRANCH_EDITABLE_RADIOLOGY_TEST_KEYS) {
+        delete data[key];
+      }
+    }
+    return data;
+  }
+
+  /**
+   * Reconcile prices on a branch-editable-preserving sync. `priceMsrp` is
+   * business-owned (synced) but `priceMaximum`/`priceMinimum` are branch-editable
+   * (preserved), so a Business Admin lowering the MSRP below a branch's kept
+   * maximum would break the DB CHECKs (`price_minimum <= price_maximum <=
+   * price_msrp`). Clamp the kept max/min down onto the new MSRP so the sync never
+   * fails on a lowered ceiling. No-op when the branch prices are overwritten
+   * anyway. Mutates `data` in place.
+   */
+  private clampBranchPrices(
+    data: Record<string, unknown>,
+    copy: RadiologyTest,
+    overrideBranchEditable: boolean,
+  ): void {
+    if (overrideBranchEditable) return;
+    const msrp = (data.priceMsrp as number | undefined) ?? copy.priceMsrp;
+    if (copy.priceMaximum > msrp) {
+      data.priceMaximum = msrp;
+      if (copy.priceMinimum > msrp) {
+        data.priceMinimum = msrp;
+      }
+    }
   }
 
   /** Build the seed v1 version entry for a freshly-created test. */

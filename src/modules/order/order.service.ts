@@ -202,6 +202,7 @@ import {
 import {
   splitPaymentsBySection,
   SplitItemInput,
+  SplitPaymentMoney,
   distributeCappedByWeight,
 } from './utils/suborder-split';
 import {
@@ -405,6 +406,7 @@ import {
   OrderReferralSettlementLockedException,
   NotACombinedOrderException,
   CombinedPaymentInvalidException,
+  CrossSectionEditNotAllowedException,
   SubOrderNotInParentException,
   SubOrderOverpaymentException,
 } from './exceptions/order.exceptions';
@@ -2139,6 +2141,1673 @@ export class OrderService {
     // Parent billing = aggregate of its two children.
     await recomputeParentAggregateInTx(tx, tenantId, parent.id);
     return parent.id;
+  }
+
+  /**
+   * The service section a single order item belongs to: RADIOLOGY for a radiology
+   * test/panel line, DIAGNOSTICS for everything else (lab test/panel or a
+   * free-text `direct` line). Mirrors the `itemSection` used in {@link create}.
+   */
+  private itemSectionOf(i: {
+    branchRadiologyTestId?: string | null;
+    branchRadiologyPanelId?: string | null;
+  }): OrderSection {
+    return i.branchRadiologyTestId || i.branchRadiologyPanelId
+      ? OrderSection.RADIOLOGY
+      : OrderSection.DIAGNOSTICS;
+  }
+
+  /** The ids of an order's whole combined family (parent + every child), or just
+   *  the order itself when it is a standalone order. */
+  private async crossSectionFamilyIds(
+    tenantId: string,
+    parentId: string,
+    id: string,
+  ): Promise<string[]> {
+    const children = await this.prisma.order.findMany({
+      where: { parentOrderId: parentId, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    return [...new Set([parentId, id, ...children.map((c) => c.id)])];
+  }
+
+  /**
+   * Decide whether an update is a **cross-section** edit — one that adds tests of
+   * the OTHER service section to the edited order (a diagnostic test onto a
+   * radiology order, or vice-versa) — and, if so, return the plan to re-partition
+   * the order across its diagnostic + radiology sub-orders. Returns `null` for an
+   * ordinary single-section edit (the overwhelmingly common case), which then
+   * flows through the normal {@link update} path unchanged.
+   *
+   * A cross-section edit is only safe while the order is **unbilled** — no payment
+   * collected, no refund, and no order-level discount — because the bill is
+   * rebuilt from each sub-order's items (the edit form only ever loaded one
+   * section, so its submitted totals can't be trusted for the whole order).
+   * Otherwise it throws {@link CrossSectionEditNotAllowedException}.
+   *
+   * @param id the order being edited
+   * @param tenantId tenant scope
+   * @param dto the update payload (its `items` drive the decision)
+   * @returns the normalization plan, or `null` when this is not a cross-section edit
+   * @throws CrossSectionEditNotAllowedException when the order is already billed
+   */
+  private async planCrossSectionEdit(
+    id: string,
+    tenantId: string,
+    current: OrderWithRelations,
+    dto: UpdateOrderDto,
+  ): Promise<{
+    branchId: string | null;
+    orderKind: OrderKind;
+    parentOrderId: string | null;
+    ownSection: OrderSection;
+  } | null> {
+    const incoming = dto.items;
+    if (incoming === undefined || incoming.length === 0) {
+      return null;
+    }
+    const incomingSections = new Set(
+      incoming.map((i) => this.itemSectionOf(i)),
+    );
+    const spansBoth =
+      incomingSections.has(OrderSection.DIAGNOSTICS) &&
+      incomingSections.has(OrderSection.RADIOLOGY);
+
+    // Everything the decision needs is already on the loaded `current` order —
+    // keep this path query-free so an ordinary single-section edit (the common
+    // case) returns null without touching the database.
+    const orderKind = current.orderKind;
+    // The section this order already represents: a CHILD's own `section`; else the
+    // single section of its current items (a standalone that already mixes both,
+    // or has none, defaults to DIAGNOSTICS — it becomes the diagnostic sub-order).
+    const storedSections = new Set(
+      (current.items ?? []).map((i) => this.itemSectionOf(i)),
+    );
+    const ownSection: OrderSection =
+      orderKind === OrderKind.CHILD && current.section
+        ? current.section
+        : storedSections.size === 1
+          ? [...storedSections][0]!
+          : OrderSection.DIAGNOSTICS;
+
+    // Cross-section when the incoming items would place the OTHER section onto the
+    // edited order: a CHILD gaining a line outside its own section, or a standalone
+    // order whose lines now span both sections.
+    const isCrossSection =
+      orderKind === OrderKind.CHILD
+        ? [...incomingSections].some((s) => s !== ownSection)
+        : spansBoth;
+    if (!isCrossSection) {
+      return null;
+    }
+
+    // Guard: re-partitioning is only safe on an unbilled order (the "drafts &
+    // unpaid only" scope). Any collected payment / refund / order-level discount
+    // on the order (or its combined family) would have to be re-split from the
+    // edit form's partial view, which it cannot do — block with a clear message.
+    // A standalone order's own ledger is already loaded; a combined family needs
+    // its children's ledgers summed (one aggregate, cross-section path only).
+    let paidSum: number;
+    let refundSum: number;
+    let storedDiscount: number;
+    if (orderKind === OrderKind.STANDALONE) {
+      const rows = current.payments ?? [];
+      paidSum = roundToTwoDecimalPlaces(
+        rows.reduce((s, p) => s + toNum(p.paidAmount), 0),
+      );
+      refundSum = roundToTwoDecimalPlaces(
+        rows.reduce((s, p) => s + toNum(p.refundAmount), 0),
+      );
+      storedDiscount = roundToTwoDecimalPlaces(
+        rows.reduce((s, p) => s + toNum(p.orderDiscount), 0),
+      );
+    } else {
+      const parentId =
+        orderKind === OrderKind.PARENT ? id : (current.parentOrderId ?? id);
+      const familyIds = await this.crossSectionFamilyIds(
+        tenantId,
+        parentId,
+        id,
+      );
+      const ledger = await this.prisma.paymentDetails.aggregate({
+        where: { orderId: { in: familyIds }, tenantId, deletedAt: null },
+        _sum: { paidAmount: true, refundAmount: true, orderDiscount: true },
+      });
+      paidSum = roundToTwoDecimalPlaces(toNum(ledger._sum.paidAmount));
+      refundSum = roundToTwoDecimalPlaces(toNum(ledger._sum.refundAmount));
+      storedDiscount = roundToTwoDecimalPlaces(
+        toNum(ledger._sum.orderDiscount),
+      );
+    }
+    const incomingDiscount = roundToTwoDecimalPlaces(
+      (dto.payments ?? []).reduce((s, p) => s + (p.orderDiscount ?? 0), 0),
+    );
+    if (paidSum > 0) {
+      throw new CrossSectionEditNotAllowedException(
+        'a payment has already been collected on it',
+      );
+    }
+    if (refundSum > 0) {
+      throw new CrossSectionEditNotAllowedException(
+        'it already carries a refund',
+      );
+    }
+    if (storedDiscount > 0 || incomingDiscount > 0) {
+      throw new CrossSectionEditNotAllowedException(
+        'it carries an order-level discount',
+      );
+    }
+
+    return {
+      branchId: current.branchId,
+      orderKind,
+      parentOrderId: current.parentOrderId,
+      ownSection,
+    };
+  }
+
+  /**
+   * Create an empty CHILD sub-order (no items) for `section` under `parentId`,
+   * inheriting the parent's identity fields. A diagnostic child also claims a
+   * `DIG-…` bill id. Returns the new child's id. Used both to fill a missing
+   * sibling in an existing combined order and as the other-section child when
+   * converting a standalone order (see {@link convertStandaloneToCombinedInTx}).
+   */
+  private async createEmptyChildInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string | null,
+    personId: string | null,
+    parentId: string,
+    parentCode: string,
+    section: OrderSection,
+  ): Promise<string> {
+    const parent = await tx.order.findUniqueOrThrow({
+      where: { id: parentId },
+      select: {
+        patientId: true,
+        status: true,
+        orderDate: true,
+        orderDateType: true,
+        orderType: true,
+        billingType: true,
+        isUrgentBill: true,
+        isBillGenerated: true,
+        orderNotes: true,
+        orderTime: true,
+        billingDetails: true,
+        referredByDoctorId: true,
+        referralPanelId: true,
+        b2bClient: true,
+        internalReferralId: true,
+        externalReferralId: true,
+        branchLabTestListId: true,
+        branchLabPanelListId: true,
+        branchRadiologyTestListId: true,
+        branchRadiologyPanelListId: true,
+        createdBy: true,
+      },
+    });
+    const isDiag = section === OrderSection.DIAGNOSTICS;
+    let billId: string | null = null;
+    if (isDiag) {
+      const t = await tx.tenant.update({
+        where: { id: tenantId },
+        data: { diagnosticBillCounter: { increment: 1 } },
+        select: { diagnosticBillCounter: true },
+      });
+      billId = `DIG-${String(t.diagnosticBillCounter).padStart(3, '0')}`;
+    }
+    const child = await tx.order.create({
+      data: {
+        tenantId,
+        branchId,
+        patientId: parent.patientId,
+        orderKind: OrderKind.CHILD,
+        parentOrderId: parentId,
+        section,
+        orderCode: `${parentCode}-${isDiag ? 'D' : 'R'}`,
+        billId,
+        status: parent.status,
+        orderDate: parent.orderDate,
+        orderDateType: parent.orderDateType,
+        orderType: parent.orderType,
+        billingType: parent.billingType,
+        isUrgentBill: parent.isUrgentBill,
+        isBillGenerated: parent.isBillGenerated,
+        orderNotes: parent.orderNotes,
+        orderTime: parent.orderTime,
+        billingDetails:
+          (parent.billingDetails as Prisma.InputJsonValue) ?? Prisma.JsonNull,
+        referredByDoctorId: parent.referredByDoctorId,
+        referralPanelId: parent.referralPanelId,
+        b2bClient: parent.b2bClient,
+        internalReferralId: parent.internalReferralId,
+        externalReferralId: parent.externalReferralId,
+        branchLabTestListId: parent.branchLabTestListId,
+        branchLabPanelListId: parent.branchLabPanelListId,
+        branchRadiologyTestListId: parent.branchRadiologyTestListId,
+        branchRadiologyPanelListId: parent.branchRadiologyPanelListId,
+        createdBy: parent.createdBy ?? personId,
+        updatedBy: personId,
+        paymentStatus: PaymentStatus.NOT_PAID,
+      },
+    });
+    if (branchId) {
+      const barcodeValue = await this.barcodeService.allocateOrderNumberInTx(
+        tx,
+        tenantId,
+        branchId,
+      );
+      const barcodeImageUrl = await this.barcodeService.generateAndUpload(
+        barcodeValue,
+        tenantId,
+      );
+      await tx.order.update({
+        where: { id: child.id },
+        data: { orderIdBarcode: barcodeValue, orderIdQrCode: barcodeImageUrl },
+      });
+    }
+    return child.id;
+  }
+
+  /**
+   * Convert a standalone order into a combined (parent + two children) order in
+   * place: the existing order is **kept as the child of its own section** (so its
+   * items, section row, barcode and any generated samples/studies stay put — no
+   * data is moved), a fresh PARENT is minted above it inheriting its order code +
+   * external order id, and an empty child is created for the other section. Only
+   * ever called for an unbilled order (see {@link planCrossSectionEdit}).
+   *
+   * @returns the parent id and each section's child id (the own-section child is
+   *   the original order `id`)
+   */
+  private async convertStandaloneToCombinedInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string | null,
+    personId: string | null,
+    id: string,
+    ownSection: OrderSection,
+  ): Promise<{
+    parentId: string;
+    childIdBySection: Map<OrderSection, string>;
+  }> {
+    const o = await tx.order.findUniqueOrThrow({
+      where: { id },
+      select: {
+        orderCode: true,
+        externalOrderId: true,
+        patientId: true,
+        status: true,
+        orderDate: true,
+        orderDateType: true,
+        orderType: true,
+        billingType: true,
+        isUrgentBill: true,
+        isEmergencyPricing: true,
+        isBillGenerated: true,
+        isPregnant: true,
+        orderNotes: true,
+        orderTime: true,
+        billingDetails: true,
+        quotationStatus: true,
+        quotationValidTill: true,
+        sourceQuotationId: true,
+        referredByDoctorId: true,
+        referralPanelId: true,
+        b2bClient: true,
+        internalReferralId: true,
+        externalReferralId: true,
+        ptCategoryId: true,
+        branchLabTestListId: true,
+        branchLabPanelListId: true,
+        branchRadiologyTestListId: true,
+        branchRadiologyPanelListId: true,
+        createdBy: true,
+      },
+    });
+    const ownIsDiag = ownSection === OrderSection.DIAGNOSTICS;
+    const parentCode = o.orderCode;
+
+    // 1. Free the order's code + external id first so the PARENT can inherit them
+    //    (both are unique), and demote it to the child of its own section.
+    await tx.order.update({
+      where: { id },
+      data: {
+        orderKind: OrderKind.CHILD,
+        section: ownSection,
+        orderCode: `${parentCode}-${ownIsDiag ? 'D' : 'R'}`,
+        externalOrderId: null,
+        // A radiology own-section child carries no DIG bill id; a diagnostic one
+        // keeps whatever it already had.
+        ...(ownIsDiag ? {} : { billId: null }),
+      },
+    });
+
+    // 2. Mint the PARENT — identity + inherited code/external id, no items/ledger.
+    const parent = await tx.order.create({
+      data: {
+        tenantId,
+        branchId,
+        patientId: o.patientId,
+        orderKind: OrderKind.PARENT,
+        orderCode: parentCode,
+        externalOrderId: o.externalOrderId,
+        billId: null,
+        status: o.status,
+        orderDate: o.orderDate,
+        orderDateType: o.orderDateType,
+        orderType: o.orderType,
+        billingType: o.billingType,
+        isUrgentBill: o.isUrgentBill,
+        isEmergencyPricing: o.isEmergencyPricing,
+        isBillGenerated: o.isBillGenerated,
+        isPregnant: o.isPregnant,
+        orderNotes: o.orderNotes,
+        orderTime: o.orderTime,
+        billingDetails:
+          (o.billingDetails as Prisma.InputJsonValue) ?? Prisma.JsonNull,
+        quotationStatus: o.quotationStatus,
+        quotationValidTill: o.quotationValidTill,
+        sourceQuotationId: o.sourceQuotationId,
+        referredByDoctorId: o.referredByDoctorId,
+        referralPanelId: o.referralPanelId,
+        b2bClient: o.b2bClient,
+        internalReferralId: o.internalReferralId,
+        externalReferralId: o.externalReferralId,
+        ptCategoryId: o.ptCategoryId,
+        branchLabTestListId: o.branchLabTestListId,
+        branchLabPanelListId: o.branchLabPanelListId,
+        branchRadiologyTestListId: o.branchRadiologyTestListId,
+        branchRadiologyPanelListId: o.branchRadiologyPanelListId,
+        createdBy: o.createdBy ?? personId,
+        updatedBy: personId,
+        paymentStatus: PaymentStatus.NOT_PAID,
+      },
+    });
+
+    // 3. Re-parent the original order under the new parent.
+    await tx.order.update({
+      where: { id },
+      data: { parentOrderId: parent.id },
+    });
+
+    // 4. Create the empty other-section child (its items are routed in by the
+    //    caller).
+    const otherSection = ownIsDiag
+      ? OrderSection.RADIOLOGY
+      : OrderSection.DIAGNOSTICS;
+    const otherChildId = await this.createEmptyChildInTx(
+      tx,
+      tenantId,
+      branchId,
+      personId,
+      parent.id,
+      parentCode,
+      otherSection,
+    );
+
+    const childIdBySection = new Map<OrderSection, string>();
+    childIdBySection.set(ownSection, id);
+    childIdBySection.set(otherSection, otherChildId);
+    return { parentId: parent.id, childIdBySection };
+  }
+
+  /**
+   * Resolve the combined family for a cross-section edit: the parent id and a
+   * section → child-order-id map, creating the structure as needed (a missing
+   * sibling for an already-combined order, or the full parent + sibling when
+   * converting a standalone order). The edited order is always mapped to its own
+   * section.
+   */
+  private async ensureCombinedFamilyInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string | null,
+    personId: string | null,
+    id: string,
+    plan: {
+      orderKind: OrderKind;
+      parentOrderId: string | null;
+      ownSection: OrderSection;
+    },
+  ): Promise<{
+    parentId: string;
+    childIdBySection: Map<OrderSection, string>;
+  }> {
+    const bothSections = [OrderSection.DIAGNOSTICS, OrderSection.RADIOLOGY];
+
+    if (plan.orderKind === OrderKind.STANDALONE) {
+      return this.convertStandaloneToCombinedInTx(
+        tx,
+        tenantId,
+        branchId,
+        personId,
+        id,
+        plan.ownSection,
+      );
+    }
+
+    // Already combined (editing a CHILD, or — defensively — a PARENT).
+    const parentId =
+      plan.orderKind === OrderKind.PARENT ? id : (plan.parentOrderId ?? id);
+    const parent = await tx.order.findUniqueOrThrow({
+      where: { id: parentId },
+      select: { orderCode: true },
+    });
+    const children = await tx.order.findMany({
+      where: { parentOrderId: parentId, tenantId, deletedAt: null },
+      select: { id: true, section: true },
+    });
+    const childIdBySection = new Map<OrderSection, string>();
+    for (const c of children) {
+      if (c.section) childIdBySection.set(c.section, c.id);
+    }
+    // The edited CHILD owns its own section regardless of what the scan returned.
+    if (plan.orderKind === OrderKind.CHILD) {
+      childIdBySection.set(plan.ownSection, id);
+    }
+    for (const section of bothSections) {
+      if (!childIdBySection.has(section)) {
+        childIdBySection.set(
+          section,
+          await this.createEmptyChildInTx(
+            tx,
+            tenantId,
+            branchId,
+            personId,
+            parentId,
+            parent.orderCode,
+            section,
+          ),
+        );
+      }
+    }
+    return { parentId, childIdBySection };
+  }
+
+  /**
+   * Rebuild an unbilled sub-order's payment snapshot from its own items: one
+   * PAYMENT row carrying the section's gross / net (no order discount, nothing
+   * paid). Replaces any existing PAYMENT rows (safe only because the order is
+   * unbilled — see {@link planCrossSectionEdit}). The authoritative
+   * {@link computeBillingTotals} reads the net off this snapshot, so each
+   * sub-order's Billings amount reflects just its own section.
+   */
+  private async rebuildUnbilledLedgerFromItemsInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string | null,
+    orderId: string,
+    personId: string | null,
+  ): Promise<void> {
+    const items = await tx.orderItem.findMany({
+      where: { orderId, tenantId, deletedAt: null },
+      select: { unitPrice: true, discount: true },
+    });
+    const gross = roundToTwoDecimalPlaces(
+      items.reduce((s, i) => s + toNum(i.unitPrice), 0),
+    );
+    const lineDiscount = roundToTwoDecimalPlaces(
+      items.reduce((s, i) => s + toNum(i.discount), 0),
+    );
+    const net = roundToTwoDecimalPlaces(gross - lineDiscount);
+    await tx.paymentDetails.updateMany({
+      where: {
+        orderId,
+        tenantId,
+        deletedAt: null,
+        entryType: PaymentEntryType.PAYMENT,
+      },
+      data: { deletedAt: new Date() },
+    });
+    await tx.paymentDetails.create({
+      data: {
+        tenantId,
+        branchId,
+        orderId,
+        entryType: PaymentEntryType.PAYMENT,
+        totalAmount: gross,
+        orderDiscount: 0,
+        orderDiscountMode: null,
+        orderDiscountValue: null,
+        netDiscount: 0,
+        visitingCharges: 0,
+        netAmount: net,
+        payableAmount: net,
+        tdsDeduction: 0,
+        paidAmount: 0,
+        remainingBalance: net,
+        deductFromWallet: 0,
+        deductFromPoints: 0,
+        paymentMode: PaymentMode.CASH,
+        collectedBy: personId,
+      },
+    });
+    await tx.order.update({
+      where: { id: orderId },
+      data: { paymentStatus: derivePaymentStatus(net, 0) },
+    });
+  }
+
+  /**
+   * Apply a cross-section edit (see {@link planCrossSectionEdit}): route every
+   * incoming line to its section's sub-order — own-section lines stay on the
+   * edited order, other-section lines move to the sibling sub-order (created /
+   * converted as needed) — then rebuild each sub-order's unbilled ledger from its
+   * own items and re-aggregate the parent. The result is the combined
+   * (parent + diagnostic + radiology) structure with each section's tests, and
+   * its amount, under one main order — never a duplicate billing entry.
+   */
+  private async applyCrossSectionEditInTx(
+    id: string,
+    tenantId: string,
+    personId: string | null,
+    dto: UpdateOrderDto,
+    current: OrderWithRelations,
+    plan: {
+      branchId: string | null;
+      orderKind: OrderKind;
+      parentOrderId: string | null;
+      ownSection: OrderSection;
+    },
+    auditActor?: OrderAuditActorInput,
+  ): Promise<OrderWithRelations> {
+    const branchId = plan.branchId;
+    const incoming = dto.items ?? [];
+    const effectiveStatus = dto.status ?? current.status;
+    const isFinalized =
+      effectiveStatus === OrderStatus.ORDER ||
+      effectiveStatus === OrderStatus.APPOINTMENT;
+    const { timezone } = await this.tenantService.getLocale(tenantId);
+
+    await this.prisma.withTenant(tenantId, async (tx) => {
+      const auditBefore = this.orderAuditTrail
+        ? await this.lockedAuditSnapshot(tx, tenantId, id)
+        : null;
+
+      // 1. Resolve/establish the combined family + each section's child order.
+      const { parentId, childIdBySection } =
+        await this.ensureCombinedFamilyInTx(
+          tx,
+          tenantId,
+          branchId,
+          personId,
+          id,
+          plan,
+        );
+      const childId = (s: OrderSection): string => {
+        const cid = childIdBySection.get(s);
+        if (!cid) {
+          throw new Error(`cross-section edit: no sub-order for ${s}`);
+        }
+        return cid;
+      };
+
+      // 2. Price every incoming line from the live lists (unbilled → no frozen
+      //    prices) and snapshot the catalogue metadata.
+      const prices = await this.loadItemUnitPrices(
+        tenantId,
+        branchId,
+        incoming,
+        current.isEmergencyPricing ?? false,
+      );
+      const snapshots = await this.loadCatalogSnapshots(
+        tenantId,
+        branchId,
+        incoming,
+      );
+      const catalogKeyOf = (i: OrderItemDto): string =>
+        i.branchLabTestId ??
+        i.branchLabPanelId ??
+        i.branchRadiologyTestId ??
+        i.branchRadiologyPanelId ??
+        '';
+      const unitPriceOf = (i: OrderItemDto): number =>
+        i.direct ? (i.unitPrice ?? 0) : (prices.get(catalogKeyOf(i)) ?? 0);
+
+      // Items currently on the edited order — anything the patch drops is removed.
+      const originalOnEdited = (
+        await tx.orderItem.findMany({
+          where: { orderId: id, tenantId, deletedAt: null },
+          select: { id: true },
+        })
+      ).map((r) => r.id);
+      const incomingIds = new Set(
+        incoming.map((i) => (i as { id?: string }).id).filter(Boolean),
+      );
+
+      // 3. Route each incoming line to its section's sub-order. Lines carrying a
+      //    stable id are updated in place and (re)assigned to that sub-order; new
+      //    lines are created there.
+      const addedDiagnostic: string[] = [];
+      const addedRadiology: string[] = [];
+      for (const i of incoming) {
+        const section = this.itemSectionOf(i);
+        const target = childId(section);
+        const existingId = (i as { id?: string }).id;
+        if (existingId && originalOnEdited.includes(existingId)) {
+          await tx.orderItem.update({
+            where: { id: existingId },
+            data: {
+              orderId: target,
+              unitPrice: unitPriceOf(i),
+              catalogSnapshot: this.snapshotJson(
+                snapshots.get(catalogKeyOf(i)),
+              ),
+              discount: i.discount ?? 0,
+              discountMode: i.discountMode ?? null,
+              discountValue: i.discountValue ?? null,
+              outsourceCenterId: i.outsourceCenterId ?? null,
+            },
+          });
+        } else {
+          const created = await tx.orderItem.create({
+            select: { id: true },
+            data: {
+              tenantId,
+              branchId,
+              orderId: target,
+              branchLabTestId: i.branchLabTestId ?? null,
+              branchLabPanelId: i.branchLabPanelId ?? null,
+              branchRadiologyTestId: i.branchRadiologyTestId ?? null,
+              branchRadiologyPanelId: i.branchRadiologyPanelId ?? null,
+              direct: i.direct ?? null,
+              selectedMemberBranchLabTestIds: i.branchLabPanelId
+                ? (i.selectedMemberBranchLabTestIds ?? [])
+                : [],
+              unitPrice: unitPriceOf(i),
+              catalogSnapshot: this.snapshotJson(
+                snapshots.get(catalogKeyOf(i)),
+              ),
+              discount: i.discount ?? 0,
+              discountMode: i.discountMode ?? null,
+              discountValue: i.discountValue ?? null,
+              outsourceCenterId: i.outsourceCenterId ?? null,
+            },
+          });
+          (section === OrderSection.DIAGNOSTICS
+            ? addedDiagnostic
+            : addedRadiology
+          ).push(created.id);
+        }
+      }
+
+      // 4. Remove the lines the patch genuinely dropped (present on the edited
+      //    order before, absent now). Lines moved to the sibling keep their id and
+      //    stay in `incomingIds`, so they are never swept here; the sibling's own
+      //    pre-existing lines are never on the edited order, so they are untouched.
+      const toRemove = originalOnEdited.filter(
+        (itemId) => !incomingIds.has(itemId),
+      );
+      if (toRemove.length) {
+        await tx.orderItem.updateMany({
+          where: {
+            id: { in: toRemove },
+            orderId: id,
+            tenantId,
+            deletedAt: null,
+          },
+          data: { deletedAt: new Date() },
+        });
+      }
+
+      // 5. Section rows land on the matching sub-order.
+      if (dto.diagnostics) {
+        const dId = childId(OrderSection.DIAGNOSTICS);
+        const data = this.diagnosticsData(
+          dto.diagnostics,
+          tenantId,
+          branchId,
+          dId,
+        );
+        await tx.orderDiagnostics.upsert({
+          where: { orderId: dId },
+          create: data,
+          update: this.stripKeys(data),
+        });
+      }
+      if (dto.radiology) {
+        const rId = childId(OrderSection.RADIOLOGY);
+        const data = this.radiologyData(dto.radiology, tenantId, branchId, rId);
+        await tx.orderRadiology.upsert({
+          where: { orderId: rId },
+          create: data,
+          update: this.stripKeys(data),
+        });
+      }
+
+      // 6. Mirror the order-level fields the patch changed onto the whole family
+      //    (parent + both children all carry the same shared fields).
+      const familyIds = [parentId, ...childIdBySection.values()];
+      await tx.order.updateMany({
+        where: { id: { in: familyIds }, tenantId },
+        data: {
+          status: dto.status,
+          updatedBy: personId,
+          orderType: dto.orderType,
+          billingType: dto.billingType,
+          isUrgentBill: dto.isUrgentBill,
+          isBillGenerated: dto.isBillGenerated,
+          isPregnant: dto.isPregnant,
+          orderNotes: dto.orderNotes,
+          orderTime: dto.orderTime,
+          orderDate: dto.orderDate ? new Date(dto.orderDate) : undefined,
+          orderDateType: dto.orderDate
+            ? classifyOrderDate(dto.orderDate, timezone)
+            : undefined,
+          referredByDoctorId: dto.referredByDoctorId,
+          referralPanelId: dto.referralPanelId,
+          b2bClient: dto.b2bClient,
+          internalReferralId: dto.internalReferralId,
+          externalReferralId: dto.externalReferralId,
+          ptCategoryId: dto.ptCategoryId,
+        },
+      });
+
+      // 7. Rebuild each sub-order's unbilled ledger from its own items so the
+      //    Billings amount per section is its own, and the parent aggregates them.
+      for (const section of [
+        OrderSection.DIAGNOSTICS,
+        OrderSection.RADIOLOGY,
+      ]) {
+        await this.rebuildUnbilledLedgerFromItemsInTx(
+          tx,
+          tenantId,
+          branchId,
+          childId(section),
+          personId,
+        );
+      }
+
+      // 8. Accession samples (diagnostic child) / radiology studies (radiology
+      //    child) for a finalized order — idempotent, so re-running over the
+      //    reused child's existing items is a no-op and only the new lines spawn.
+      if (isFinalized) {
+        if (
+          addedDiagnostic.length ||
+          plan.ownSection === OrderSection.DIAGNOSTICS
+        ) {
+          await this.orderSamples.generateForOrderInTx(
+            tx,
+            tenantId,
+            branchId,
+            personId,
+            childId(OrderSection.DIAGNOSTICS),
+          );
+        }
+        await this.radiologyStudies?.generateStudiesForOrderInTx(
+          tx,
+          tenantId,
+          branchId,
+          personId,
+          childId(OrderSection.RADIOLOGY),
+        );
+      }
+
+      // 9. Recompute each sub-order's bill status + the parent aggregate.
+      for (const section of [
+        OrderSection.DIAGNOSTICS,
+        OrderSection.RADIOLOGY,
+      ]) {
+        await recomputeBillStatusInTx(tx, tenantId, childId(section));
+      }
+      await recomputeParentAggregateInTx(tx, tenantId, parentId);
+
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId, branchId },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_UPDATED',
+        });
+      }
+    });
+
+    return this.findById(id, tenantId);
+  }
+
+  /**
+   * Whole-combined-order edit (Create Order screen, `combinedEdit` flag): the form
+   * hydrated BOTH sub-orders of a combined (diagnostic + radiology) order and is
+   * saving the whole order back. Reconcile the whole family in one transaction:
+   *
+   *  1. diff `items` **per section** against each sub-order's own live items
+   *     (matched by stable `OrderItem.id` scoped to that sub-order) → route each
+   *     line to its section's sub-order, so a kept line is NEVER duplicated onto
+   *     its sibling (the bug the single-order path would hit here);
+   *  2. re-price added/kept lines (a billed order keeps its kept lines at the
+   *     price they were sold at) and re-split the billing per sub-order — collected
+   *     money stays on the sub-order that collected it; only newly-collected money
+   *     is appended (so removing a paid test leaves a refundable balance on that
+   *     section's bill, exactly like a single-order edit);
+   *  3. when a section is emptied AND carries no money, collapse the order back to
+   *     a STANDALONE single-section order; a section emptied while still holding
+   *     collected money is kept as a refund-pending sub-order (so its balance can
+   *     be refunded from Billings).
+   *
+   * Only reached for an order that is already combined (PARENT/CHILD) with the
+   * `combinedEdit` flag; the legacy single-section + cross-section paths are
+   * untouched. The finalize-time registration gates (Previous-Dues / Partial
+   * Billing / Discount / TDS) are enforced by the Create Order screen (as for the
+   * cross-section path); this method trusts the whole-order totals it loaded.
+   *
+   * @returns the surviving order fully composed — the parent (still combined) or
+   *   the promoted standalone order (after a collapse)
+   */
+  private async applyCombinedWholeOrderEditInTx(
+    id: string,
+    tenantId: string,
+    personId: string | null,
+    dto: UpdateOrderDto,
+    current: OrderWithRelations,
+    auditActor?: OrderAuditActorInput,
+  ): Promise<OrderWithRelations> {
+    const branchId = current.branchId;
+    const incoming = dto.items ?? [];
+    const effectiveStatus = dto.status ?? current.status;
+    const isFinalized =
+      effectiveStatus === OrderStatus.ORDER ||
+      effectiveStatus === OrderStatus.APPOINTMENT;
+    const effectiveBillGenerated =
+      dto.isBillGenerated ?? current.isBillGenerated ?? true;
+    const isActive =
+      effectiveStatus === OrderStatus.ORDER ||
+      (effectiveStatus === OrderStatus.APPOINTMENT &&
+        (!!current.checkedInAt || dto.checkIn === true));
+    const deferAppointmentPayment =
+      effectiveStatus === OrderStatus.APPOINTMENT &&
+      !isActive &&
+      effectiveBillGenerated;
+    // Kept catalogue lines on an already-placed order keep the price they were
+    // sold at (master-data edits/syncs must never alter a billed line); a
+    // draft / quote / not-yet-checked-in appointment still follows the live list.
+    const freezeKept = shouldFreezeKeptLines(
+      current.status === OrderStatus.ORDER ||
+        (current.status === OrderStatus.APPOINTMENT && !!current.checkedInAt),
+    );
+    const isEmergency = current.isEmergencyPricing ?? false;
+    const { timezone } = await this.tenantService.getLocale(tenantId);
+    const catalogKeyOf = (i: OrderItemDto): string =>
+      i.branchLabTestId ??
+      i.branchLabPanelId ??
+      i.branchRadiologyTestId ??
+      i.branchRadiologyPanelId ??
+      '';
+
+    let returnId = id;
+    await this.prisma.withTenant(tenantId, async (tx) => {
+      const auditBefore = this.orderAuditTrail
+        ? await this.lockedAuditSnapshot(tx, tenantId, id)
+        : null;
+
+      // 1. Resolve the family: the parent id + a section → child-id map. Create a
+      //    sub-order for a section that gained items but had none (a previously
+      //    single-section order gaining its other section).
+      const parentId =
+        current.orderKind === OrderKind.PARENT
+          ? id
+          : (current.parentOrderId ?? id);
+      const parent = await tx.order.findUniqueOrThrow({
+        where: { id: parentId },
+        select: { orderCode: true },
+      });
+      const children = await tx.order.findMany({
+        where: { parentOrderId: parentId, tenantId, deletedAt: null },
+        select: { id: true, section: true },
+      });
+      const childIdBySection = new Map<OrderSection, string>();
+      for (const c of children) {
+        if (c.section) childIdBySection.set(c.section, c.id);
+      }
+      const incomingSections = new Set(
+        incoming.map((i) => this.itemSectionOf(i)),
+      );
+      for (const section of [
+        OrderSection.DIAGNOSTICS,
+        OrderSection.RADIOLOGY,
+      ]) {
+        if (incomingSections.has(section) && !childIdBySection.has(section)) {
+          childIdBySection.set(
+            section,
+            await this.createEmptyChildInTx(
+              tx,
+              tenantId,
+              branchId,
+              personId,
+              parentId,
+              parent.orderCode,
+              section,
+            ),
+          );
+        }
+      }
+
+      // 2. Price every incoming line + snapshot its catalogue metadata. Kept
+      //    lines on a billed order keep their stored (sold) price.
+      const livePrices = await this.loadItemUnitPrices(
+        tenantId,
+        branchId,
+        incoming,
+        isEmergency,
+      );
+      const snapshots = await this.loadCatalogSnapshots(
+        tenantId,
+        branchId,
+        incoming,
+      );
+      const keptFrozenPrice = new Map<string, number>();
+      if (freezeKept) {
+        const keptIds = incoming
+          .map((i) => (i as { id?: string }).id)
+          .filter((v): v is string => Boolean(v));
+        if (keptIds.length) {
+          const stored = await tx.orderItem.findMany({
+            where: {
+              id: { in: keptIds },
+              tenantId,
+              deletedAt: null,
+              direct: null,
+            },
+            select: { id: true, unitPrice: true },
+          });
+          for (const s of stored) keptFrozenPrice.set(s.id, s.unitPrice);
+        }
+      }
+      const unitPriceOf = (i: OrderItemDto): number => {
+        const itemId = (i as { id?: string }).id;
+        if (itemId && keptFrozenPrice.has(itemId)) {
+          return keptFrozenPrice.get(itemId) as number;
+        }
+        return i.direct
+          ? (i.unitPrice ?? 0)
+          : (livePrices.get(catalogKeyOf(i)) ?? 0);
+      };
+
+      // 3. Per section: diff the incoming lines against that sub-order's own live
+      //    items and apply keep/add/remove. Matching by id is scoped to the SAME
+      //    sub-order, so a kept line is never duplicated onto its sibling.
+      const removeIds: string[] = [];
+      for (const [section, childId] of childIdBySection) {
+        const existing = await tx.orderItem.findMany({
+          where: { orderId: childId, tenantId, deletedAt: null },
+          select: { id: true },
+        });
+        const sectionIncoming = incoming.filter(
+          (i) => this.itemSectionOf(i) === section,
+        );
+        const diff = diffOrderItems(
+          existing.map((e) => e.id),
+          sectionIncoming as IncomingOrderItem[],
+        );
+        removeIds.push(...diff.removeIds);
+        // keep: update the line (re-price unless it is a frozen billed line).
+        for (const { id: itemId, incoming: raw } of diff.keep) {
+          const i = raw as OrderItemDto;
+          const frozen = keptFrozenPrice.has(itemId);
+          await tx.orderItem.update({
+            where: { id: itemId },
+            data: {
+              ...(frozen
+                ? {}
+                : {
+                    unitPrice: unitPriceOf(i),
+                    catalogSnapshot: this.snapshotJson(
+                      snapshots.get(catalogKeyOf(i)),
+                    ),
+                  }),
+              discount: i.discount ?? 0,
+              discountMode: i.discountMode ?? null,
+              discountValue: i.discountValue ?? null,
+              outsourceCenterId: i.outsourceCenterId ?? null,
+            },
+          });
+        }
+        // add: create new lines on this sub-order.
+        for (const raw of diff.add) {
+          const i = raw as OrderItemDto;
+          await tx.orderItem.create({
+            select: { id: true },
+            data: {
+              tenantId,
+              branchId,
+              orderId: childId,
+              branchLabTestId: i.branchLabTestId ?? null,
+              branchLabPanelId: i.branchLabPanelId ?? null,
+              branchRadiologyTestId: i.branchRadiologyTestId ?? null,
+              branchRadiologyPanelId: i.branchRadiologyPanelId ?? null,
+              direct: i.direct ?? null,
+              selectedMemberBranchLabTestIds: i.branchLabPanelId
+                ? (i.selectedMemberBranchLabTestIds ?? [])
+                : [],
+              unitPrice: unitPriceOf(i),
+              catalogSnapshot: this.snapshotJson(
+                snapshots.get(catalogKeyOf(i)),
+              ),
+              discount: i.discount ?? 0,
+              discountMode: i.discountMode ?? null,
+              discountValue: i.discountValue ?? null,
+              outsourceCenterId: i.outsourceCenterId ?? null,
+            },
+          });
+        }
+      }
+
+      // 4. Removal rule (a released report blocks removal): lock the removed
+      //    lines' reports under a row lock, re-check, then soft-delete.
+      if (removeIds.length) {
+        await tx.$queryRaw`SELECT lr.id FROM lab_reports lr WHERE lr.order_item_id IN (${Prisma.join(removeIds)}) AND lr.tenant_id = ${tenantId} AND lr.deleted_at IS NULL FOR UPDATE OF lr`;
+        await this.assertRemovedItemsDeletable(tx, tenantId, removeIds);
+        await tx.orderItem.updateMany({
+          where: { id: { in: removeIds }, tenantId, deletedAt: null },
+          data: { deletedAt: new Date() },
+        });
+      }
+
+      // 5. Section rows land on their matching sub-order.
+      const dChild = childIdBySection.get(OrderSection.DIAGNOSTICS);
+      if (dto.diagnostics && dChild) {
+        const data = this.diagnosticsData(
+          dto.diagnostics,
+          tenantId,
+          branchId,
+          dChild,
+        );
+        await tx.orderDiagnostics.upsert({
+          where: { orderId: dChild },
+          create: data,
+          update: this.stripKeys(data),
+        });
+      }
+      const rChild = childIdBySection.get(OrderSection.RADIOLOGY);
+      if (dto.radiology && rChild) {
+        const data = this.radiologyData(
+          dto.radiology,
+          tenantId,
+          branchId,
+          rChild,
+        );
+        await tx.orderRadiology.upsert({
+          where: { orderId: rChild },
+          create: data,
+          update: this.stripKeys(data),
+        });
+      }
+
+      // 6. Mirror the order-level fields the patch changed onto the whole family
+      //    (parent + both children carry the same shared fields).
+      const familyIds = [parentId, ...childIdBySection.values()];
+      await tx.order.updateMany({
+        where: { id: { in: familyIds }, tenantId },
+        data: {
+          status: dto.status,
+          updatedBy: personId,
+          orderType: dto.orderType,
+          billingType: dto.billingType,
+          isUrgentBill: dto.isUrgentBill,
+          isBillGenerated: dto.isBillGenerated,
+          isPregnant: dto.isPregnant,
+          orderNotes: dto.orderNotes,
+          orderTime: dto.orderTime,
+          orderDate: dto.orderDate ? new Date(dto.orderDate) : undefined,
+          orderDateType: dto.orderDate
+            ? classifyOrderDate(dto.orderDate, timezone)
+            : undefined,
+          referredByDoctorId: dto.referredByDoctorId,
+          referralPanelId: dto.referralPanelId,
+          b2bClient: dto.b2bClient,
+          internalReferralId: dto.internalReferralId,
+          externalReferralId: dto.externalReferralId,
+          ptCategoryId: dto.ptCategoryId,
+        },
+      });
+
+      // 7. Re-split + reconcile each sub-order's billing ledger from its items —
+      //    collected money stays put, only new money is appended.
+      await this.reconcileCombinedLedgersInTx(tx, {
+        tenantId,
+        branchId,
+        personId,
+        childIdBySection,
+        incoming,
+        dto,
+        unitPriceOf,
+        effectiveBillGenerated,
+        deferAppointmentPayment,
+      });
+
+      // 8. Accession samples (diagnostic) / radiology studies (radiology) for a
+      //    finalized order — idempotent, so re-running only spawns the new lines.
+      if (isFinalized) {
+        if (dChild) {
+          await this.orderSamples.generateForOrderInTx(
+            tx,
+            tenantId,
+            branchId,
+            personId,
+            dChild,
+          );
+        }
+        if (rChild) {
+          await this.radiologyStudies?.generateStudiesForOrderInTx(
+            tx,
+            tenantId,
+            branchId,
+            personId,
+            rChild,
+          );
+        }
+      }
+
+      // 9. Recompute each sub-order's bill status; record the audit diff while the
+      //    edited id is still live; then collapse to a standalone order (a section
+      //    emptied with no money) or re-aggregate the parent.
+      for (const childId of childIdBySection.values()) {
+        await recomputeBillStatusInTx(tx, tenantId, childId);
+      }
+      if (auditBefore) {
+        await this.orderAuditTrail?.recordDiffInTx(tx, {
+          tenantId,
+          actor: auditActor ?? { personId, branchId },
+          orderId: id,
+          before: auditBefore,
+          event: 'ORDER_UPDATED',
+        });
+      }
+      const collapse = await this.collapseCombinedIfSingleSectionInTx(
+        tx,
+        tenantId,
+        parentId,
+        personId,
+      );
+      returnId = collapse.survivingId;
+    });
+
+    return this.findById(returnId, tenantId);
+  }
+
+  /**
+   * Re-split a combined order's whole-order payment ledger across its sub-orders
+   * and reconcile each one, for {@link applyCombinedWholeOrderEditInTx}. The
+   * per-section NET snapshot is split from the whole-order payment rows exactly as
+   * a fresh combined create would ({@link splitPaymentsBySection}) — the single
+   * source of truth — while already-collected money is PRESERVED on the sub-order
+   * that collected it: only the NEW money (whole target paid − whole stored paid)
+   * is distributed across the sub-orders (by remaining balance, capped, or the
+   * operator's manual split) and appended.
+   */
+  private async reconcileCombinedLedgersInTx(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      tenantId: string;
+      branchId: string | null;
+      personId: string | null;
+      childIdBySection: Map<OrderSection, string>;
+      incoming: OrderItemDto[];
+      dto: UpdateOrderDto;
+      unitPriceOf: (i: OrderItemDto) => number;
+      effectiveBillGenerated: boolean;
+      deferAppointmentPayment: boolean;
+    },
+  ): Promise<void> {
+    const {
+      tenantId,
+      branchId,
+      personId,
+      childIdBySection,
+      incoming,
+      dto,
+      unitPriceOf,
+      effectiveBillGenerated,
+      deferAppointmentPayment,
+    } = ctx;
+    const payments = dto.payments ?? [];
+
+    // Per-section snapshot money, split from the whole-order rows (same math as
+    // createCombinedInTx). Aggregate each section's per-row allocations into one
+    // snapshot (only the first row carries net/discount; collected rows carry 0
+    // there, so summing is safe and order-independent).
+    const splitItems: SplitItemInput[] = incoming.map((i) => ({
+      section: this.itemSectionOf(i),
+      unitPrice: unitPriceOf(i),
+      discount: i.discount ?? 0,
+    }));
+    const splits = splitPaymentsBySection(splitItems, payments);
+    const snapshotBySection = new Map<OrderSection, SplitPaymentMoney>();
+    for (const s of splits) {
+      const agg: SplitPaymentMoney = {
+        totalAmount: 0,
+        orderDiscount: 0,
+        orderDiscountMode: s.payments[0]?.orderDiscountMode ?? null,
+        orderDiscountValue: s.payments[0]?.orderDiscountValue ?? null,
+        netDiscount: 0,
+        visitingCharges: 0,
+        netAmount: 0,
+        deductFromWallet: 0,
+        deductFromPoints: 0,
+        tdsDeduction: 0,
+        payableAmount: 0,
+        paidAmount: 0,
+        remainingBalance: 0,
+      };
+      for (const p of s.payments) {
+        agg.totalAmount += p.totalAmount;
+        agg.orderDiscount += p.orderDiscount;
+        agg.netDiscount += p.netDiscount;
+        agg.visitingCharges += p.visitingCharges;
+        agg.netAmount += p.netAmount;
+        agg.deductFromWallet += p.deductFromWallet;
+        agg.deductFromPoints += p.deductFromPoints;
+        agg.tdsDeduction += p.tdsDeduction;
+        agg.payableAmount += p.payableAmount;
+        agg.remainingBalance += p.remainingBalance;
+      }
+      snapshotBySection.set(s.section, agg);
+    }
+
+    // Already-collected money per sub-order (preserved) + the whole order's
+    // stored paid, so only the NEW money is distributed.
+    const sectionList = [...childIdBySection.keys()];
+    const storedPaidByChild = new Map<string, number>();
+    let wholeStoredPaid = 0;
+    for (const childId of childIdBySection.values()) {
+      const agg = await tx.paymentDetails.aggregate({
+        where: {
+          orderId: childId,
+          tenantId,
+          deletedAt: null,
+          entryType: PaymentEntryType.PAYMENT,
+        },
+        _sum: { paidAmount: true },
+      });
+      const p = roundToTwoDecimalPlaces(toNum(agg._sum.paidAmount));
+      storedPaidByChild.set(childId, p);
+      wholeStoredPaid += p;
+    }
+    wholeStoredPaid = roundToTwoDecimalPlaces(wholeStoredPaid);
+    const wholeTargetPaid = effectiveBillGenerated
+      ? roundToTwoDecimalPlaces(
+          payments.reduce((s, p) => s + (p.paidAmount ?? 0), 0),
+        )
+      : 0;
+    const newMoney = roundToTwoDecimalPlaces(
+      Math.max(0, wholeTargetPaid - wholeStoredPaid),
+    );
+
+    // Distribute the new money by each sub-order's remaining balance (capped), or
+    // by the operator's manual split when supplied. Already-collected money never
+    // moves — removing a paid test simply leaves a refundable balance.
+    const caps = sectionList.map((section) => {
+      const childId = childIdBySection.get(section) as string;
+      const net = snapshotBySection.get(section)?.netAmount ?? 0;
+      return Math.max(
+        0,
+        roundToTwoDecimalPlaces(net - (storedPaidByChild.get(childId) ?? 0)),
+      );
+    });
+    const weights = sectionList.map((section) => {
+      if (dto.subOrderPaidSplit) {
+        return section === OrderSection.DIAGNOSTICS
+          ? dto.subOrderPaidSplit.diagnostics
+          : dto.subOrderPaidSplit.radiology;
+      }
+      return snapshotBySection.get(section)?.netAmount ?? 0;
+    });
+    const newMoneyAlloc = distributeCappedByWeight(
+      newMoney,
+      sectionList.map((_, i) => ({
+        weight: weights[i] ?? 0,
+        cap: caps[i] ?? 0,
+      })),
+    );
+
+    // Payment metadata for the appended collection — the first NEW (no-id) row,
+    // else the first row.
+    const newRow = payments.find((p) => !p.id) ?? payments[0];
+    const meta = {
+      paymentMode: newRow?.paymentMode ?? PaymentMode.CASH,
+      reference: newRow?.reference ?? null,
+      paymentDate: newRow?.paymentDate ? new Date(newRow.paymentDate) : null,
+    };
+
+    for (let i = 0; i < sectionList.length; i++) {
+      const section = sectionList[i] as OrderSection;
+      const childId = childIdBySection.get(section) as string;
+      // A section with no incoming items (emptied) gets a ZERO snapshot (not
+      // null), so its canonical net snapshot is driven to 0 — the sub-order reads
+      // net 0 while its already-collected money stays (refund-pending), instead of
+      // keeping its stale pre-edit net.
+      const snapshot: SplitPaymentMoney = snapshotBySection.get(section) ?? {
+        totalAmount: 0,
+        orderDiscount: 0,
+        orderDiscountMode: null,
+        orderDiscountValue: null,
+        netDiscount: 0,
+        visitingCharges: 0,
+        netAmount: 0,
+        deductFromWallet: 0,
+        deductFromPoints: 0,
+        tdsDeduction: 0,
+        payableAmount: 0,
+        paidAmount: 0,
+        remainingBalance: 0,
+      };
+      await this.reconcileSubOrderLedgerInTx(
+        tx,
+        tenantId,
+        branchId,
+        personId,
+        childId,
+        snapshot,
+        newMoneyAlloc[i] ?? 0,
+        meta,
+        { effectiveBillGenerated, deferAppointmentPayment },
+      );
+    }
+  }
+
+  /**
+   * Reconcile ONE combined sub-order's payment ledger: refresh its canonical
+   * (oldest) PAYMENT row's financial snapshot in place (its paid amount / mode /
+   * reference / date / collector are left untouched), preserve every collected
+   * row, and append this sub-order's share of the newly-collected money. REFUND
+   * rows are untouched. Mirrors the single-order ledger reconcile in
+   * {@link update} so a combined edit records money exactly as a single-order edit
+   * does. Then recomputes this sub-order's payment + refund status.
+   */
+  private async reconcileSubOrderLedgerInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string | null,
+    personId: string | null,
+    orderId: string,
+    snapshot: SplitPaymentMoney | null,
+    newMoney: number,
+    meta: {
+      paymentMode: PaymentMode;
+      reference: string | null;
+      paymentDate: Date | null;
+    },
+    opts: { effectiveBillGenerated: boolean; deferAppointmentPayment: boolean },
+  ): Promise<void> {
+    const { effectiveBillGenerated, deferAppointmentPayment } = opts;
+    const noBillZero = effectiveBillGenerated
+      ? {}
+      : {
+          orderDiscount: 0,
+          netDiscount: 0,
+          netAmount: 0,
+          payableAmount: 0,
+          remainingBalance: 0,
+          tdsDeduction: 0,
+          visitingCharges: 0,
+          deductFromWallet: 0,
+          deductFromPoints: 0,
+        };
+    const snapshotData = snapshot
+      ? {
+          totalAmount: snapshot.totalAmount,
+          orderDiscount: snapshot.orderDiscount,
+          orderDiscountMode: snapshot.orderDiscountMode,
+          orderDiscountValue: snapshot.orderDiscountValue,
+          netDiscount: snapshot.netDiscount,
+          netAmount: snapshot.netAmount,
+          payableAmount: snapshot.payableAmount,
+          remainingBalance: snapshot.remainingBalance,
+          visitingCharges: snapshot.visitingCharges,
+          tdsDeduction: snapshot.tdsDeduction,
+          deductFromWallet: snapshot.deductFromWallet,
+          deductFromPoints: snapshot.deductFromPoints,
+          ...noBillZero,
+        }
+      : null;
+    const emptySnapshot = {
+      totalAmount: 0,
+      netAmount: 0,
+      payableAmount: 0,
+      remainingBalance: 0,
+    };
+
+    if (deferAppointmentPayment) {
+      // Pre-check-in appointment: the ledger is still uncollected, so replace the
+      // PAYMENT rows with a fresh draft carrying this section's snapshot
+      // (remembered as `draftPaidAmount`, not collected).
+      await tx.paymentDetails.updateMany({
+        where: {
+          orderId,
+          tenantId,
+          deletedAt: null,
+          entryType: PaymentEntryType.PAYMENT,
+        },
+        data: { deletedAt: new Date() },
+      });
+      await tx.paymentDetails.create({
+        data: {
+          tenantId,
+          branchId,
+          orderId,
+          entryType: PaymentEntryType.PAYMENT,
+          ...(snapshotData ?? emptySnapshot),
+          draftPaidAmount: roundToTwoDecimalPlaces(newMoney),
+          paidAmount: 0,
+          paymentMode: meta.paymentMode,
+          paymentDate: meta.paymentDate,
+          reference: meta.reference,
+          collectedBy: null,
+        },
+      });
+      await this.recomputeOrderMoneyStatusInTx(tx, tenantId, orderId);
+      return;
+    }
+
+    // Collect path: drop draft rows, refresh the canonical snapshot in place,
+    // append the new money.
+    await tx.paymentDetails.updateMany({
+      where: {
+        orderId,
+        tenantId,
+        deletedAt: null,
+        entryType: PaymentEntryType.PAYMENT,
+        draftPaidAmount: { gt: 0 },
+      },
+      data: { deletedAt: new Date() },
+    });
+    const liveRows = await tx.paymentDetails.findMany({
+      where: {
+        orderId,
+        tenantId,
+        deletedAt: null,
+        entryType: PaymentEntryType.PAYMENT,
+      },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    const canonicalId = liveRows[0]?.id ?? null;
+    const appendPaid = effectiveBillGenerated
+      ? roundToTwoDecimalPlaces(newMoney)
+      : 0;
+    if (canonicalId) {
+      if (snapshotData) {
+        await tx.paymentDetails.update({
+          where: { id: canonicalId },
+          data: snapshotData,
+        });
+      }
+      if (appendPaid > 0) {
+        await tx.paymentDetails.create({
+          data: {
+            tenantId,
+            branchId,
+            orderId,
+            entryType: PaymentEntryType.PAYMENT,
+            paidAmount: appendPaid,
+            paymentMode: meta.paymentMode,
+            paymentDate: meta.paymentDate,
+            reference: meta.reference,
+            collectedBy: personId,
+          },
+        });
+      }
+    } else {
+      // No existing row to carry the snapshot (e.g. a newly-added section) — the
+      // fresh row carries both the snapshot and this section's new money.
+      await tx.paymentDetails.create({
+        data: {
+          tenantId,
+          branchId,
+          orderId,
+          entryType: PaymentEntryType.PAYMENT,
+          ...(snapshotData ?? emptySnapshot),
+          paidAmount: appendPaid,
+          paymentMode: meta.paymentMode,
+          paymentDate: meta.paymentDate,
+          reference: meta.reference,
+          collectedBy: personId,
+        },
+      });
+    }
+    await this.recomputeOrderMoneyStatusInTx(tx, tenantId, orderId);
+  }
+
+  /**
+   * Recompute and persist an order's `paymentStatus` + `refundStatus` from its
+   * full (PAYMENT + REFUND) ledger. Mirrors the single-order ledger reconcile; the
+   * denormalized money rollups + `billStatus` are set separately by
+   * {@link recomputeBillStatusInTx}.
+   */
+  private async recomputeOrderMoneyStatusInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    orderId: string,
+  ): Promise<void> {
+    const ledger = await tx.paymentDetails.aggregate({
+      where: { orderId, tenantId, deletedAt: null },
+      _sum: {
+        paidAmount: true,
+        netAmount: true,
+        refundAmount: true,
+        refundCharge: true,
+      },
+    });
+    const orderRow = await tx.order.findUnique({
+      where: { id: orderId },
+      select: { cancellationCharge: true },
+    });
+    const paidSum = toNum(ledger._sum.paidAmount);
+    const netSum = toNum(ledger._sum.netAmount);
+    const refundSum = toNum(ledger._sum.refundAmount);
+    const refundChargeSum = toNum(ledger._sum.refundCharge);
+    const cancellationCharge = toNum(orderRow?.cancellationCharge);
+    const effectivePaid = computeEffectivePaid(
+      paidSum,
+      cancellationCharge,
+      refundSum,
+      refundChargeSum,
+    );
+    await tx.order.update({
+      where: { id: orderId },
+      data: {
+        paymentStatus: derivePaymentStatus(netSum, effectivePaid),
+        refundStatus: deriveRefundStatus(
+          paidSum,
+          cancellationCharge,
+          refundSum,
+          refundChargeSum,
+        ),
+      },
+    });
+  }
+
+  /**
+   * Collapse a combined order back to a STANDALONE order when exactly ONE
+   * sub-order still has tests and no emptied sub-order is holding money. The empty
+   * (no-money) sub-order(s) + the parent are soft-deleted (freeing the main order
+   * code — the unique index is partial on `deleted_at`) and the surviving
+   * sub-order is promoted to STANDALONE, inheriting the parent's main order code +
+   * external id. A sub-order emptied while still holding collected money is KEPT as
+   * a refund-pending row (so it stays in its Billings panel until refunded); in
+   * that case — or when both sections still have tests — the parent aggregate is
+   * re-computed instead.
+   *
+   * @returns whether it collapsed, and the surviving order id (the standalone, or
+   *   the parent when still combined)
+   */
+  private async collapseCombinedIfSingleSectionInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    parentId: string,
+    personId: string | null,
+  ): Promise<{ collapsed: boolean; survivingId: string }> {
+    const children = await tx.order.findMany({
+      where: { parentOrderId: parentId, tenantId, deletedAt: null },
+      select: {
+        id: true,
+        items: {
+          where: { deletedAt: null },
+          select: { id: true },
+          take: 1,
+        },
+        payments: {
+          where: { deletedAt: null },
+          select: { paidAmount: true, refundAmount: true },
+        },
+      },
+    });
+    const hasMoney = (c: (typeof children)[number]) =>
+      c.payments.some(
+        (p) => toNum(p.paidAmount) !== 0 || toNum(p.refundAmount) !== 0,
+      );
+    const withItems = children.filter((c) => c.items.length > 0);
+    const emptyWithMoney = children.filter(
+      (c) => c.items.length === 0 && hasMoney(c),
+    );
+    const emptyNoMoney = children.filter(
+      (c) => c.items.length === 0 && !hasMoney(c),
+    );
+
+    if (withItems.length === 1 && emptyWithMoney.length === 0) {
+      const survivor = withItems[0] as (typeof children)[number];
+      // Soft-delete the empty (no-money) sibling(s) + their uncollected ledger.
+      for (const c of emptyNoMoney) {
+        await tx.paymentDetails.updateMany({
+          where: { orderId: c.id, tenantId, deletedAt: null },
+          data: { deletedAt: new Date() },
+        });
+        await tx.order.update({
+          where: { id: c.id },
+          data: { deletedAt: new Date(), updatedBy: personId },
+        });
+      }
+      // Free the parent's main code first (soft-delete it — the unique index is
+      // partial on deleted_at), then promote the survivor to STANDALONE and let
+      // it inherit the main order code + external id.
+      const parent = await tx.order.findUniqueOrThrow({
+        where: { id: parentId },
+        select: { orderCode: true, externalOrderId: true },
+      });
+      await tx.order.update({
+        where: { id: parentId },
+        data: { deletedAt: new Date(), updatedBy: personId },
+      });
+      await tx.order.update({
+        where: { id: survivor.id },
+        data: {
+          orderKind: OrderKind.STANDALONE,
+          parentOrderId: null,
+          section: null,
+          orderCode: parent.orderCode,
+          externalOrderId: parent.externalOrderId,
+          updatedBy: personId,
+        },
+      });
+      await recomputeBillStatusInTx(tx, tenantId, survivor.id);
+      return { collapsed: true, survivingId: survivor.id };
+    }
+
+    await recomputeParentAggregateInTx(tx, tenantId, parentId);
+    return { collapsed: false, survivingId: parentId };
   }
 
   /**
@@ -5503,10 +7172,20 @@ export class OrderService {
     // clobber each other by re-assigning `where.AND`).
     const and: Prisma.OrderWhereInput[] = [];
 
-    // Branch scope: explicit query.branchId wins; otherwise default to the
-    // active branch (null active branch = tenant-wide for tenant-level profiles).
+    // Branch scope: an explicit MULTI-branch selection wins (Finance reports'
+    // branch multi-select); else a single `query.branchId`; else the active branch
+    // (null active branch = tenant-wide for tenant-level profiles). Every branch is
+    // ANDed with `tenantId` (+ RLS) below, so a client-supplied id can only ever
+    // narrow WITHIN the caller's tenant — a foreign id just matches no rows.
+    // `branchId` (the single resolved branch) is also used by the per-branch
+    // quotation-expiry settings further down; the multi-select is never used on the
+    // Quotations screen, so the active branch is the right single value there.
     const branchId = query.branchId ?? activeBranchId;
-    if (branchId) where.branchId = branchId;
+    if (query.branchIds && query.branchIds.length > 0) {
+      where.branchId = { in: query.branchIds };
+    } else if (branchId) {
+      where.branchId = branchId;
+    }
 
     // B2B Referral Panel isolation: force the panel filter for B2B sessions.
     applyB2bOrderScope(where, getReferralPanelId());
@@ -5532,16 +7211,36 @@ export class OrderService {
           { departmentId: { in: departmentScopeIds } },
         ],
       };
+      // An item is visible when its test/panel department is unassigned (NULL →
+      // everyone) OR one of the caller's departments — across BOTH service lines.
+      // Radiology items MUST be included: a radiology sub-order (or a
+      // radiology-only order) has no lab items, so a lab-only clause would hide
+      // every radiology order from a department-scoped user. Radiology tests/
+      // panels carry the same `departmentId` taxonomy, so the same rule applies.
+      const itemDeptVisible: Prisma.OrderItemWhereInput = {
+        deletedAt: null,
+        OR: [
+          { branchLabTest: { is: deptVisible } },
+          { branchLabPanel: { is: deptVisible } },
+          { branchRadiologyTest: { is: deptVisible } },
+          { branchRadiologyPanel: { is: deptVisible } },
+        ],
+      };
+      // A combined order's PARENT aggregate row holds NO items of its own — they
+      // live on its CHILD sub-orders — so in the grouped ("All") view it is
+      // visible when ANY child has a visible item. STANDALONE / CHILD rows match
+      // on their own items (their `childOrders` is empty, so that arm is a
+      // harmless no-op for them). Without this, combined orders would vanish from
+      // the department-scoped "All" console.
       and.push({
-        items: {
-          some: {
-            deletedAt: null,
-            OR: [
-              { branchLabTest: { is: deptVisible } },
-              { branchLabPanel: { is: deptVisible } },
-            ],
+        OR: [
+          { items: { some: itemDeptVisible } },
+          {
+            childOrders: {
+              some: { deletedAt: null, items: { some: itemDeptVisible } },
+            },
           },
-        },
+        ],
       });
     }
 
@@ -5758,41 +7457,60 @@ export class OrderService {
       where.diagnostics = { is: diagnosticsWhere };
     if (query.section === 'OPD') where.opd = { is: {} };
     if (query.section === 'DIAGNOSTICS') {
-      // A diagnostics (lab) order is one with at least one NON-radiology item: a
-      // lab test/panel, or a free-text `direct` entry. Matching on items — parallel
-      // to RADIOLOGY below — is authoritative: the `OrderDiagnostics` relation is
-      // created whenever the Diagnostics service is enabled on the form (even for a
-      // radiology order), so a radiology-only order can carry a diagnostics row and
-      // must NOT surface here. A mixed lab+radiology order has items of both kinds
-      // and so correctly appears in BOTH the DIAGNOSTICS and RADIOLOGY sections.
+      // A combined CHILD sub-order is pinned to ONE section (its `section` field),
+      // so it is matched by that field ALONE — never by its items. This keeps the
+      // two children of a combined order mutually exclusive even when a stray
+      // cross-section item lands on one of them (a radiology child carrying a lab
+      // line would otherwise surface here too), so Radiology + Diagnostics
+      // reconcile to All. It also keeps a refund-pending child (emptied of items
+      // but still holding collected money) in its own section until refunded.
+      // A non-CHILD order (STANDALONE; PARENT is already excluded) has no `section`,
+      // so it is classified by its ITEMS: a lab test/panel or a free-text `direct`
+      // line. Matching on items — not the `OrderDiagnostics` relation, which is
+      // created whenever the Diagnostics service is enabled on the form even for a
+      // radiology order — keeps a radiology-only standalone out of this panel.
       and.push({
-        items: {
-          some: {
-            deletedAt: null,
-            OR: [
-              { branchLabTestId: { not: null } },
-              { branchLabPanelId: { not: null } },
-              { direct: { not: null } },
-            ],
+        OR: [
+          { orderKind: OrderKind.CHILD, section: OrderSection.DIAGNOSTICS },
+          {
+            orderKind: { not: OrderKind.CHILD },
+            items: {
+              some: {
+                deletedAt: null,
+                OR: [
+                  { branchLabTestId: { not: null } },
+                  { branchLabPanelId: { not: null } },
+                  { direct: { not: null } },
+                ],
+              },
+            },
           },
-        },
+        ],
       });
     }
     if (query.section === 'RADIOLOGY') {
-      // A radiology order is one with radiology ITEMS. The `OrderRadiology`
-      // metadata row is OPTIONAL (only created when a radiologist/department/
-      // technician is filled), so matching on the relation would miss plain
-      // radiology orders. Match on items so every radiology order appears.
+      // Mirror of DIAGNOSTICS: a CHILD is matched by its `section` field ALONE
+      // (mutually exclusive across a combined order's two children → reconciliation
+      // holds; refund-pending children stay put). A non-CHILD (STANDALONE) order is
+      // classified by its radiology ITEMS — the `OrderRadiology` metadata row is
+      // optional (only written when a radiologist/department/technician is filled),
+      // so matching the relation would miss plain radiology orders.
       and.push({
-        items: {
-          some: {
-            deletedAt: null,
-            OR: [
-              { branchRadiologyTestId: { not: null } },
-              { branchRadiologyPanelId: { not: null } },
-            ],
+        OR: [
+          { orderKind: OrderKind.CHILD, section: OrderSection.RADIOLOGY },
+          {
+            orderKind: { not: OrderKind.CHILD },
+            items: {
+              some: {
+                deletedAt: null,
+                OR: [
+                  { branchRadiologyTestId: { not: null } },
+                  { branchRadiologyPanelId: { not: null } },
+                ],
+              },
+            },
           },
-        },
+        ],
       });
     }
 
@@ -9169,6 +10887,53 @@ export class OrderService {
       dto,
       current,
     );
+
+    // Whole-combined-order edit: the Create Order screen hydrated BOTH sub-orders
+    // of an already-combined (diagnostic + radiology) order and is saving the whole
+    // order back (`combinedEdit`). Reconcile the whole family at once — diff items
+    // per section (no duplicate lines), re-split billing per sub-order (collected
+    // money preserved), and collapse to a standalone order when a section is
+    // emptied with no money. Takes precedence over the cross-section path below;
+    // the legacy single-section / cross-section edits are untouched.
+    if (
+      dto.combinedEdit &&
+      (current.orderKind === OrderKind.PARENT ||
+        current.orderKind === OrderKind.CHILD)
+    ) {
+      return this.applyCombinedWholeOrderEditInTx(
+        id,
+        tenantId,
+        personId,
+        dto,
+        current,
+        auditActor,
+      );
+    }
+
+    // Cross-section normalization: when this edit adds tests from the OTHER
+    // service section (a diagnostic test onto a radiology order, or vice-versa),
+    // route each test to its section's sub-order instead of piling both onto the
+    // edited order (which would surface it as a duplicate row in the other
+    // Billings tab). A normal single-section edit returns null here and flows
+    // through the standard path below unchanged; a billed order is refused with a
+    // typed 422 (see planCrossSectionEdit).
+    const crossSectionPlan = await this.planCrossSectionEdit(
+      id,
+      tenantId,
+      current,
+      dto,
+    );
+    if (crossSectionPlan) {
+      return this.applyCrossSectionEditInTx(
+        id,
+        tenantId,
+        personId,
+        dto,
+        current,
+        crossSectionPlan,
+        auditActor,
+      );
+    }
 
     const now = new Date();
     // Existing order: branch (sections/items inherit it), current status, any

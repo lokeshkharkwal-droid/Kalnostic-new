@@ -345,6 +345,11 @@ export class SaveRegistrationSettingsDto {
   Patients_AllowB2bPatientWithoutMobile?: boolean;
 
   @MayBeLeftOut()
+  @RawBoolean()
+  @IsBoolean()
+  Patients_IsMobileMandatory?: boolean;
+
+  @MayBeLeftOut()
   @IsEnum(ExternalIdFormat)
   Patients_AutoIncrementExternalPatientIdFormat?: ExternalIdFormat;
 

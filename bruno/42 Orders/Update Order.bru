@@ -112,6 +112,72 @@ docs {
   `branchLabPanelId`, `direct`, `outsourceCenterId`, `discount`, `discountMode`,
   `discountValue`, `unitPrice`) — see that request's docs for validation rules.
 
+  ## Adding the OTHER section's tests (cross-section edit)
+
+  A combined (diagnostic + radiology) order is stored as a PARENT order with two
+  CHILD sub-orders — one `DIAGNOSTICS`, one `RADIOLOGY` — each holding its own
+  section's tests and its own bill (`GET /orders/:id/sub-orders`). When an update
+  adds a test that belongs to the **other** section (e.g. a `branchLabTestId`
+  line while editing the radiology sub-order, or a `branchRadiologyTestId` line
+  on a diagnostic-only order), the server does **not** pile it onto the edited
+  order (which would surface it as a duplicate row in the other Billings tab).
+  Instead it **routes each line to its section's sub-order**:
+
+  - Lines of the edited order's own section stay on it (diff-applied as above).
+  - Lines of the other section move to that section's sub-order, **creating it —
+    and the parent + sub-order structure — when the order wasn't combined yet**
+    (a standalone single-section order is converted into a parent with two
+    sub-orders in place; it keeps its order code as the main/parent code and its
+    own section's sub-order keeps its id).
+  - Each sub-order's amount (gross / net) is rebuilt from its own tests and the
+    parent re-aggregates, so Diagnostic and Radiology tests appear in their own
+    section under **one** main order — never a separate/duplicate billing entry.
+
+  This re-partitioning only applies while the order is still **unbilled**. If a
+  payment has already been collected, a refund exists, or an order-level discount
+  is in play (on the order or its combined family), the request is refused with
+  422 `CROSS_SECTION_EDIT_NOT_ALLOWED` and nothing changes — finalize the current
+  order and raise the other section as a separate order instead. An ordinary
+  single-section edit (every line in the order's own section) is unaffected and
+  flows through the normal diff path above.
+
+  ## Combined whole-order edit (`combinedEdit`)
+
+  The Create Order screen's **Update Order** on a combined order (from either the
+  Diagnostic or the Radiology Billings tab) hydrates **both** sub-orders into one
+  form (`GET /orders/:id/sub-orders`) and saves the whole order back in one PATCH
+  **against the PARENT id** with `"combinedEdit": true`. Unlike the cross-section
+  path above (which only ever loads one sub-order), this works on **billed** orders
+  too, because the request carries the authoritative whole-order view of both
+  sections. When set (and the target is a combined PARENT/CHILD) the server
+  reconciles the whole family at once:
+
+  - **Items are diff-applied PER SECTION.** `items[]` spans both sections; each
+    line is matched by `id` against **its own section's** sub-order (not the whole
+    order), so a kept line is never duplicated onto the sibling. Lab/`direct` lines
+    land on the DIAGNOSTICS sub-order, radiology lines on the RADIOLOGY sub-order;
+    new lines are created there, dropped lines removed (the same
+    `TEST_NOT_DELETABLE_AFTER_REPORT` guard applies).
+  - **Billing is re-split per sub-order** from each section's items (the same split
+    as Create Order), but **already-collected money stays on the sub-order that
+    collected it** — only the NEW money (summed incoming `paidAmount` − the family's
+    already-stored paid) is distributed across the sub-orders (by remaining balance,
+    capped) and appended. Removing a paid test therefore leaves a refundable
+    negative balance on that section's bill (process it with `POST /orders/:id/refund`).
+  - **Collapse to standalone.** When exactly one section still has tests AND no
+    emptied sub-order is holding money, the empty sub-order + the PARENT are
+    soft-deleted and the surviving sub-order is promoted back to a STANDALONE order
+    (inheriting the main order code + external id). A section emptied while still
+    holding collected money is KEPT as a refund-pending sub-order (so its balance
+    stays visible in its Billings panel until refunded).
+
+  The response is the surviving order fully composed — the PARENT (still combined)
+  or the promoted STANDALONE order (after a collapse). `combinedEdit` is ignored
+  for a STANDALONE order (the cross-section path handles a standalone gaining its
+  other section) and on create. The finalize-time registration gates (Previous
+  Dues / Partial Billing / Discount / TDS) are enforced by the Create Order screen
+  for this path, as for the cross-section edit.
+
   ## Sections
 
   The `opd` section carries optional `departmentId` and `categoryId` (both →

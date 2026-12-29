@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, OnModuleInit } from '@nestjs/common';
 import {
   BranchRadiologyTest,
   DayOfWeek,
@@ -10,7 +10,15 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { ValidationException } from '../../common/exceptions/kaltros.exception';
+import {
+  pickTat,
+  shouldInheritTat,
+} from '../../common/utils/tat-inheritance.util';
 import { MasterDataService } from '../master-data/master-data.service';
+import {
+  BRANCH_EDITABLE_RADIOLOGY_TEST_KEYS,
+  RadiologyTestService,
+} from '../radiology-test/radiology-test.service';
 import { BranchRadiologyTestListService } from '../branch-radiology-test-list/branch-radiology-test-list.service';
 import { ImportBranchRadiologyTestsDto } from './dto/import-branch-radiology-tests.dto';
 import { SyncBranchRadiologyTestsDto } from './dto/sync-branch-radiology-tests.dto';
@@ -69,12 +77,93 @@ interface ImportTarget {
  * `BranchLabTestService` for the flat model (bulk-edit is intentionally dropped).
  */
 @Injectable()
-export class BranchRadiologyTestService {
+export class BranchRadiologyTestService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly masterDataService: MasterDataService,
+    private readonly radiologyTestService: RadiologyTestService,
     private readonly listService: BranchRadiologyTestListService,
   ) {}
+
+  /**
+   * Hook this service into the Business Admin → Branch Master Data propagation
+   * (`RadiologyTestService.propagateTestToAllBranches`) so an edit also reaches
+   * the Radiology Test List. Registered here (not injected the other way) because
+   * this service already depends on `RadiologyTestService`. Mirrors
+   * `BranchLabTestService.onModuleInit`.
+   */
+  onModuleInit(): void {
+    this.radiologyTestService.registerBranchRadiologyListRefresher((p) =>
+      this.refreshListCopiesFromBranchTest(p),
+    );
+  }
+
+  /**
+   * Refresh EVERY Radiology Test List row of a branch (all lists; user
+   * duplicates excluded) copied from a Branch Master Data test that a Business
+   * Admin edit just propagated into. Re-snapshots the business-owned scalars
+   * while preserving branch customisations, mirroring the lab list refresh:
+   * - the branch-editable fields ({@link BRANCH_EDITABLE_RADIOLOGY_TEST_KEYS}) are
+   *   kept; TAT follows the inherit rule (taken only when not customised at the
+   *   list level);
+   * - `listPrice` is kept when the branch customised it (it no longer equals the
+   *   price the previous Master Data MSRP produced);
+   * - `isActive` follows Business Admin only when it actually changed there, so a
+   *   branch that disabled a row isn't silently re-enabled by an unrelated edit.
+   * Called by `RadiologyTestService.propagateTestToAllBranches` after the branch's
+   * Master Data tx commits; isolated in its own `withTenant` tx.
+   * @returns how many list rows were updated
+   */
+  async refreshListCopiesFromBranchTest(params: {
+    tenantId: string;
+    branchId: string;
+    branchTestId: string;
+    prevCopy: RadiologyTest;
+    actorId: string | null;
+  }): Promise<number> {
+    const { tenantId, branchId, branchTestId, prevCopy, actorId } = params;
+    // Read the just-updated Branch Master Data test fresh (before opening the tx).
+    const source = await this.prisma.radiologyTest.findFirst({
+      where: { id: branchTestId, tenantId, deletedAt: null },
+    });
+    if (!source) return 0;
+    const rows = await this.prisma.branchRadiologyTest.findMany({
+      where: {
+        tenantId,
+        branchId,
+        sourceRadiologyTestId: branchTestId,
+        deletedAt: null,
+        isDuplicate: false,
+      },
+    });
+    if (rows.length === 0) return 0;
+
+    const prevTat = pickTat(prevCopy);
+    const nextTat = pickTat(source);
+    const editable = new Set<string>(BRANCH_EDITABLE_RADIOLOGY_TEST_KEYS);
+
+    const updates = rows.map((row) => {
+      const data = this.buildSyncData(source, actorId);
+      for (const key of Object.keys(data)) {
+        if (editable.has(key)) delete (data as Record<string, unknown>)[key];
+      }
+      if (shouldInheritTat(pickTat(row), prevTat, nextTat)) {
+        Object.assign(data, nextTat);
+      }
+      // `buildSyncData` sets listPrice to the new MSRP; keep a branch-customised
+      // list price (one that no longer equals the previous MSRP-derived value).
+      if (row.listPrice !== prevCopy.priceMsrp) delete data.listPrice;
+      if (source.isActive === prevCopy.isActive) delete data.isActive;
+      return { id: row.id, data };
+    });
+
+    await this.prisma.withTenant(tenantId, async (tx) => {
+      for (const { id, data } of updates) {
+        await tx.branchRadiologyTest.update({ where: { id }, data });
+      }
+    });
+    return updates.length;
+  }
 
   /**
    * Persist-import the selected Master Data radiology tests into the active

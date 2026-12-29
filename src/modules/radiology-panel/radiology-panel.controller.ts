@@ -25,6 +25,7 @@ import { UpdateRadiologyPanelDto } from './dto/update-radiology-panel.dto';
 import { CloneRadiologyPanelsDto } from './dto/clone-radiology-panels.dto';
 import { ListRadiologyPanelsDto } from './dto/list-radiology-panels.dto';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 import { Audit } from '../../common/decorators/audit.decorator';
 
@@ -160,5 +161,35 @@ export class RadiologyPanelController {
     @Param('panelId') panelId: string,
   ) {
     return this.radiologyPanelService.remove(masterDataId, panelId, tenantId);
+  }
+
+  /**
+   * Sync this Tenant Master Data radiology panel to every branch that already
+   * holds a copy of it (the "second API" of the Business Admin edit → sync flow,
+   * mirroring the lab + radiology-test `sync-to-branches`). Fully overwrites each
+   * branch copy and rebuilds its membership onto the branch's own test copies,
+   * then refreshes the branch's Radiology Panel List copies; a deleted panel is
+   * removed from the branches. New panels are NOT pushed — branches pull those via
+   * "Import Master Data". Call after the edit/delete has been saved.
+   */
+  @Post(':panelId/sync-to-branches')
+  @RequireAnyPermission(...ADMIN_KEY_GROUPS.PANEL_UPDATE)
+  @Audit({
+    module: AuditModule.LAB_PANEL,
+    action: AuditAction.UPDATE,
+    description: 'Synchronised a radiology panel to all branches',
+  })
+  syncToBranches(
+    @CurrentTenant() tenantId: string,
+    @CurrentUser('person_id') personId: string,
+    @Param('masterDataId') masterDataId: string,
+    @Param('panelId') panelId: string,
+  ) {
+    return this.radiologyPanelService.propagatePanelToAllBranches(
+      tenantId,
+      masterDataId,
+      panelId,
+      personId,
+    );
   }
 }

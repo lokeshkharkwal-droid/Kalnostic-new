@@ -25,6 +25,7 @@ import { OrderDiagnosticsDto } from './order-diagnostics.dto';
 import { OrderOpdDto } from './order-opd.dto';
 import { OrderRadiologyDto } from './order-radiology.dto';
 import { OrderPaymentDto } from './order-payment.dto';
+import { SubOrderPaidSplitDto } from './create-order.dto';
 
 /**
  * Partial update for an order. Scalar fields (incl. `status`) are patched. When
@@ -200,6 +201,34 @@ export class UpdateOrderDto {
   @ValidateNested({ each: true })
   @Type(() => OrderPaymentDto)
   payments?: OrderPaymentDto[];
+
+  /**
+   * Whole-combined-order edit. Set by the Create Order screen when it hydrated a
+   * combined (diagnostic + radiology) order's BOTH sub-orders into one form (via
+   * `GET /orders/:id/sub-orders`) and is now saving the whole order back. The
+   * server reconciles the whole family at once: it diffs `items` PER SECTION
+   * against each sub-order (so a kept line is never duplicated onto the sibling),
+   * routes each line to its section's sub-order, re-prices + re-splits the
+   * billing per sub-order (collected money stays on the sub-order that collected
+   * it — only the delta is new), and — when a section is emptied AND carries no
+   * money — collapses the order back to a standalone single-section order. Ignored
+   * for a standalone order. Without it the legacy single-section / cross-section
+   * edit path runs unchanged.
+   */
+  @IsOptional()
+  @IsBoolean()
+  combinedEdit?: boolean;
+
+  /**
+   * Manual per-sub-order split (rupees) for the NEW money collected in this edit
+   * of a combined order. When omitted the new money is distributed across the
+   * sub-orders by their remaining balance (capped). Already-collected money is
+   * never moved by this field. Only honoured together with `combinedEdit`.
+   */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => SubOrderPaidSplitDto)
+  subOrderPaidSplit?: SubOrderPaidSplitDto;
 
   /**
    * Amount collected toward the patient's outstanding previous dues on this

@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 import {
   InvoicePartyType,
   InvoicePaymentStatus,
+  OrderKind,
+  OrderSection,
   OrderStatus,
   PaymentEntryType,
   PaymentMode,
@@ -79,6 +81,46 @@ interface ModeBuckets {
   bankTransfer: number;
   debitCard: number;
   creditCard: number;
+}
+
+/**
+ * Order-relation filter that scopes a Direct payment to one service section,
+ * mirroring `OrderService.buildOrderWhere` exactly so the Payments ledger agrees
+ * with the Finance reports. A combined CHILD sub-order is matched by its `section`
+ * field ALONE (so the two children of a combined order are mutually exclusive even
+ * if a stray cross-section item lands on one, and a refund-pending child still
+ * counts); a non-CHILD (STANDALONE) order is matched by its ITEMS. RADIOLOGY =
+ * radiology test/panel items; DIAGNOSTICS = lab test/panel or free-text `direct`.
+ */
+function sectionOrderWhere(
+  section: 'DIAGNOSTICS' | 'RADIOLOGY',
+): Prisma.OrderWhereInput {
+  const itemTypes: Prisma.OrderItemWhereInput['OR'] =
+    section === 'RADIOLOGY'
+      ? [
+          { branchRadiologyTestId: { not: null } },
+          { branchRadiologyPanelId: { not: null } },
+        ]
+      : [
+          { branchLabTestId: { not: null } },
+          { branchLabPanelId: { not: null } },
+          { direct: { not: null } },
+        ];
+  return {
+    OR: [
+      {
+        orderKind: OrderKind.CHILD,
+        section:
+          section === 'RADIOLOGY'
+            ? OrderSection.RADIOLOGY
+            : OrderSection.DIAGNOSTICS,
+      },
+      {
+        orderKind: { not: OrderKind.CHILD },
+        items: { some: { deletedAt: null, OR: itemTypes } },
+      },
+    ],
+  };
 }
 
 /**
@@ -411,7 +453,14 @@ export class FinancePaymentsService {
     };
     const and: Prisma.PaymentDetailsWhereInput[] = [];
 
-    if (q.branchId) where.branchId = q.branchId;
+    // Multi-branch selection wins; else a single branch; else all tenant branches
+    // (tenant-wide default). Every branch is ANDed with `tenantId`, so a foreign id
+    // matches nothing.
+    if (q.branchIds && q.branchIds.length > 0) {
+      where.branchId = { in: q.branchIds };
+    } else if (q.branchId) {
+      where.branchId = q.branchId;
+    }
 
     const range = this.dateRange(q.dateFrom, q.dateTo);
     if (range) {
@@ -431,6 +480,15 @@ export class FinancePaymentsService {
       orderWhere.externalReferralId = q.externalReferralId;
     if (q.userId) orderWhere.createdBy = q.userId;
     if (Object.keys(orderWhere).length) where.order = orderWhere;
+
+    // Section scope (combined branches). A Direct payment belongs to one order:
+    // its section is matched exactly as `OrderService.buildOrderWhere` matches it
+    // — a CHILD sub-order pinned to this section (catches a refund-pending child
+    // emptied of items), OR any order carrying this section's items (the common
+    // case, incl. single-section standalones). Added only when `section` is set,
+    // so the default ledger query is untouched. Invoice receipts are NOT
+    // section-scoped and are handled by `invoiceBaseWhere` (unchanged).
+    if (q.section) and.push({ order: sectionOrderWhere(q.section) });
 
     const s = q.search?.trim();
     if (s) {
@@ -474,7 +532,13 @@ export class FinancePaymentsService {
     };
     const and: Prisma.InvoicePaymentWhereInput[] = [];
 
-    if (q.branchId) where.branchId = q.branchId;
+    // Multi-branch selection wins; else a single branch; else all tenant branches.
+    // (Invoice receipts carry their own `branchId`, so they scope the same way.)
+    if (q.branchIds && q.branchIds.length > 0) {
+      where.branchId = { in: q.branchIds };
+    } else if (q.branchId) {
+      where.branchId = q.branchId;
+    }
 
     const range = this.dateRange(q.dateFrom, q.dateTo);
     if (range) where.paymentDate = range;

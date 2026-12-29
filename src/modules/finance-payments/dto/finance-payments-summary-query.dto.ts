@@ -6,6 +6,7 @@ import {
   IsString,
   IsUUID,
 } from 'class-validator';
+import { Transform, TransformFnParams } from 'class-transformer';
 import { PaymentMode } from '@prisma/client';
 
 /** Payment-type filter values (Direct order payment vs. Invoice receipt). */
@@ -34,6 +35,25 @@ export class FinancePaymentsSummaryQueryDto {
   @IsOptional()
   @IsUUID()
   branchId?: string;
+
+  /**
+   * Multi-branch filter (comma-separated branch ids). Scopes BOTH Direct and
+   * Invoice rows to these branches (combined) and takes precedence over the single
+   * `branchId`. Each is still AND-scoped to the caller's tenant, so a foreign id
+   * matches no rows. Empty/omitted = all tenant branches (this page is tenant-wide).
+   */
+  @IsOptional()
+  @Transform(({ value }: TransformFnParams): string[] | undefined => {
+    if (typeof value === 'string') {
+      return value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    return value as string[] | undefined;
+  })
+  @IsUUID('all', { each: true })
+  branchIds?: string[];
 
   /** Inclusive lower bound on the payment transaction date (ISO date/datetime). */
   @IsOptional()
@@ -89,4 +109,16 @@ export class FinancePaymentsSummaryQueryDto {
   @IsOptional()
   @IsUUID()
   userId?: string;
+
+  /**
+   * Service-section scope for combined branches. Narrows **Direct** (order)
+   * payments to one section (mirrors `OrderService.buildOrderWhere`): a child
+   * sub-order of that section, or a standalone order carrying that section's
+   * items. Invoice receipts are never section-scoped (an invoice can bundle
+   * both sections), so they are unaffected. Applied only when present — the
+   * unscoped ("All") query is unchanged.
+   */
+  @IsOptional()
+  @IsIn(['DIAGNOSTICS', 'RADIOLOGY'])
+  section?: 'DIAGNOSTICS' | 'RADIOLOGY';
 }

@@ -164,4 +164,34 @@ export class RadiologyTestController {
       tenantId,
     );
   }
+
+  /**
+   * Sync this Tenant Master Data radiology test to every branch that already
+   * holds a copy of it (the "second API" of the Business Admin edit → sync flow,
+   * mirroring the lab `sync-to-branches`). Overwrites each branch copy's
+   * business-owned fields while preserving its branch-editable ones, then
+   * refreshes the branch's Radiology Test List copies; a deleted test is removed
+   * from the branches. New tests are NOT pushed — branches pull those via "Import
+   * Master Data". Call after the edit/delete has been saved.
+   */
+  @Post(':radiologyTestId/sync-to-branches')
+  @RequirePermission(PERMISSION_KEYS.BA_MD_UPDATE_TEST)
+  @Audit({
+    module: AuditModule.LAB_TEST,
+    action: AuditAction.UPDATE,
+    description: 'Synchronised a radiology test to all branches',
+  })
+  syncToBranches(
+    @CurrentTenant() tenantId: string,
+    @CurrentUser('person_id') personId: string,
+    @Param('masterDataId') masterDataId: string,
+    @Param('radiologyTestId') radiologyTestId: string,
+  ) {
+    return this.radiologyTestService.propagateTestToAllBranches(
+      tenantId,
+      masterDataId,
+      radiologyTestId,
+      personId,
+    );
+  }
 }

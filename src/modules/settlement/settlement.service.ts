@@ -773,8 +773,15 @@ export class SettlementService {
     activeBranchId: string | null,
   ): Prisma.SettlementWhereInput {
     const where: Prisma.SettlementWhereInput = { tenantId, deletedAt: null };
-    const branchId = query.branchId ?? activeBranchId;
-    if (branchId) where.branchId = branchId;
+    // Multi-branch selection wins; else a single branch; else the active branch
+    // (default). Every branch is ANDed with `tenantId`, so a foreign id matches
+    // nothing.
+    if (query.branchIds && query.branchIds.length > 0) {
+      where.branchId = { in: query.branchIds };
+    } else {
+      const branchId = query.branchId ?? activeBranchId;
+      if (branchId) where.branchId = branchId;
+    }
     if (query.settlementType) where.partyType = query.settlementType;
     if (query.partyId) where.partyId = query.partyId;
     if (query.status) where.status = query.status;

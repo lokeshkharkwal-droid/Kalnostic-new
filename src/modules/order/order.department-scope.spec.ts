@@ -56,7 +56,7 @@ describe('OrderService.findAll — Order Console department visibility', () => {
     return Array.isArray(and) ? and : and ? [and] : [];
   };
 
-  it('scopes to the caller’s departments (unassigned OR their depts) when opted in', async () => {
+  it('scopes to the caller’s departments across BOTH service lines and via a combined parent’s children', async () => {
     resolveDepartmentIds.mockResolvedValue(['dept-a', 'dept-b']);
     const and = await andClausesFor(
       { scopeByDepartment: true, section: 'DIAGNOSTICS' },
@@ -70,16 +70,27 @@ describe('OrderService.findAll — Order Console department visibility', () => {
         { departmentId: { in: ['dept-a', 'dept-b'] } },
       ],
     };
+    // An item is visible across lab AND radiology (a radiology-only order has no
+    // lab item and must still be visible), and a combined order's item-less
+    // PARENT is visible when any CHILD sub-order has a visible item.
+    const itemDeptVisible = {
+      deletedAt: null,
+      OR: [
+        { branchLabTest: { is: deptVisible } },
+        { branchLabPanel: { is: deptVisible } },
+        { branchRadiologyTest: { is: deptVisible } },
+        { branchRadiologyPanel: { is: deptVisible } },
+      ],
+    };
     expect(and).toContainEqual({
-      items: {
-        some: {
-          deletedAt: null,
-          OR: [
-            { branchLabTest: { is: deptVisible } },
-            { branchLabPanel: { is: deptVisible } },
-          ],
+      OR: [
+        { items: { some: itemDeptVisible } },
+        {
+          childOrders: {
+            some: { deletedAt: null, items: { some: itemDeptVisible } },
+          },
         },
-      },
+      ],
     });
   });
 

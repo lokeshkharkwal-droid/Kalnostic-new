@@ -653,6 +653,28 @@ export class SubOrderOverpaymentException extends KaltrosException {
   }
 }
 
+/**
+ * 422 — an edit tried to add tests from the OTHER service section (e.g. a
+ * diagnostic test onto a radiology order) to an order whose bill can no longer be
+ * safely re-partitioned across its diagnostic + radiology sub-orders. This is only
+ * allowed while the order is still unbilled: no payment has been collected, no
+ * refund has been issued, and no order-level discount is in play (the bill would
+ * otherwise have to be re-split from an edit form that only loaded one section).
+ * The operator should finalize the current order and raise the other section as a
+ * separate order instead. Mirrors the "drafts & unpaid only" scope.
+ */
+export class CrossSectionEditNotAllowedException extends KaltrosException {
+  constructor(reason: string) {
+    super(
+      'CROSS_SECTION_EDIT_NOT_ALLOWED',
+      `Can't add tests from the other section to this order: ${reason}. ` +
+        'Finalize this order and create a separate order for the other section.',
+      { reason },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
 /** 404 — the order item does not exist on this order within the tenant. */
 export class OrderItemNotFoundException extends KaltrosException {
   constructor(orderId: string, itemId: string) {
