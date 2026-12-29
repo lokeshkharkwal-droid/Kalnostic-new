@@ -3,11 +3,14 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
   Put,
   Query,
+  UseGuards,
 } from '@nestjs/common';
 import { AuditAction, AuditModule } from '@prisma/client';
 import { BranchLabPanelService } from './branch-lab-panel.service';
@@ -16,7 +19,11 @@ import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
+import { PermissionGuard } from '../permissions/guards/permission.guard';
+import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
+import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
 import { Audit } from '../../common/decorators/audit.decorator';
+import { BulkDeleteDto } from '../../common/dto/bulk-delete.dto';
 import { ImportBranchLabPanelsDto } from './dto/import-branch-lab-panels.dto';
 import { ImportBranchLabPanelsByFilterDto } from './dto/import-branch-lab-panels-by-filter.dto';
 import { BulkImportBranchLabPanelsDto } from './dto/bulk-import-branch-lab-panels.dto';
@@ -190,6 +197,54 @@ export class BranchLabPanelController {
       this.requireBranch(profile),
       personId,
       dto,
+    );
+  }
+
+  /**
+   * Tell the "Delete Selected" popup which of the selected lab panels can be deleted,
+   * and why the others can't. Changes nothing.
+   */
+  @Post('bulk-delete/check')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionGuard)
+  @RequirePermission(PERMISSION_KEYS.BR_LPL_BULK_EDIT)
+  checkBulkRemove(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Body() dto: BulkDeleteDto,
+  ) {
+    return this.branchLabPanelService.checkBulkRemove(
+      tenantId,
+      this.requireBranch(profile),
+      dto.ids,
+    );
+  }
+
+  /**
+   * Soft-delete the selected lab panels that nothing else depends on; the response
+   * lists the ones left in place with the reasons.
+   */
+  @Post('bulk-delete')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionGuard)
+  @RequirePermission(PERMISSION_KEYS.BR_LPL_BULK_EDIT)
+  @Audit({
+    module: AuditModule.LAB_PANEL,
+    action: AuditAction.DELETE,
+    description: 'Bulk-removed branch lab panels',
+    captureBody: true,
+  })
+  bulkRemove(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Body() dto: BulkDeleteDto,
+  ) {
+    return this.branchLabPanelService.bulkRemove(
+      tenantId,
+      this.requireBranch(profile),
+      personId,
+      dto.ids,
     );
   }
 

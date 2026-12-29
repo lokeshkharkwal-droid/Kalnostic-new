@@ -313,11 +313,12 @@ export const BRANCH_EDITABLE_TEST_KEYS = [
 ] as const;
 
 /**
- * Columns the Site Admin template form has no input for. A template always holds
- * their default (0 / false), so re-syncing a tenant test from its template must
- * leave the tenant's own values alone instead of resetting them.
+ * Columns a re-sync from the Site Admin template never overwrites: the tenant's
+ * own values win. A first import still copies them from the template. Templates
+ * that predate these columns hold their default (0 / false), so overwriting would
+ * wipe what the tenant has entered.
  */
-const TEMPLATE_UNMANAGED_KEYS = [
+const TEMPLATE_SYNC_PRESERVED_KEYS = [
   'franchisePriceB2b',
   'emergencyPriceB2b',
   'isAllowPartialBilling',
@@ -3406,7 +3407,7 @@ export class LabTestService {
           // source/clonedFromId/templateSyncedAt/versionHistory). The template's
           // SITE_ADMIN classification is re-pointed at the tenant's own rows.
           const templateScalars = this.stripMeta(template);
-          for (const key of TEMPLATE_UNMANAGED_KEYS) {
+          for (const key of TEMPLATE_SYNC_PRESERVED_KEYS) {
             delete templateScalars[key];
           }
           await tx.labTest.update({

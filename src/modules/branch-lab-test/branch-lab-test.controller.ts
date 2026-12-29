@@ -3,11 +3,14 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
   Put,
   Query,
+  UseGuards,
 } from '@nestjs/common';
 import { AuditAction, AuditModule } from '@prisma/client';
 import { BranchLabTestService } from './branch-lab-test.service';
@@ -16,7 +19,11 @@ import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
+import { PermissionGuard } from '../permissions/guards/permission.guard';
+import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
+import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
 import { Audit } from '../../common/decorators/audit.decorator';
+import { BulkDeleteDto } from '../../common/dto/bulk-delete.dto';
 import { ImportBranchLabTestsDto } from './dto/import-branch-lab-tests.dto';
 import { ImportBranchLabTestsByFilterDto } from './dto/import-branch-lab-tests-by-filter.dto';
 import { BulkImportBranchLabTestsDto } from './dto/bulk-import-branch-lab-tests.dto';
@@ -194,6 +201,54 @@ export class BranchLabTestController {
       this.requireBranch(profile),
       personId,
       dto,
+    );
+  }
+
+  /**
+   * Tell the "Delete Selected" popup which of the selected lab tests can be deleted,
+   * and why the others can't. Changes nothing.
+   */
+  @Post('bulk-delete/check')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionGuard)
+  @RequirePermission(PERMISSION_KEYS.BR_LTL_BULK_EDIT)
+  checkBulkRemove(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Body() dto: BulkDeleteDto,
+  ) {
+    return this.branchLabTestService.checkBulkRemove(
+      tenantId,
+      this.requireBranch(profile),
+      dto.ids,
+    );
+  }
+
+  /**
+   * Soft-delete the selected lab tests that nothing else depends on; the response
+   * lists the ones left in place with the reasons.
+   */
+  @Post('bulk-delete')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionGuard)
+  @RequirePermission(PERMISSION_KEYS.BR_LTL_BULK_EDIT)
+  @Audit({
+    module: AuditModule.LAB_TEST,
+    action: AuditAction.DELETE,
+    description: 'Bulk-removed branch lab tests',
+    captureBody: true,
+  })
+  bulkRemove(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
+    @Body() dto: BulkDeleteDto,
+  ) {
+    return this.branchLabTestService.bulkRemove(
+      tenantId,
+      this.requireBranch(profile),
+      personId,
+      dto.ids,
     );
   }
 
