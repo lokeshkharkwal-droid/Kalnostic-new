@@ -117,7 +117,7 @@ describe('approve() freezes the signatories', () => {
     const m = makeApprove({ rowExists: true });
     await m.svc.approve('r1', 't1', 'A', 'actor', {});
     expect(m.updateMany).toHaveBeenCalledTimes(1);
-    const arg = (m.updateMany.mock.calls as unknown[][])[0][0] as {
+    const arg = (m.updateMany.mock.calls as unknown[][])[0]![0] as {
       where: unknown;
       data: Record<string, unknown>;
     };
@@ -128,7 +128,7 @@ describe('approve() freezes the signatories', () => {
     });
     expect(arg.data.signatories).toEqual([frozenSignatory]);
     expect(arg.data.approver).toEqual(frozenApprover);
-    const approvedAt = (m.update.mock.calls as unknown[][])[0][0] as {
+    const approvedAt = (m.update.mock.calls as unknown[][])[0]![0] as {
       data: { approvedAt: Date };
     };
     expect(arg.data.signatoriesFrozenAt).toBe(approvedAt.data.approvedAt);

@@ -5,9 +5,13 @@ meta {
 }
 
 get {
-  url: {{baseUrl}}/documents/{{documentId}}
+  url: {{baseUrl}}/documents/{{documentId}}?section=BUSINESS_ADMIN
   body: none
   auth: bearer
+}
+
+params:query {
+  section: BUSINESS_ADMIN
 }
 
 auth:bearer {
@@ -21,6 +25,11 @@ tests {
 }
 
 docs {
-  Fetch one document (its current/active version) by id, scoped to the caller's
-  tenant + active branch. 404 `DOCUMENT_NOT_FOUND` if missing or soft-deleted.
+  `section` (query, REQUIRED) picks whose documents to work with — `BRANCH_ADMIN`
+  (the JWT's active branch; none → 400 `DOCUMENT_BRANCH_REQUIRED`) or
+  `BUSINESS_ADMIN` (the whole business; the active branch is ignored). The sections
+  are independent: a document of the other one → 404. Missing/unknown → 400.
+
+  Fetch one document (its current/active version) by id, within the
+  section. 404 `DOCUMENT_NOT_FOUND` if missing or soft-deleted.
 }

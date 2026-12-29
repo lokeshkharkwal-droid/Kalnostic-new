@@ -861,7 +861,8 @@ export class BranchLabTestService implements OnModuleInit {
         where,
         skip: (page - 1) * limit,
         take: limit,
-        orderBy: { testName: 'asc' },
+        // `id` breaks name ties, so paging never repeats or skips a row.
+        orderBy: [{ testName: 'asc' }, { id: 'asc' }],
       }),
       this.prisma.branchLabTest.count({ where }),
     ]);

@@ -3,6 +3,7 @@ import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * The "one Default per group" rule for reference ranges. The group key is
@@ -18,6 +19,7 @@ describe('LabTestService — one Default per analyzer + method + unit + gender +
     {} as never,
     {} as never,
     {} as never,
+    sampleMasterStub(),
   );
   const priv = service as unknown as {
     assertParam: (p: unknown) => void;

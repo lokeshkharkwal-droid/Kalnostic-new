@@ -5,9 +5,13 @@ meta {
 }
 
 post {
-  url: {{baseUrl}}/documents
+  url: {{baseUrl}}/documents?section=BUSINESS_ADMIN
   body: json
   auth: bearer
+}
+
+params:query {
+  section: BUSINESS_ADMIN
 }
 
 headers {
@@ -36,6 +40,11 @@ tests {
 docs {
   🔒 **RBAC:** requires ANY of `business_admin:document_management__add_document`, `branch_admin:document_management__add_document` — enforced by `PermissionGuard` (`@RequirePermission` / `@RequireAnyPermission`). A caller whose effective permissions (user override ?? branch-role override ?? role baseline) lack this get **403 `PERMISSION_DENIED`**; the `business_admin` / `administrator` roles bypass all checks, so `{{businessAccessToken}}` (an admin) still succeeds here.
   
+  `section` (query, REQUIRED) picks whose documents to work with — `BRANCH_ADMIN`
+  (the JWT's active branch; none → 400 `DOCUMENT_BRANCH_REQUIRED`) or
+  `BUSINESS_ADMIN` (the whole business; the active branch is ignored). The sections
+  are independent: a document of the other one → 404. Missing/unknown → 400.
+
   Negative case: `documentType` must be one of the allowed enum values (`SOP`,
   `POLICY`, `FORM`, `CERTIFICATE`, `ACCREDITATION`, `QC_DOCUMENT`,
   `WORK_INSTRUCTION`, `OTHER`). `"MANUAL"` is not valid, so the validation pipe

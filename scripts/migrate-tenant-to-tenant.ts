@@ -63,6 +63,7 @@ import { DepartmentService } from '../src/modules/department/department.service'
 import { CategoryService } from '../src/modules/category/category.service';
 import { SubCategoryService } from '../src/modules/sub-category/sub-category.service';
 import { MasterDataService } from '../src/modules/master-data/master-data.service';
+import { SampleMasterService } from '../src/modules/sample-master/sample-master.service';
 
 const logger = new Logger('TenantCopyMigration');
 
@@ -157,6 +158,7 @@ async function main(): Promise<void> {
   const categoryService = app.get(CategoryService);
   const subCategoryService = app.get(SubCategoryService);
   const masterDataService = app.get(MasterDataService);
+  const sampleMaster = app.get(SampleMasterService);
 
   const report = {
     users: newReport(),
@@ -258,6 +260,7 @@ async function main(): Promise<void> {
       srcTenantId,
       destTenantId,
       masterDataService,
+      sampleMaster,
       deptIdMap,
       catIdMap,
       subIdMap,
@@ -875,6 +878,7 @@ async function copyMasterData(
   srcTenantId: string,
   destTenantId: string,
   masterDataService: MasterDataService,
+  sampleMaster: SampleMasterService,
   deptIdMap: Map<string, string>,
   catIdMap: Map<string, string>,
   subIdMap: Map<string, string>,
@@ -997,8 +1001,15 @@ async function copyMasterData(
 
         const samples = samplesByTest.get(test.id) ?? [];
         if (samples.length) {
+          // Tenant A's Sample Name / Type ids mean nothing in B: match the names to B's lists, adding what is missing.
+          const resolved = await sampleMaster.resolveSamplesInTx(
+            tx,
+            destTenantId,
+            samples,
+            'ADD_MISSING',
+          );
           await tx.labTestSample.createMany({
-            data: samples.map((s) => ({
+            data: resolved.map((s) => ({
               ...stripKeys(s, CHILD_META),
               tenantId: destTenantId,
               branchId: null,

@@ -8,6 +8,7 @@ import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { CreateLabTestDto } from './dto/create-lab-test.dto';
 import { UpdateLabTestDto } from './dto/update-lab-test.dto';
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * A SITE_ADMIN template lab test may carry a department / category /
@@ -167,6 +168,7 @@ describe('LabTestService — template classification', () => {
       departmentService as unknown as DepartmentService,
       categoryService as unknown as CategoryService,
       subCategoryService as unknown as SubCategoryService,
+      sampleMasterStub(),
     );
     // Child-row plumbing is out of scope here.
     const spyable = service as unknown as Record<string, unknown>;
@@ -471,6 +473,41 @@ describe('LabTestService — template classification', () => {
       categoryId: 'tenant-sa-cat',
       subCategoryId: 'tenant-sa-sub',
     });
+  });
+
+  it('syncTemplates pulls the template prices but leaves the fields the Site Admin form does not have', async () => {
+    prisma.labTest.findMany.mockResolvedValueOnce([
+      {
+        id: 'tenant-test',
+        tenantId: TENANT,
+        branchId: null,
+        testName: 'CBC Test',
+        clonedFromId: 'tpl-1',
+        versionHistory: [],
+      },
+    ]);
+    prisma.labTest.findFirst.mockResolvedValueOnce({
+      ...template(),
+      franchisePrice: 70,
+      emergencyPrice: 90,
+      franchisePriceB2b: 0,
+      emergencyPriceB2b: 0,
+      isAllowPartialBilling: false,
+    });
+
+    await service.syncTemplates(TENANT, 'actor-1', { masterDataId: 'md-1' });
+
+    const [[{ data }]] = prisma.labTest.update.mock.calls as [
+      [{ data: Record<string, unknown> }],
+    ];
+    expect(data).toMatchObject({ franchisePrice: 70, emergencyPrice: 90 });
+    for (const key of [
+      'franchisePriceB2b',
+      'emergencyPriceB2b',
+      'isAllowPartialBilling',
+    ]) {
+      expect(data).not.toHaveProperty(key);
+    }
   });
 
   it('reports a classification clash as such, not as a test-name clash', () => {

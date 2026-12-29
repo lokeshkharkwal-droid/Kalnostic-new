@@ -14,7 +14,7 @@ export class ReferralOrderCreditLimitException extends KaltrosException {
   constructor(settingName: string, outstanding: number, creditLimit: number) {
     super(
       'REFERRAL_CREDIT_LIMIT_REACHED',
-      `This referral's outstanding balance (${outstanding}) has reached its credit limit (${creditLimit}). Clear the outstanding before creating a new order.`,
+      `This referral's outstanding balance (${outstanding}) has reached its credit limit (${creditLimit}). Unpaid orders that are not yet on a fully paid invoice count towards it. To clear it, create an invoice for those orders in Finance (Reports → Outstandings, B2B tab) and record the panel's payment on it, or ask an admin to raise the credit limit.`,
       { settingName, outstanding, creditLimit },
       HttpStatus.UNPROCESSABLE_ENTITY,
     );

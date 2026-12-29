@@ -5,8 +5,45 @@ import {
   TransferStatus,
 } from '@prisma/client';
 import { ReRunFreshService } from './re-run-fresh.service';
-import { ReRunFreshNotAllowedException } from './exceptions/accession.exceptions';
+import {
+  NoSampleAssignedException,
+  ReRunFreshNotAllowedException,
+} from './exceptions/accession.exceptions';
+import {
+  findSampleMismatches,
+  type SampleMismatch,
+} from './utils/sample-match.util';
 import { LabReportNotFoundException } from '../lab-report/exceptions/lab-report.exceptions';
+
+// The match rule has its own spec; here it says which tubes are out of date.
+jest.mock('./utils/sample-match.util', () => ({
+  ...jest.requireActual<object>('./utils/sample-match.util'),
+  findSampleMismatches: jest.fn(),
+}));
+beforeEach(() => {
+  jest.mocked(findSampleMismatches).mockReset().mockResolvedValue(new Map());
+});
+const outdated = (sampleId: string): Map<string, SampleMismatch> =>
+  new Map([
+    [
+      sampleId,
+      {
+        sampleId,
+        accessionNo: 'ACC-1',
+        barcode: '10001',
+        testName: 'Glucose',
+        oldName: 'Serum-Gel',
+        required: {
+          labTestSampleId: 'def-2',
+          sampleNameId: 'n2',
+          sampleName: 'WB-EDTA',
+          sampleTypeId: null,
+          sampleType: 'Whole Blood',
+          containerType: null,
+        },
+      },
+    ],
+  ]);
 
 /**
  * Re-run with a fresh sample.
@@ -825,5 +862,38 @@ describe('ReRunFreshService.rerunFresh — mixed tests of one order', () => {
     expect(m.samples.returnCopyToOrigin).toHaveBeenCalledTimes(1);
     expect(m.tx.sampleTransfer.update).toHaveBeenCalledTimes(1);
     expect(m.tx.orderSample.updateMany).toHaveBeenCalledTimes(1); // only the in-house tube loses its barcode
+  });
+});
+
+describe('ReRunFreshService — the Sample Name of the test was changed after the tube was collected', () => {
+  it('eligibility: an in-house tube is refused with "No Sample Assigned" and both names', async () => {
+    jest.mocked(findSampleMismatches).mockResolvedValue(outdated('s1'));
+    const m = build([report('r1')], [tube('s1', 'item-r1')]);
+    const [test] = (await m.service.eligibility(T, B, 'r1')).tests;
+    expect(test).toMatchObject({ eligible: false, kind: null });
+    expect(test!.reason).toContain('No Sample Assigned');
+    expect(test!.reason).toContain('WB-EDTA');
+    expect(test!.reason).toContain('Serum-Gel, barcode 10001');
+  });
+
+  it('the re-run itself is refused with its own error code and changes nothing', async () => {
+    jest.mocked(findSampleMismatches).mockResolvedValue(outdated('s1'));
+    const m = build([report('r1')], [tube('s1', 'item-r1')]);
+    const error = await m.run(['r1']).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(NoSampleAssignedException);
+    expect((error as NoSampleAssignedException).errorCode).toBe(
+      'NO_SAMPLE_ASSIGNED',
+    );
+    expect(m.order).toEqual(['lock']);
+  });
+
+  it('a tube received from another branch is still sent back: its sender draws the new one', async () => {
+    jest.mocked(findSampleMismatches).mockResolvedValue(outdated('s1'));
+    const m = build(
+      [report('r1')],
+      [tube('s1', 'item-r1', { sourceTransferId: 'tr-1' })],
+    );
+    const [test] = (await m.service.eligibility(T, B, 'r1')).tests;
+    expect(test).toMatchObject({ eligible: true, reason: null });
   });
 });

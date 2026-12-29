@@ -5,9 +5,13 @@ meta {
 }
 
 patch {
-  url: {{baseUrl}}/documents/{{documentId}}
+  url: {{baseUrl}}/documents/{{documentId}}?section=BUSINESS_ADMIN
   body: json
   auth: bearer
+}
+
+params:query {
+  section: BUSINESS_ADMIN
 }
 
 headers {
@@ -41,6 +45,11 @@ tests {
 docs {
   🔒 **RBAC:** requires ANY of `business_admin:document_management__update_document`, `branch_admin:document_management__update_document` — enforced by `PermissionGuard` (`@RequirePermission` / `@RequireAnyPermission`). A caller whose effective permissions (user override ?? branch-role override ?? role baseline) lack this get **403 `PERMISSION_DENIED`**; the `business_admin` / `administrator` roles bypass all checks, so `{{businessAccessToken}}` (an admin) still succeeds here.
   
+  `section` (query, REQUIRED) picks whose documents to work with — `BRANCH_ADMIN`
+  (the JWT's active branch; none → 400 `DOCUMENT_BRANCH_REQUIRED`) or
+  `BUSINESS_ADMIN` (the whole business; the active branch is ignored). The sections
+  are independent: a document of the other one → 404. Missing/unknown → 400.
+
   Edit a document. **Every edit creates a new preserved version.** The current
   row is updated in place AND a fresh immutable snapshot is appended; all earlier
   snapshots remain read-only (use List Document Versions to see them).
@@ -49,8 +58,8 @@ docs {
     document → 409 `DOCUMENT_VERSION_CONFLICT` if it was used before (including
     the current version). This is what makes every save a new version.
   - All other fields are optional — omitted fields keep their current value.
-  - Changing `documentNumber` to one already used by another active document in
-    the branch → 409 `DOCUMENT_NUMBER_CONFLICT`.
+  - Changing `documentNumber` to one already used by another active document of
+    the section → 409 `DOCUMENT_NUMBER_CONFLICT`.
   - `fileName` / `fileUrl` — replace the attached file by uploading the new one
     via **Uploads → Upload Attachment** and sending its `url` as `fileUrl` (+ the
     original name as `fileName`). `fileUrl` must be a valid URL → 400

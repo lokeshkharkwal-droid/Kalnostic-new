@@ -337,6 +337,13 @@ enum DocumentType {
   OTHER
 }
 
+/// The console a controlled document belongs to. The two sections never share a
+/// document: each reads and changes only its own.
+enum DocumentSection {
+  BRANCH_ADMIN
+  BUSINESS_ADMIN
+}
+
 /// Lifecycle state of a controlled document.
 enum DocumentStatus {
   DRAFT
@@ -594,6 +601,8 @@ enum LabMetaCodeType {
   METHOD
   RESULT_UNIT
   SAMPLE_TYPE
+  /// Standard sample names (`codeType` STANDARD) copied to every new tenant's Sample Names list (`SampleMasterEntry`).
+  SAMPLE_NAME
   RESULT_VALUE
   GENDER
   GENDER_OPTION
@@ -1703,6 +1712,10 @@ model UserBranchPermission {
   permissionKey String  @map("permission_key")
   allowed       Boolean
 
+  /// Whole-number percentage of a numeric permission (Miscellaneous › "Discount
+  /// allowed (%)"); NULL for every yes/no permission.
+  numberValue Int? @map("number_value")
+
   setBy String? @map("set_by")
 
   createdAt DateTime  @default(now()) @map("created_at")
@@ -1731,6 +1744,10 @@ model BranchRolePermission {
   moduleKey     String   @map("module_key")
   permissionKey String   @map("permission_key")
   allowed       Boolean
+
+  /// Whole-number percentage of a numeric permission (Miscellaneous › "Discount
+  /// allowed (%)"); NULL for every yes/no permission.
+  numberValue Int? @map("number_value")
 
   setBy String? @map("set_by")
 
@@ -2404,8 +2421,9 @@ model Category {
   @@map("categories")
 }
 
-/// A controlled document (SOP, policy, certificate, etc.). Tenant-scoped +
-/// branch-level (CLAUDE.md §4.6). This row is the **current/active** version —
+/// A controlled document (SOP, policy, certificate, etc.) of ONE section: Branch
+/// Admin (branch-level) or Business Admin (tenant-level). Tenant-scoped (CLAUDE.md
+/// §4.6). This row is the **current/active** version —
 /// it is updated in place on every edit to mirror the newest version, while an
 /// immutable snapshot of every version (including the current one) is preserved
 /// in `DocumentVersion`. Catalogue links (`category`, `department`) are Prisma
@@ -2415,12 +2433,21 @@ model Document {
   id       String @id @default(uuid())
   tenantId String @map("tenant_id")
 
-  /// Owning branch for branch-level documents (Branch Admin). NULL for
-  /// tenant-level documents managed by a Business Admin (no active branch).
+  /// The console that owns the document. Always set by the caller's page, never
+  /// inferred from the session's branch.
+  section DocumentSection
+
+  /// Owning branch: always set for BRANCH_ADMIN, always NULL for BUSINESS_ADMIN
+  /// (`documents_section_branch_check` in prisma/rls.sql).
   branchId String? @map("branch_id")
 
-  /// Required human-facing document number. Unique per branch among active rows
-  /// (partial unique index in prisma/rls.sql).
+  /// Set only on the Business Admin copies made when the sections were separated:
+  /// the Branch Admin document it was copied from (logical ref; not kept in sync).
+  copiedFromId String? @map("copied_from_id")
+
+  /// Required human-facing document number. Unique among active rows per branch
+  /// (BRANCH_ADMIN) or per tenant (BUSINESS_ADMIN) — partial unique indexes in
+  /// prisma/rls.sql.
   documentNumber String       @map("document_number")
   documentType   DocumentType @map("document_type")
   title          String
@@ -2895,18 +2922,27 @@ model LabTest {
   allowProvisionalReport Boolean @default(false) @map("allow_provisional_report")
 
   // Pricing (integer minor units)
-  priceMsrp            Int     @default(0) @map("price_msrp")
-  priceMaximum         Int     @default(0) @map("price_maximum")
-  priceMinimum         Int     @default(0) @map("price_minimum")
-  priceOriginal        Int     @default(0) @map("price_original")
-  franchisePrice       Int     @default(0) @map("franchise_price")
-  emergencyPrice       Int     @default(0) @map("emergency_price")
+  priceMsrp             Int     @default(0) @map("price_msrp")
+  priceMaximum          Int     @default(0) @map("price_maximum")
+  priceMinimum          Int     @default(0) @map("price_minimum")
+  priceOriginal         Int     @default(0) @map("price_original")
+  // Walk-in / B2B pairs. `franchisePrice` and `emergencyPrice` are the original
+  // single columns, shown as "… – Walk-in". Emergency Pricing bills
+  // `emergencyPrice` on every order; the B2B columns are stored and shown only.
+  // Franchisee prices are Business Admin owned; emergency prices are editable
+  // by the branch.
+  franchisePrice        Int     @default(0) @map("franchise_price")
+  franchisePriceB2b     Int     @default(0) @map("franchise_price_b2b")
+  emergencyPrice        Int     @default(0) @map("emergency_price")
+  emergencyPriceB2b     Int     @default(0) @map("emergency_price_b2b")
   // Per-order commission for Fixed Amount / Order Wise referral commission
   // (doc §9.2). NULL = not set yet (shown as "—"), distinct from an actual ₹0.
-  commissionPrice      Int?    @map("commission_price")
-  discountCapPct       Int     @default(0) @map("discount_cap_pct")
-  isAllowPriceOverride Boolean @default(false) @map("is_allow_price_override")
-  isAllowDiscounts     Boolean @default(true) @map("is_allow_discounts")
+  commissionPrice       Int?    @map("commission_price")
+  discountCapPct        Int     @default(0) @map("discount_cap_pct")
+  isAllowPriceOverride  Boolean @default(false) @map("is_allow_price_override")
+  isAllowDiscounts      Boolean @default(true) @map("is_allow_discounts")
+  // Stored and shown only: nothing in Registration reads it yet.
+  isAllowPartialBilling Boolean @default(false) @map("is_allow_partial_billing")
 
   // TAT
   tatMinValue Int?     @map("tat_min_value")
@@ -3034,8 +3070,10 @@ model LabTest {
 }
 
 /// A sample requirement for a lab test. Many per test; at most one `isDefault`
-/// per test (partial unique index in prisma/rls.sql). `sampleNameId` is a nullable
-/// logical ref to the (not-yet-built) sample-types catalogue.
+/// per test (partial unique index in prisma/rls.sql). `sampleNameId` / `sampleTypeId`
+/// are logical refs to the tenant's `SampleMasterEntry` rows (Accession Settings ›
+/// Sample Names / Sample Types); the text beside them is that entry's name. NULL ids =
+/// a SITE_ADMIN template, or a blank value.
 model LabTestSample {
   id        String  @id @default(uuid())
   // NULL when the parent lab test is a SITE_ADMIN template.
@@ -3044,6 +3082,7 @@ model LabTestSample {
   labTestId String  @map("lab_test_id")
 
   sampleNameId               String?        @map("sample_name_id")
+  sampleTypeId               String?        @map("sample_type_id")
   sampleName                 String?        @map("sample_name")
   sampleType                 String?        @map("sample_type")
   containerType              ContainerType? @map("container_type")
@@ -3065,8 +3104,42 @@ model LabTestSample {
   @@index([tenantId])
   @@index([branchId])
   @@index([labTestId])
+  @@index([sampleNameId])
+  @@index([sampleTypeId])
   @@index([deletedAt])
   @@map("lab_test_samples")
+}
+
+/// Which list a `SampleMasterEntry` belongs to.
+enum SampleMasterKind {
+  SAMPLE_NAME
+  SAMPLE_TYPE
+}
+
+/// One Sample Name or Sample Type of a tenant: the single source for the Sample Name / Sample Type dropdowns of Add / Edit
+/// Test, managed in Business Admin › Business Settings › Accession Settings. Tenant-level (every branch shares it).
+/// `normalizedKey` is the name in lower case with punctuation and spaces folded (`sampleKey()`); it is unique per tenant and
+/// kind among rows that are not deleted (partial unique index in prisma/rls.sql), so "Serum-Gel" and "serum gel" cannot both
+/// exist. `isActive` = false (disabled) hides it from the dropdowns; tests that already use it keep it. A delete is soft, so
+/// old orders keep pointing at the entry they were collected with. RLS policy in prisma/rls.sql.
+model SampleMasterEntry {
+  id       String @id @default(uuid())
+  tenantId String @map("tenant_id")
+
+  kind          SampleMasterKind
+  name          String
+  normalizedKey String           @map("normalized_key")
+  isActive      Boolean          @default(true) @map("is_active")
+
+  createdBy String?   @map("created_by")
+  updatedBy String?   @map("updated_by")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([tenantId, kind])
+  @@index([deletedAt])
+  @@map("sample_master_entries")
 }
 
 /// A result parameter for a lab test. `parameterCode` is unique per test among
@@ -3521,18 +3594,27 @@ model BranchLabTest {
   allowProvisionalReport Boolean @default(false) @map("allow_provisional_report")
 
   // Pricing (integer minor units)
-  priceMsrp            Int     @default(0) @map("price_msrp")
-  priceMaximum         Int     @default(0) @map("price_maximum")
-  priceMinimum         Int     @default(0) @map("price_minimum")
-  priceOriginal        Int     @default(0) @map("price_original")
-  franchisePrice       Int     @default(0) @map("franchise_price")
-  emergencyPrice       Int     @default(0) @map("emergency_price")
+  priceMsrp             Int     @default(0) @map("price_msrp")
+  priceMaximum          Int     @default(0) @map("price_maximum")
+  priceMinimum          Int     @default(0) @map("price_minimum")
+  priceOriginal         Int     @default(0) @map("price_original")
+  // Walk-in / B2B pairs. `franchisePrice` and `emergencyPrice` are the original
+  // single columns, shown as "… – Walk-in". Emergency Pricing bills
+  // `emergencyPrice` on every order; the B2B columns are stored and shown only.
+  // Franchisee prices are Business Admin owned; emergency prices are editable
+  // by the branch.
+  franchisePrice        Int     @default(0) @map("franchise_price")
+  franchisePriceB2b     Int     @default(0) @map("franchise_price_b2b")
+  emergencyPrice        Int     @default(0) @map("emergency_price")
+  emergencyPriceB2b     Int     @default(0) @map("emergency_price_b2b")
   // Per-order commission for Fixed Amount / Order Wise referral commission
   // (doc §9.2). NULL = not set yet (shown as "—"), distinct from an actual ₹0.
-  commissionPrice      Int?    @map("commission_price")
-  discountCapPct       Int     @default(0) @map("discount_cap_pct")
-  isAllowPriceOverride Boolean @default(false) @map("is_allow_price_override")
-  isAllowDiscounts     Boolean @default(true) @map("is_allow_discounts")
+  commissionPrice       Int?    @map("commission_price")
+  discountCapPct        Int     @default(0) @map("discount_cap_pct")
+  isAllowPriceOverride  Boolean @default(false) @map("is_allow_price_override")
+  isAllowDiscounts      Boolean @default(true) @map("is_allow_discounts")
+  // Stored and shown only: nothing in Registration reads it yet.
+  isAllowPartialBilling Boolean @default(false) @map("is_allow_partial_billing")
 
   // Effective selling price for this list (minor units). Seeded on import
   // (= priceMsrp) and on New-List creation (source column × % or copied as-is).
@@ -7980,6 +8062,10 @@ model LabReport {
   /// report is returned for a repeat and when it is re-run.
   excludedNoteSections String[] @default([]) @map("excluded_note_sections")
 
+  /// Set when a new sample was assigned to this test while it already had a result (the test's Sample Name had changed): the
+  /// values belong to the OLD tube, so the report can only be re-run until then. Cleared by the Re-run. Null = no such block.
+  rerunRequiredAt DateTime? @map("rerun_required_at")
+
   /// Whether the technician (or the approval, which freezes the default) has
   /// settled which Notes sections print. False = no choice yet: the branch's
   /// Technician setting (`TechnicianSetting.isLabTestNotesSelectable` for a test
@@ -8408,11 +8494,11 @@ model LabReportVersion {
 
   /// NULL while live. Set when a newer update replaces it, the final Approve
   /// supersedes it, a Re-Run withdraws it or a Reject rejects it.
-  endState   LabReportVersionEndState? @map("end_state")
-  endedAt    DateTime?                 @map("ended_at")
-  endedById  String?                   @map("ended_by_id")
+  endState  LabReportVersionEndState? @map("end_state")
+  endedAt   DateTime?                 @map("ended_at")
+  endedById String?                   @map("ended_by_id")
   /// Free text for the Audit Trail view only; never printed (for a Reject: the technician's reason).
-  endNote    String?                   @map("end_note")
+  endNote   String?                   @map("end_note")
 
   /// "Update Results" (CR-04 v4.0): the version was corrected in place, with no new version. Only the last
   /// time and person are kept here; the old and new values of each correction are in `lab_report_history`
@@ -9094,7 +9180,7 @@ model PaymentDetails {
   // Settlement links that consolidated this collected payment (back-relation).
   // A payment may back multiple active links (partial re-settlement); it is
   // ineligible for a new settlement once its collected amount is fully reserved.
-  settlementLinks SettlementSourcePayment[]
+  settlementLinks  SettlementSourcePayment[]
 
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
@@ -9430,7 +9516,11 @@ model OrderSample {
   barcode        String? @map("barcode")
   orderIdBarcode String? @map("order_id_barcode")
 
-  // Sample identity (snapshotted from the resolved LabTestSample).
+  // Sample identity (snapshotted from the resolved LabTestSample). The ids point at the tenant's `SampleMasterEntry` rows
+  // (logical refs). The TEXT is what was printed on the tube, so a later rename in Accession Settings never changes it; the
+  // ids say it is still the same sample.
+  sampleNameId     String?        @map("sample_name_id")
+  sampleTypeId     String?        @map("sample_type_id")
   sampleName       String?        @map("sample_name")
   sampleType       String?        @map("sample_type")
   containerType    ContainerType? @map("container_type")
@@ -9494,6 +9584,10 @@ model OrderSample {
   /// has a barcode again it lets the search say "replaced by <new barcode>". Written only when the sample had a barcode.
   barcodeBeforeRepeat String? @map("barcode_before_repeat")
 
+  /// When this row last took a DIFFERENT Sample Name than the tube it was collected with: a new sample was assigned after the
+  /// test's Sample Name changed ("No Sample Assigned"), or it was collected again after a Repeat under the new name. Null = never.
+  sampleReassignedAt DateTime? @map("sample_reassigned_at")
+
   tests         OrderSampleTest[]
   statusHistory OrderSampleStatusHistory[]
   transfers     SampleTransfer[]
@@ -9509,6 +9603,8 @@ model OrderSample {
   @@index([orderId])
   @@index([labTestId])
   @@index([labTestSampleId])
+  @@index([sampleNameId])
+  @@index([sampleTypeId])
   @@index([departmentId])
   @@index([status])
   @@index([barcode])

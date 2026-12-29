@@ -1,5 +1,8 @@
 import { UsersService } from './users.service';
-import { ModuleNotAssignedToUserException } from './exceptions/users.exceptions';
+import {
+  InvalidModuleKeyException,
+  ModuleNotAssignedToUserException,
+} from './exceptions/users.exceptions';
 import { MODULE_PERMISSION_CATALOG } from '../permissions/constants/module-permissions.constant';
 
 /**
@@ -13,6 +16,8 @@ import { MODULE_PERMISSION_CATALOG } from '../permissions/constants/module-permi
 const TENANT = 't1';
 const PERSON = 'p1';
 const BRANCH = 'b1';
+const MISC_DISCOUNT = 'miscellaneous:discount_allowed';
+const MISC_PRINT = 'miscellaneous:access_to_print_restricted_reports';
 const ALL_BRANCH_MODULES = [
   'branch_admin',
   'business_admin',
@@ -39,8 +44,16 @@ function firstKey(moduleKey: string): string {
 
 function makeService(opts: {
   enabledModules: string[];
-  userOverrides?: { permissionKey: string; allowed: boolean }[];
-  branchRoleOverrides?: { permissionKey: string; allowed: boolean }[];
+  userOverrides?: {
+    permissionKey: string;
+    allowed: boolean;
+    numberValue?: number;
+  }[];
+  branchRoleOverrides?: {
+    permissionKey: string;
+    allowed: boolean;
+    numberValue?: number;
+  }[];
   hasProfile?: boolean;
   defaultModuleId?: string | null;
   role?: { key: string; name: string };
@@ -275,11 +288,101 @@ describe('UsersService permissions — assigned modules are the ceiling', () => 
       expect([...new Set(rows.map((r) => r.moduleKey))].sort()).toEqual([
         'branch_admin',
         'finance',
+        // Not a module: always listed (last), whatever the user is assigned.
+        'miscellaneous',
       ]);
+      expect(rows.slice(-6).map((r) => r.moduleKey)).toEqual(
+        Array(6).fill('miscellaneous'),
+      );
+    });
+
+    it("resolves Miscellaneous as user value ?? role's value", async () => {
+      const { service } = makeService({
+        enabledModules: ['finance'],
+        userOverrides: [{ permissionKey: MISC_PRINT, allowed: false }],
+        branchRoleOverrides: [
+          { permissionKey: MISC_PRINT, allowed: true },
+          { permissionKey: MISC_DISCOUNT, allowed: true, numberValue: 20 },
+        ],
+      });
+
+      const rows = await service.getBranchPermissions(TENANT, PERSON, BRANCH);
+
+      const byKey = new Map(rows.map((r) => [r.permissionKey, r]));
+      expect(byKey.get(MISC_PRINT)).toMatchObject({
+        allowed: false,
+        baseline: true,
+      });
+      expect(byKey.get(MISC_DISCOUNT)).toMatchObject({
+        value: 20,
+        baselineValue: 20,
+      });
+    });
+
+    it('never reaches getMyPermissions, even when set', async () => {
+      const { service } = makeService({
+        enabledModules: ['finance'],
+        userOverrides: [
+          { permissionKey: MISC_PRINT, allowed: true },
+          { permissionKey: MISC_DISCOUNT, allowed: true, numberValue: 20 },
+        ],
+      });
+
+      const res = await service.getMyPermissions(TENANT, PERSON, BRANCH);
+
+      expect(moduleKeysOf(res)).toEqual(['finance']);
+      expect(res.allowed.some((k) => k.startsWith('miscellaneous'))).toBe(
+        false,
+      );
     });
   });
 
   describe('updateBranchPermissions', () => {
+    const saveMisc = (
+      service: UsersService,
+      permissionKey: string,
+      value?: number,
+    ) =>
+      service.updateBranchPermissions(
+        TENANT,
+        PERSON,
+        {
+          branchId: BRANCH,
+          items: [
+            { moduleKey: 'miscellaneous', permissionKey, allowed: true, value },
+          ],
+        },
+        'actor',
+      );
+
+    it('stores a Miscellaneous number without needing a module', async () => {
+      const { service, tx } = makeService({ enabledModules: ['finance'] });
+
+      await saveMisc(service, MISC_DISCOUNT, 0);
+
+      expect(tx.userBranchPermission.createMany).toHaveBeenCalledWith({
+        data: [
+          expect.objectContaining({
+            moduleKey: 'miscellaneous',
+            permissionKey: MISC_DISCOUNT,
+            numberValue: 0,
+          }),
+        ],
+      });
+    });
+
+    it('rejects an unknown Miscellaneous key, and a user with no role here', async () => {
+      const { service } = makeService({ enabledModules: ['finance'] });
+      await expect(
+        saveMisc(service, 'miscellaneous:nope'),
+      ).rejects.toBeInstanceOf(InvalidModuleKeyException);
+
+      const none = makeService({ enabledModules: [], hasProfile: false });
+      await expect(saveMisc(none.service, MISC_PRINT)).rejects.toBeInstanceOf(
+        ModuleNotAssignedToUserException,
+      );
+    });
+
     it('rejects an override for an unassigned module', async () => {
       const { service, tx } = makeService({ enabledModules: ['branch_admin'] });
 

@@ -667,3 +667,81 @@ describe('sortHistoryRows - an auto-accepted tube: generate / collect / accept s
     ]);
   });
 });
+
+describe('resolveRetrieveTarget - a new sample under a changed Sample Name', () => {
+  const row = (
+    action: string,
+    fromStatus: S | null,
+    toStatus: S,
+    notes?: string,
+  ): RetrieveHistoryRow => ({
+    action,
+    fromStatus,
+    toStatus,
+    notes,
+  });
+  const before = [
+    row('generate', null, S.NEW),
+    row('collect', S.NEW, S.COLLECTED),
+    row('accept', S.COLLECTED, S.ACCEPTED),
+  ];
+
+  it('assigned: Accepted goes back to Collected, and no further (the old tube never returns)', () => {
+    const rows = [
+      ...before,
+      row(
+        'barcode-removed',
+        S.ACCEPTED,
+        S.ACCEPTED,
+        'Barcode removed: 1 (New sample assigned)',
+      ),
+      row('assign-new-sample', S.ACCEPTED, S.COLLECTED),
+      row('accept', S.COLLECTED, S.ACCEPTED),
+    ];
+    expect(resolveRetrieveTarget(rows, S.ACCEPTED)).toMatchObject({
+      target: S.COLLECTED,
+      consistent: true,
+      startsWithNewSample: false,
+    });
+    rows.push(row('retrieve', S.ACCEPTED, S.COLLECTED));
+    expect(resolveRetrieveTarget(rows, S.COLLECTED)).toMatchObject({
+      target: null,
+      consistent: true,
+      startsWithNewSample: true,
+    });
+  });
+
+  it('repeated, then collected under the new name: back to Repeat, but never to the old barcode', () => {
+    const rows = [
+      ...before,
+      row('repeat', S.ACCEPTED, S.REPEAT),
+      row('barcode-removed', S.REPEAT, S.REPEAT, barcodeRemovedNote('10001')),
+      row('collect', S.REPEAT, S.COLLECTED),
+      row('sample-name-updated', S.COLLECTED, S.COLLECTED),
+    ];
+    expect(resolveRetrieveTarget(rows, S.COLLECTED)).toMatchObject({
+      target: S.REPEAT,
+      startsWithNewSample: false,
+    });
+    rows.push(row('retrieve', S.COLLECTED, S.REPEAT));
+    expect(resolveRetrieveTarget(rows, S.REPEAT)).toMatchObject({
+      startsWithNewSample: true,
+      repeatBarcode: { known: false, barcode: null },
+    });
+  });
+
+  it('a later Repeat of the new tube is undone as usual, with its own barcode', () => {
+    const rows = [
+      ...before,
+      row('assign-new-sample', S.ACCEPTED, S.COLLECTED),
+      row('accept', S.COLLECTED, S.ACCEPTED),
+      row('repeat', S.ACCEPTED, S.REPEAT),
+      row('barcode-removed', S.REPEAT, S.REPEAT, barcodeRemovedNote('10002')),
+    ];
+    expect(resolveRetrieveTarget(rows, S.REPEAT)).toMatchObject({
+      target: S.ACCEPTED,
+      startsWithNewSample: false,
+      repeatBarcode: { known: true, barcode: '10002' },
+    });
+  });
+});

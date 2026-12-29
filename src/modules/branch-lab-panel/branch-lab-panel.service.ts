@@ -908,7 +908,8 @@ export class BranchLabPanelService {
         where,
         skip: (page - 1) * limit,
         take: limit,
-        orderBy: { panelName: 'asc' },
+        // `id` breaks name ties, so paging never repeats or skips a row.
+        orderBy: [{ panelName: 'asc' }, { id: 'asc' }],
       }),
       this.prisma.branchLabPanel.count({ where }),
     ]);

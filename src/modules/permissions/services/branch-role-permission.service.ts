@@ -13,6 +13,12 @@ import {
   roleBaselinePermissions,
 } from '../constants/module-permissions.constant';
 import {
+  MISCELLANEOUS_MODULE_KEY,
+  isMiscellaneousPermissionKey,
+  permissionNumberValue,
+  resolveMiscellaneousPermissions,
+} from '../constants/miscellaneous-permissions.constant';
+import {
   isValidModuleKey,
   moduleLabel,
 } from '../constants/system-modules.constant';
@@ -123,7 +129,7 @@ export class BranchRolePermissionService {
     const effectiveOf = (permissionKey: string): boolean =>
       overrideMap.get(permissionKey) ?? baseline.has(permissionKey);
 
-    return MODULE_PERMISSION_CATALOG.filter((e) =>
+    const modulePermissions = MODULE_PERMISSION_CATALOG.filter((e) =>
       enabledModules.has(e.moduleKey),
     ).map((e) => {
       const base = baseline.has(e.permissionKey);
@@ -141,6 +147,12 @@ export class BranchRolePermissionService {
           base,
       };
     });
+    // Miscellaneous is not a module, so it is always last and never gated by the
+    // branch's enabled modules.
+    return [
+      ...modulePermissions,
+      ...resolveMiscellaneousPermissions(overrides),
+    ];
   }
 
   /**
@@ -163,6 +175,12 @@ export class BranchRolePermissionService {
     );
 
     for (const item of dto.items) {
+      if (item.moduleKey === MISCELLANEOUS_MODULE_KEY) {
+        if (!isMiscellaneousPermissionKey(item.permissionKey)) {
+          throw new InvalidModuleKeyException(item.moduleKey);
+        }
+        continue;
+      }
       if (!isValidModuleKey(item.moduleKey)) {
         throw new InvalidModuleKeyException(item.moduleKey);
       }
@@ -188,6 +206,7 @@ export class BranchRolePermissionService {
             moduleKey: item.moduleKey,
             permissionKey: item.permissionKey,
             allowed: item.allowed,
+            numberValue: permissionNumberValue(item),
             setBy,
           })),
         });

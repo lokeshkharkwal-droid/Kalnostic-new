@@ -12,6 +12,7 @@ import {
   LabTestSample,
   OrderStatus,
   Prisma,
+  SampleMasterKind,
   SampleStatus,
   TransferKind,
   TransferStatus,
@@ -118,6 +119,9 @@ import {
   SampleDepartmentForbiddenException,
   InvalidSampleTransitionException,
   RetrieveBlockedException,
+  NoSampleAssignedForRepeatException,
+  BarcodeOfReplacedSampleException,
+  noSampleAssignedMessage,
   TransferWrongBranchException,
   SampleOrderCancelledException,
   BarcodeReservedByRepeatException,
@@ -178,9 +182,18 @@ import {
   BARCODE_REMOVED_ACTION,
   BARCODE_RESTORED_ACTION,
   BARCODE_RESTORE_SKIPPED_ACTION,
+  SAMPLE_NAME_UPDATED_ACTION,
   barcodeRemovedFrom,
   clearBarcodeForRepeatInTx,
+  outdatedBarcodeNotePrefix,
+  replacedBarcodeNotePrefix,
+  sampleNameUpdatedNote,
 } from './utils/repeat-barcode.util';
+import {
+  NOT_DRAWN_STATUSES,
+  findSampleMismatches,
+  identityOf,
+} from './utils/sample-match.util';
 import {
   latestMovementInto,
   resolveRetrieveTarget,
@@ -524,6 +537,8 @@ export class OrderSampleService {
           labTestSampleId: unit.sample.id,
           departmentId: unit.departmentId,
           accessionNo,
+          sampleNameId: unit.sample.sampleNameId ?? null,
+          sampleTypeId: unit.sample.sampleTypeId ?? null,
           sampleName: unit.sample.sampleName,
           sampleType: unit.sample.sampleType,
           containerType: unit.sample.containerType,
@@ -3973,6 +3988,7 @@ export class OrderSampleService {
    * @throws SampleBarcodeLockedException if a sample is out at another
    *   branch / partner / centre, or is a copy received from another branch
    * @throws ValidationException if a manual barcode is already in use
+   * @throws BarcodeOfReplacedSampleException if a manual barcode was on the tube a new sample replaced
    * @throws BarcodeReservedByRepeatException if a manual barcode was taken off a sample by a Repeat and that sample is still waiting for its new tube
    */
   async assignBarcode(
@@ -4071,6 +4087,39 @@ export class OrderSampleService {
             select: { id: true },
           });
           if (reserved) throw new BarcodeReservedByRepeatException(dto.barcode);
+          // The barcode of a tube drawn for a test's OLD Sample Name is never used again, on any sample: that tube still
+          // exists with the number on it. The one exception is a tube other tests of the group still use: a sample that was
+          // never replaced may join it. The value holds letters, digits and hyphens only (DTO), so it is no pattern.
+          const typed = dto.barcode.toLowerCase();
+          const stillInUse = samples.some(
+            (s) => s.barcode?.toLowerCase() === typed,
+          );
+          const replaced = await tx.orderSampleStatusHistory.findFirst({
+            where: {
+              tenantId,
+              deletedAt: null,
+              ...(stillInUse ? { sampleId: { in: ids } } : {}),
+              sample: { sampleReassignedAt: { not: null } },
+              OR: [
+                {
+                  action: BARCODE_REMOVED_ACTION,
+                  notes: {
+                    startsWith: replacedBarcodeNotePrefix(dto.barcode),
+                    mode: 'insensitive',
+                  },
+                },
+                {
+                  action: SAMPLE_NAME_UPDATED_ACTION,
+                  notes: {
+                    startsWith: outdatedBarcodeNotePrefix(dto.barcode),
+                    mode: 'insensitive',
+                  },
+                },
+              ],
+            },
+            select: { id: true },
+          });
+          if (replaced) throw new BarcodeOfReplacedSampleException(dto.barcode);
         }
         value = dto.barcode;
       } else if (branchId) {
@@ -4497,6 +4546,34 @@ export class OrderSampleService {
         ? await this.reportsToResetOnRepeat(tx, tenantId, sample)
         : [];
 
+    // "No Sample Assigned": the test's Sample Name was changed after this tube was collected, so the tube and its barcode
+    // belong to the old name. A new sample is assigned first (`SampleAssignmentService`). Only for a tube in this branch's own
+    // hands: one sent back by, or received from, another branch is collected again by its sender, under the new name.
+    if (
+      action === 'repeat' &&
+      !note.system &&
+      !note.freshRerun &&
+      !sentReturnAction &&
+      !sample.sourceTransferId &&
+      !isTransferredStatus(sample.status) &&
+      !NOT_DRAWN_STATUSES.includes(sample.status)
+    ) {
+      const outdated = (
+        await findSampleMismatches(tx, tenantId, [sample.id])
+      ).get(sample.id);
+      if (outdated) {
+        throw new NoSampleAssignedForRepeatException(
+          sample.status,
+          noSampleAssignedMessage(outdated),
+        );
+      }
+    }
+    // A repeated tube is drawn again now: it takes the Sample Name the test asks for today, not the one it was ordered with.
+    const renewed =
+      action === 'collect' && sample.repeatBatchId && !sample.barcode
+        ? (await findSampleMismatches(tx, tenantId, [sample.id])).get(sample.id)
+        : undefined;
+
     // Claim the row on the status we validated against. Two concurrent requests
     // (double-click Send / Accept / Retrieve) both read the same status; the
     // second blocks on this row lock until the first commits, then re-checks the
@@ -4539,11 +4616,17 @@ export class OrderSampleService {
       await this.recallTransfersForSampleInTx(tx, tenantId, personId, sample);
     }
 
-    const built = build(sample);
+    const newIdentity = renewed ? identityOf(renewed.required) : null;
+    const built = build(
+      newIdentity ? { ...sample, ...newIdentity, tubeType: null } : sample,
+    );
     const originBranch = sample.originBranchId ?? sample.branchId;
     const updated = await tx.orderSample.update({
       where: { id: sample.id },
       data: {
+        ...(newIdentity
+          ? { ...newIdentity, sampleReassignedAt: new Date() }
+          : {}),
         ...built.data,
         status: toStatus,
         previousStatus: sample.status,
@@ -4597,6 +4680,25 @@ export class OrderSampleService {
         changedBy: personId,
       },
     });
+    if (renewed) {
+      await tx.orderSampleStatusHistory.create({
+        data: {
+          tenantId,
+          branchId: sample.branchId,
+          sampleId: sample.id,
+          action: SAMPLE_NAME_UPDATED_ACTION,
+          fromStatus: toStatus,
+          toStatus,
+          notes: sampleNameUpdatedNote(
+            sample.barcodeBeforeRepeat,
+            renewed.oldName,
+            renewed.required.sampleName,
+          ),
+          changedBy: personId,
+          createdAt: new Date(Date.now() + 1), // after the collect line
+        },
+      });
+    }
     if (recallInfo) {
       await this.writeRecallAuditInTx(tx, tenantId, personId, note, recallInfo);
     }
@@ -5024,6 +5126,10 @@ export class OrderSampleService {
       }),
     );
     const replay = resolveRetrieveTarget(historyRows, sample.status);
+    // The tube before this one was drawn for the test's OLD Sample Name: its name and barcode must not come back.
+    if (replay.consistent && replay.startsWithNewSample) {
+      throw new RetrieveBlockedException(sample.status, 'NEW_SAMPLE');
+    }
     repeatUndo = replay.repeatBarcode;
     // A history that does not replay to the current status (rows lost, a status
     // set outside the history) falls back to the latest move into it.
@@ -6021,9 +6127,21 @@ export class OrderSampleService {
       where,
       _count: { _all: true },
     });
+    const onList = await this.prisma.sampleMasterEntry.findMany({
+      where: {
+        tenantId,
+        deletedAt: null,
+        isActive: true,
+        kind:
+          query.field === 'name'
+            ? SampleMasterKind.SAMPLE_NAME
+            : SampleMasterKind.SAMPLE_TYPE,
+      },
+      select: { name: true },
+    });
     const { notSetCount, options } = buildSampleOptions(
       rows.map((r) => ({ value: r[column], count: r._count._all })),
-      query.field,
+      onList.map((e) => e.name),
       query.search,
     );
     const start = (page - 1) * limit;

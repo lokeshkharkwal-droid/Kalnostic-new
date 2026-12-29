@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs';
 import { LabTestService } from './lab-test.service';
 import { XLSX_COLUMNS, XLSX_SHEET_NAME } from './dto/import-lab-tests-xlsx.dto';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * Excel import of the Abnormal Flag Logic column, end to end: a real workbook with the real headers goes through the
@@ -104,6 +105,7 @@ describe('LabTestService.importXlsx — Abnormal Flag Logic', () => {
       {} as never,
       {} as never,
       {} as never,
+      sampleMasterStub({ names: ['Serum-Gel'] }),
     );
     const internals = service as unknown as Internals;
     jest.spyOn(internals, 'namesToIds').mockResolvedValue(new Map());

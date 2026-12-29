@@ -87,10 +87,10 @@ describe('BranchLabTestService.refreshListCopiesFromBranchTest', () => {
     const { svc, updates } = build(rows, source);
     expect(await svc.refreshListCopiesFromBranchTest(params())).toBe(3);
     expect(updates.map((u) => u.id)).toEqual(['a', 'b', 'c']);
-    expect(updates[0].data).toMatchObject({ testName: 'New', listPrice: 150 });
-    expect(updates[1].data).toMatchObject({ testName: 'New', listPrice: 150 });
-    expect(updates[2].data).toMatchObject({ testName: 'New' });
-    expect(updates[2].data).not.toHaveProperty('listPrice');
+    expect(updates[0]!.data).toMatchObject({ testName: 'New', listPrice: 150 });
+    expect(updates[1]!.data).toMatchObject({ testName: 'New', listPrice: 150 });
+    expect(updates[2]!.data).toMatchObject({ testName: 'New' });
+    expect(updates[2]!.data).not.toHaveProperty('listPrice');
   });
 
   it('keeps a customised Walk-in price and branch-editable fields', async () => {
@@ -105,8 +105,35 @@ describe('BranchLabTestService.refreshListCopiesFromBranchTest', () => {
     ];
     const { svc, updates } = build(rows, source);
     await svc.refreshListCopiesFromBranchTest(params());
-    expect(updates[0].data).not.toHaveProperty('listPrice');
-    expect(updates[0].data).not.toHaveProperty('emergencyPrice');
+    expect(updates[0]!.data).not.toHaveProperty('listPrice');
+    expect(updates[0]!.data).not.toHaveProperty('emergencyPrice');
+  });
+
+  it('franchisee prices always follow Business Admin; Emergency – B2B, discount and partial billing stay with the branch', async () => {
+    const source = {
+      ...prev,
+      franchisePrice: 70,
+      franchisePriceB2b: 60,
+      emergencyPriceB2b: 999,
+      isAllowDiscounts: false,
+      isAllowPartialBilling: true,
+    };
+    const rows = [
+      { ...prev, id: 'a', listPrice: 100, list: WALK_IN, isDuplicate: false },
+    ];
+    const { svc, updates } = build(rows, source);
+    await svc.refreshListCopiesFromBranchTest(params());
+    expect(updates[0]!.data).toMatchObject({
+      franchisePrice: 70,
+      franchisePriceB2b: 60,
+    });
+    for (const key of [
+      'emergencyPriceB2b',
+      'isAllowDiscounts',
+      'isAllowPartialBilling',
+    ]) {
+      expect(updates[0]!.data).not.toHaveProperty(key);
+    }
   });
 
   it('applies isActive only when Business Admin changed it; inherits uncustomised TAT only', async () => {
@@ -117,13 +144,13 @@ describe('BranchLabTestService.refreshListCopiesFromBranchTest', () => {
     ];
     const { svc, updates } = build(rows, source);
     await svc.refreshListCopiesFromBranchTest(params());
-    expect(updates[0].data).toMatchObject({ isActive: false, tatMaxValue: 5 });
-    expect(updates[1].data).toMatchObject({ isActive: false });
-    expect(updates[1].data).not.toHaveProperty('tatMaxValue');
+    expect(updates[0]!.data).toMatchObject({ isActive: false, tatMaxValue: 5 });
+    expect(updates[1]!.data).toMatchObject({ isActive: false });
+    expect(updates[1]!.data).not.toHaveProperty('tatMaxValue');
 
     const same = build(rows, { ...prev, testName: 'X' });
     await same.svc.refreshListCopiesFromBranchTest(params());
-    expect(same.updates[0].data).not.toHaveProperty('isActive');
+    expect(same.updates[0]!.data).not.toHaveProperty('isActive');
   });
 
   it('returns 0 when the branch has no list rows', async () => {

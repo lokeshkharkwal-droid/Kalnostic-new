@@ -3,6 +3,7 @@ import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * Age From / Age To validation on reference ranges and reference values. The two
@@ -54,6 +55,7 @@ describe('LabTestService age-bound validation', () => {
       {} as never,
       {} as never,
       {} as never,
+      sampleMasterStub(),
     );
     const s = service as unknown as {
       assertParam: (p: unknown) => void;

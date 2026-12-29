@@ -6,6 +6,7 @@ import {
   LabTestVersionEntry,
 } from './entities/lab-test.entity';
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * The Master Data listing's Version Control tab showed a raw `Person.id` in
@@ -30,6 +31,7 @@ describe('LabTestService list views — VERSION_CONTROL shows names', () => {
     {} as never,
     {} as never,
     {} as never,
+    sampleMasterStub(),
   );
   const project = (tests: LabTest[]) =>
     (

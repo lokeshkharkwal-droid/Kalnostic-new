@@ -292,7 +292,7 @@ describe('upsertResultValues as a correction (Update Results)', () => {
     });
     await saveAsCorrection(m, '9.0');
     expect(m.labReportHistory.create).toHaveBeenCalledTimes(1);
-    expect(historyCalls(m)[0][0].data.notes).toBe(
+    expect(historyCalls(m)[0]![0].data.notes).toBe(
       'Print choice corrected on v1 (Update Results) — Hemoglobin: Default → Highlight (BOLD_RED)',
     );
     expect(m.tx.$executeRaw).toHaveBeenCalledTimes(1);
@@ -312,7 +312,7 @@ describe('upsertResultValues as a correction (Update Results)', () => {
     await saveAsCorrection(m, '9.0');
     expect(inTransaction).toHaveBeenCalledWith(m.tx, expect.any(Function));
     expect(m.labReportHistory.create).toHaveBeenCalledTimes(1);
-    expect(historyCalls(m)[0][0].data.action).toBe(
+    expect(historyCalls(m)[0]![0].data.action).toBe(
       PROVISIONAL_VERSION_UPDATED_ACTION,
     );
   });
@@ -509,7 +509,7 @@ describe('updateProvisionalResults', () => {
   it('saves as a correction of the CURRENT version, then replaces its copy in place with who and when', async () => {
     const m = buildFlow();
     await update(m);
-    const [, , , dto, actor, options] = m.internals.upsertResultValues.mock
+    const [, , , dto, actor, options] = m.internals.upsertResultValues!.mock
       .calls[0] as [string, string, string, unknown, string, never];
     expect(actor).toBe(ACTOR);
     expect(dto).toEqual({ values: [{ resultParamId: P1, observed1: '12.0' }] });
@@ -543,7 +543,7 @@ describe('updateProvisionalResults', () => {
       m.tx.labReportVersion.update.mock.calls as Array<
         [{ data: Record<string, unknown> }]
       >
-    )[0][0];
+    )[0]![0];
     expect(Object.keys(updateCall.data).sort()).toEqual([
       'correctedAt',
       'correctedById',
@@ -569,8 +569,8 @@ describe('updateProvisionalResults', () => {
   describe('the Notes and Overall Results saved with the values', () => {
     const runHook = async (m: ReturnType<typeof buildFlow>) => {
       const options = (
-        m.internals.upsertResultValues.mock.calls as unknown[][]
-      )[0][5] as {
+        m.internals.upsertResultValues!.mock.calls as unknown[][]
+      )[0]![5] as {
         provisionalCorrection: {
           inTransaction: (
             tx: unknown,

@@ -7,6 +7,13 @@ import { toDataURL } from 'qrcode';
 // for. Import it by path where a barcode/QR image is actually rendered.
 
 /**
+ * Font of the readable value under the bars. Real fonts are named first because
+ * the generic `monospace` can resolve to a font without Latin letters, which
+ * prints `ORD-00024` as `□□□-00024`. `monospace` stays as the last fallback.
+ */
+const BARCODE_TEXT_FONT = 'DejaVu Sans Mono, Liberation Mono, monospace';
+
+/**
  * Render a Code 128 barcode PNG for the given value. Uses a fixed generation
  * configuration (bar width, height, human-readable value shown) so the same
  * value always produces a consistently scannable image. `jsbarcode` picks the
@@ -28,6 +35,7 @@ export function renderCode128Png(value: string): Buffer {
     height: 60,
     margin: 10,
     fontSize: 16,
+    font: BARCODE_TEXT_FONT,
   });
   return canvas.toBuffer('image/png');
 }

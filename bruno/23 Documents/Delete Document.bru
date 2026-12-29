@@ -5,9 +5,13 @@ meta {
 }
 
 delete {
-  url: {{baseUrl}}/documents/{{documentId}}
+  url: {{baseUrl}}/documents/{{documentId}}?section=BUSINESS_ADMIN
   body: none
   auth: bearer
+}
+
+params:query {
+  section: BUSINESS_ADMIN
 }
 
 auth:bearer {
@@ -23,6 +27,11 @@ tests {
 docs {
   🔒 **RBAC:** requires ANY of `business_admin:document_management__delete_document`, `branch_admin:document_management__delete_document` — enforced by `PermissionGuard` (`@RequirePermission` / `@RequireAnyPermission`). A caller whose effective permissions (user override ?? branch-role override ?? role baseline) lack this get **403 `PERMISSION_DENIED`**; the `business_admin` / `administrator` roles bypass all checks, so `{{businessAccessToken}}` (an admin) still succeeds here.
   
+  `section` (query, REQUIRED) picks whose documents to work with — `BRANCH_ADMIN`
+  (the JWT's active branch; none → 400 `DOCUMENT_BRANCH_REQUIRED`) or
+  `BUSINESS_ADMIN` (the whole business; the active branch is ignored). The sections
+  are independent: a document of the other one → 404. Missing/unknown → 400.
+
   Soft-delete a document (sets `deletedAt`). It drops out of List/Get, but its
   version snapshots are PRESERVED in the database for the record. 404
   `DOCUMENT_NOT_FOUND` if already missing.

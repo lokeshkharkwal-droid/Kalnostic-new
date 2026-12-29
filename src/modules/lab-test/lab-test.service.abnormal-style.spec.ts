@@ -13,6 +13,7 @@ import {
   REFERENCE_VALUE_LABEL_COL,
   XLSX_COLUMNS,
 } from './dto/import-lab-tests-xlsx.dto';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * Abnormal Flag Logic v1.3 on the Master Data side: the style belongs to the result parameter (not to its
@@ -50,6 +51,7 @@ function build(existing: Array<Fields> = []) {
     {} as never,
     {} as never,
     {} as never,
+    sampleMasterStub(),
   );
   const priv = service as unknown as {
     upsertParamsByCode: (...a: unknown[]) => Promise<void>;

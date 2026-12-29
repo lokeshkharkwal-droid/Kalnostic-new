@@ -149,10 +149,22 @@ export class UpdateLabTestDto {
   @IsOptional()
   franchisePrice?: number;
 
+  /** Franchisee Price – B2B (minor units); `franchisePrice` is the Walk-in one. */
+  @IsInt()
+  @Min(0)
+  @IsOptional()
+  franchisePriceB2b?: number;
+
   @IsInt()
   @Min(0)
   @IsOptional()
   emergencyPrice?: number;
+
+  /** Emergency Price – B2B (minor units), stored only; `emergencyPrice` (Walk-in) is the one billed. */
+  @IsInt()
+  @Min(0)
+  @IsOptional()
+  emergencyPriceB2b?: number;
 
   @IsInt()
   @Min(0)
@@ -172,6 +184,11 @@ export class UpdateLabTestDto {
   @IsBoolean()
   @IsOptional()
   isAllowDiscounts?: boolean;
+
+  /** Allow Partial Billing (stored only). */
+  @IsBoolean()
+  @IsOptional()
+  isAllowPartialBilling?: boolean;
 
   @IsInt()
   @Min(0)

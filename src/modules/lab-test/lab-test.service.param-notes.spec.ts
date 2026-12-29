@@ -2,6 +2,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import { LabTestService } from './lab-test.service';
 import { blankNotesToNull } from './utils/param-notes.util';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * Clearing a result parameter's Note in Master Data.
@@ -66,6 +67,7 @@ function build() {
     {} as never,
     {} as never,
     {} as never,
+    sampleMasterStub(),
   );
   const priv = service as unknown as {
     upsertParamsByCode: (...a: unknown[]) => Promise<void>;

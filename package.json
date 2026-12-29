@@ -23,6 +23,7 @@
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "seed": "prisma db seed",
     "migrate:ezht": "ts-node --transpile-only -r tsconfig-paths/register scripts/migrate-ezhealthtrack.ts",
+    "audit:sample-master": "ts-node --transpile-only -r tsconfig-paths/register scripts/sample-master-audit.ts",
     "seed:lab-meta-codes": "ts-node --transpile-only -r tsconfig-paths/register scripts/seed-lab-meta-codes.ts",
     "migrate:ezht-lab-meta": "ts-node --transpile-only -r tsconfig-paths/register scripts/migrate-ezht-lab-meta.ts",
     "migrate:tenant-copy": "ts-node --transpile-only -r tsconfig-paths/register scripts/migrate-tenant-to-tenant.ts",

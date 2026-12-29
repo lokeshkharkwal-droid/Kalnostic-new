@@ -14,10 +14,11 @@ import { RequireAnyPermission } from '../permissions/decorators/require-permissi
 import { ADMIN_KEY_GROUPS } from '../permissions/constants/module-permissions.constant';
 import { AuditAction, AuditModule } from '@prisma/client';
 import { DocumentService } from './document.service';
+import { documentScope } from './document-scope';
 import { CreateDocumentDto } from './dto/create-document.dto';
 import { UpdateDocumentDto } from './dto/update-document.dto';
 import { ListDocumentsQueryDto } from './dto/list-documents-query.dto';
-import { DocumentSummaryQueryDto } from './dto/document-summary-query.dto';
+import { DocumentSectionQueryDto } from './dto/document-section-query.dto';
 import { DocumentVersionsQueryDto } from './dto/document-versions-query.dto';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -26,23 +27,23 @@ import type { ActiveProfile } from '../auth/decorators/current-profile.decorator
 import { Audit } from '../../common/decorators/audit.decorator';
 
 /**
- * Document endpoints (business-authenticated). Tenant comes from the JWT; the
- * branch comes from the active profile (`active_branch_id`) and may be null.
- * Documents are tenant-scoped and either **branch-level** (Branch Admin, scoped
- * to the active branch) or **tenant-level** (Business Admin, which has no active
- * branch → `branchId` null). The global `JwtAuthGuard` protects all routes.
- * Version history is read-only — there is no endpoint to edit or delete an
- * individual version.
+ * Document endpoints (business-authenticated), shared by two independent sections.
+ * Every route requires `?section=`:
+ *
+ * - `BRANCH_ADMIN` — documents of the caller's active branch (from the JWT; 400
+ *   without one).
+ * - `BUSINESS_ADMIN` — documents of the whole business; the active branch is ignored.
+ *
+ * A section never sees or changes the other's documents (404). The global
+ * `JwtAuthGuard` protects all routes. Version history is read-only — there is no
+ * endpoint to edit or delete an individual version.
  */
 @Controller('documents')
 @UseGuards(PermissionGuard)
 export class DocumentController {
   constructor(private readonly documentService: DocumentService) {}
 
-  /**
-   * Create a document in the caller's scope (seeds version 1). Branch Admin →
-   * the active branch; Business Admin → tenant-level (`branchId` null).
-   */
+  /** Create a document in the section (seeds version 1). */
   @Post()
   @RequireAnyPermission(...ADMIN_KEY_GROUPS.DOC_ADD)
   @Audit({
@@ -54,92 +55,87 @@ export class DocumentController {
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') actorId: string,
+    @Query() query: DocumentSectionQueryDto,
     @Body() dto: CreateDocumentDto,
   ) {
     return this.documentService.create(
-      tenantId,
-      profile.branchId,
+      documentScope(tenantId, query.section, profile.branchId),
       dto,
       actorId,
     );
   }
 
-  /**
-   * List documents (paginated, with filters). Branch scope follows the optional
-   * `branchId` query param: present → that branch only (Branch Admin, verified
-   * to belong to the tenant); absent → all branches of the tenant (Business
-   * Admin). Tenant isolation is always enforced.
-   */
+  /** List the section's documents (paginated, with filters). */
   @Get()
   findAll(
     @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
     @Query() query: ListDocumentsQueryDto,
   ) {
-    return this.documentService.findAll(tenantId, query);
+    return this.documentService.findAll(
+      documentScope(tenantId, query.section, profile.branchId),
+      query,
+    );
   }
 
   /**
-   * Exact document count per status for the caller's scope, computed in the
-   * database. Declared before `:id` so this static path is not captured by the
-   * param route. Branch scope follows the optional `branchId` query param
-   * (present → that branch; absent → all branches of the tenant).
+   * Exact document count per status for the section, computed in the database.
+   * Declared before `:id` so this static path is not captured by the param route.
    */
   @Get('status-summary')
   getStatusSummary(
     @CurrentTenant() tenantId: string,
-    @Query() query: DocumentSummaryQueryDto,
+    @CurrentProfile() profile: ActiveProfile,
+    @Query() query: DocumentSectionQueryDto,
   ) {
-    return this.documentService.getStatusSummary(tenantId, query.branchId);
+    return this.documentService.getStatusSummary(
+      documentScope(tenantId, query.section, profile.branchId),
+    );
   }
 
-  /**
-   * Fetch one document (current version) by id. Scoped to the optional
-   * `branchId` when supplied, otherwise tenant-wide.
-   */
+  /** Fetch one document of the section (current version) by id. */
   @Get(':id')
   findOne(
     @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
     @Param('id') id: string,
-    @Query('branchId') branchId?: string,
+    @Query() query: DocumentSectionQueryDto,
   ) {
-    return this.documentService.findById(id, tenantId, branchId);
+    return this.documentService.findById(
+      id,
+      documentScope(tenantId, query.section, profile.branchId),
+    );
   }
 
-  /**
-   * List the complete, read-only version history of a document (newest first).
-   * Scoped to the optional `branchId` when supplied, otherwise tenant-wide.
-   */
+  /** List the complete, read-only version history of a document (newest first). */
   @Get(':id/versions')
   findVersions(
     @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
     @Param('id') id: string,
     @Query() query: DocumentVersionsQueryDto,
   ) {
     return this.documentService.findVersions(
       id,
-      tenantId,
-      query.branchId,
+      documentScope(tenantId, query.section, profile.branchId),
       query.page ?? 1,
       query.limit ?? 20,
     );
   }
 
-  /**
-   * Fetch a single read-only version snapshot of a document. Scoped to the
-   * optional `branchId` when supplied, otherwise tenant-wide.
-   */
+  /** Fetch a single read-only version snapshot of a document. */
   @Get(':id/versions/:versionId')
   findVersion(
     @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
     @Param('id') id: string,
     @Param('versionId') versionId: string,
-    @Query('branchId') branchId?: string,
+    @Query() query: DocumentSectionQueryDto,
   ) {
     return this.documentService.findVersionById(
       id,
       versionId,
-      tenantId,
-      branchId,
+      documentScope(tenantId, query.section, profile.branchId),
     );
   }
 
@@ -158,12 +154,12 @@ export class DocumentController {
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') actorId: string,
     @Param('id') id: string,
+    @Query() query: DocumentSectionQueryDto,
     @Body() dto: UpdateDocumentDto,
   ) {
     return this.documentService.update(
       id,
-      tenantId,
-      profile.branchId,
+      documentScope(tenantId, query.section, profile.branchId),
       dto,
       actorId,
     );
@@ -184,7 +180,12 @@ export class DocumentController {
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') actorId: string,
     @Param('id') id: string,
+    @Query() query: DocumentSectionQueryDto,
   ) {
-    return this.documentService.remove(id, tenantId, profile.branchId, actorId);
+    return this.documentService.remove(
+      id,
+      documentScope(tenantId, query.section, profile.branchId),
+      actorId,
+    );
   }
 }

@@ -1,4 +1,5 @@
 import { LabTestService } from './lab-test.service';
+import { sampleMasterStub } from '../sample-master/sample-master.stub';
 
 /**
  * Regression: a Tenant→Branch "Import Master Data" overwrites Branch Master Data
@@ -13,6 +14,7 @@ describe('LabTestService.refreshBranchListCopies', () => {
       {} as never,
       {} as never,
       {} as never,
+      sampleMasterStub(),
     );
   const params = {
     tenantId: 't',
