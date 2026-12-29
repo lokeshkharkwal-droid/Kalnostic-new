@@ -93,3 +93,46 @@ describe('BranchRolePermissionService — Miscellaneous', () => {
     ).rejects.toBeInstanceOf(InvalidModuleKeyException);
   });
 });
+
+describe('BranchRolePermissionService — grid', () => {
+  const branches = [
+    { id: 'a', name: 'Alpha' },
+    { id: 'b', name: 'Beta' },
+  ];
+  const roles = ['doctor', 'typist'].map((key) => ({
+    id: key,
+    key,
+    name: key,
+    isActive: true,
+  }));
+  const service = new BranchRolePermissionService(
+    {
+      branchRolePermission: {
+        groupBy: jest.fn().mockResolvedValue([
+          { branchId: 'a', authRoleId: 'typist', _count: { _all: 3 } },
+          { branchId: 'b', authRoleId: 'typist', _count: { _all: 7 } },
+        ]),
+      },
+    } as never,
+    { findOptionsForTenant: jest.fn().mockResolvedValue(branches) } as never,
+    { findAllForTenant: jest.fn().mockResolvedValue({ data: roles }) } as never,
+  );
+  const cells = (rows: Awaited<ReturnType<typeof service.listGrid>>) =>
+    rows.map((r) => `${r.branchId}:${r.roleKey}:${r.overriddenCount}`);
+
+  it('lists every branch for the Business Admin', async () => {
+    expect(cells(await service.listGrid('t1'))).toEqual([
+      'a:doctor:0',
+      'a:typist:3',
+      'b:doctor:0',
+      'b:typist:7',
+    ]);
+  });
+
+  it('lists only the own branch for a branch login', async () => {
+    expect(cells(await service.listGrid('t1', 'b'))).toEqual([
+      'b:doctor:0',
+      'b:typist:7',
+    ]);
+  });
+});

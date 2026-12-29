@@ -293,3 +293,18 @@ export class DefaultDepartmentNotSelectedException extends KaltrosException {
     );
   }
 }
+
+/**
+ * 403 — a caller logged in at a branch asked for a user, or named a branch, outside
+ * that branch. An unknown user id gives the same answer, so ids can't be probed.
+ */
+export class UserBranchScopeException extends KaltrosException {
+  constructor(scopeBranchId: string | null = null, requested?: string) {
+    super(
+      'USER_BRANCH_SCOPE_VIOLATION',
+      'You can only access users of your own branch',
+      { scopeBranchId, requested },
+      HttpStatus.FORBIDDEN,
+    );
+  }
+}

@@ -32,7 +32,15 @@ import { AssignDepartmentsDto } from './dto/assign-departments.dto';
 import { UpdateBranchPermissionsDto } from './dto/update-branch-permissions.dto';
 import { ListUsersQueryDto } from './dto/list-users-query.dto';
 import { MyPermissionsQueryDto } from './dto/my-permissions-query.dto';
-import { InvalidProfilePhotoException } from './exceptions/users.exceptions';
+import {
+  InvalidProfilePhotoException,
+  UserBranchScopeException,
+} from './exceptions/users.exceptions';
+import { UserBranchScopeGuard } from './guards/user-branch-scope.guard';
+import {
+  assertBranchInUserScope,
+  resolveUserBranchScope,
+} from './utils/user-branch-scope.util';
 import {
   PROFILE_LABELS,
   STAFF_ROLE_KEYS,
@@ -55,13 +63,22 @@ const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
  * User Management v2.0 endpoints (business-authenticated; tenant + actor from
  * the JWT). Mounted under `users/manage` so it never collides with the legacy
  * person/patient routes on `users`. Responses use the global `meta` envelope.
+ *
+ * A caller logged in at a branch only reaches users of that branch; tenant-level
+ * roles (Business Admin / Administrator) reach every user. The rule is
+ * `resolveUserBranchScope`: `UserBranchScopeGuard` applies it to the path
+ * (`:id`, `:branchId`), the handlers to lists and to branch ids in the query/body.
  */
 @Controller('users/manage')
-@UseGuards(PermissionGuard)
+@UseGuards(PermissionGuard, UserBranchScopeGuard)
 export class UserManagementController {
   constructor(private readonly usersService: UsersService) {}
 
-  /** Create a staff user (returns the generated user code + login identifier). */
+  /**
+   * Create a staff user (returns the generated user code + login identifier). A
+   * branch login must assign the new user to its own branch: without a branch it
+   * could create a tenant-level admin, who sees every branch.
+   */
   @Post()
   @RequirePermission(PERMISSION_KEYS.BA_UM_ADD_USER)
   @Audit({
@@ -71,9 +88,15 @@ export class UserManagementController {
   })
   create(
     @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') actorId: string,
     @Body() dto: CreateUserDto,
   ) {
+    const scope = resolveUserBranchScope(profile);
+    if (scope !== null && !dto.branches?.length) {
+      throw new UserBranchScopeException(scope);
+    }
+    dto.branches?.forEach((b) => assertBranchInUserScope(scope, b.branchId));
     return this.usersService.createUser(tenantId, dto, actorId);
   }
 
@@ -105,16 +128,35 @@ export class UserManagementController {
     );
   }
 
-  /** List staff users (paginated, filterable, sortable). */
+  /**
+   * List staff users (paginated, filterable, sortable). A branch login always gets
+   * its own branch's users: leaving `branchId` out changes nothing, and another
+   * branch's id is refused.
+   */
   @Get()
-  list(@CurrentTenant() tenantId: string, @Query() query: ListUsersQueryDto) {
-    return this.usersService.listUsers(tenantId, query);
+  list(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Query() query: ListUsersQueryDto,
+  ) {
+    const scope = resolveUserBranchScope(profile);
+    if (query.branchId) assertBranchInUserScope(scope, query.branchId);
+    return this.usersService.listUsers(tenantId, query, scope);
   }
 
-  /** Permissions screen: one row per (globally-Active user + branch). */
+  /**
+   * Permissions screen: one row per (globally-Active user + branch); a branch login
+   * only gets its own branch's rows.
+   */
   @Get('permissions')
-  listProfilePermissions(@CurrentTenant() tenantId: string) {
-    return this.usersService.listProfilePermissions(tenantId);
+  listProfilePermissions(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+  ) {
+    return this.usersService.listProfilePermissions(
+      tenantId,
+      resolveUserBranchScope(profile),
+    );
   }
 
   /**
@@ -170,10 +212,21 @@ export class UserManagementController {
     );
   }
 
-  /** Full detail for one staff user (Aadhaar masked). */
+  /**
+   * Full detail for one staff user (Aadhaar masked). A branch login only gets the
+   * user's assignment at its own branch.
+   */
   @Get(':id')
-  get(@CurrentTenant() tenantId: string, @Param('id') id: string) {
-    return this.usersService.getUser(tenantId, id);
+  get(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+    @Param('id') id: string,
+  ) {
+    return this.usersService.getUser(
+      tenantId,
+      id,
+      resolveUserBranchScope(profile),
+    );
   }
 
   /** Edit a staff user (identity, password, role, status). */
@@ -233,7 +286,10 @@ export class UserManagementController {
     return this.usersService.uploadProfilePhoto(id, tenantId, file, actorId);
   }
 
-  /** Assign (or update) the user's branch assignments in bulk. */
+  /**
+   * Assign (or update) the user's branch assignments in bulk. A branch login may
+   * only send its own branch, and never revokes the user's other branches.
+   */
   @Post(':id/branches')
   @Audit({
     module: AuditModule.USER,
@@ -242,16 +298,19 @@ export class UserManagementController {
   })
   assignBranches(
     @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') actorId: string,
     @Param('id') id: string,
     @Body() dto: AssignBranchesDto,
   ) {
+    const scope = resolveUserBranchScope(profile);
+    dto.branches.forEach((b) => assertBranchInUserScope(scope, b.branchId));
     return this.usersService.assignBranches(
       tenantId,
       id,
       dto.branches,
       actorId,
-      dto.shouldRevokeUnlisted ?? false,
+      scope === null && (dto.shouldRevokeUnlisted ?? false),
     );
   }
 
@@ -357,9 +416,11 @@ export class UserManagementController {
   @Get(':id/branch-permissions')
   getBranchPermissions(
     @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
     @Param('id') id: string,
     @Query('branchId') branchId: string,
   ) {
+    assertBranchInUserScope(resolveUserBranchScope(profile), branchId);
     return this.usersService.getBranchPermissions(tenantId, id, branchId);
   }
 
@@ -373,10 +434,12 @@ export class UserManagementController {
   })
   updateBranchPermissions(
     @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') actorId: string,
     @Param('id') id: string,
     @Body() dto: UpdateBranchPermissionsDto,
   ) {
+    assertBranchInUserScope(resolveUserBranchScope(profile), dto.branchId);
     return this.usersService.updateBranchPermissions(
       tenantId,
       id,
