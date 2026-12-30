@@ -33,11 +33,18 @@ export class CreateFamilyMemberDto {
   @IsOptional()
   age?: number;
 
-  /** The family member's mobile number (required; unique per tenant). */
+  /**
+   * The family member's mobile number (optional — a household may share one, or
+   * have none). Unique per tenant only when present; family rows are exempt from
+   * the active-mobile unique index, so members may reuse the anchor's number. When
+   * omitted it is stored as NULL (never ""), and the member's portal login falls
+   * back to a generated `PTL-` username. `MinLength` still applies when supplied.
+   */
   @IsString()
+  @IsOptional()
   @MinLength(4)
   @MaxLength(30)
-  mobile: string;
+  mobile?: string;
 
   /** Relationship of the family member to the anchor patient. */
   @IsEnum(Relationship)

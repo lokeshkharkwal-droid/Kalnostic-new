@@ -2908,7 +2908,12 @@ export class PatientService {
     } catch (e) {
       // Family members are exempt from the email de-dup guard (they may share a
       // household email), so no email is classified here.
-      this.rethrowPatientWriteConflict(e, dto.mobile, dto.umId ?? null, null);
+      this.rethrowPatientWriteConflict(
+        e,
+        dto.mobile ?? '',
+        dto.umId ?? null,
+        null,
+      );
     }
     if (created.repeated) {
       this.logger.warn(

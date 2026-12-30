@@ -90,6 +90,7 @@ body:json {
 
     "Patients_AllowMergingTwoPatients": false,
     "Patients_AllowB2bPatientWithoutMobile": false,
+    "Patients_IsMobileMandatory": true,
     "Patients_AutoIncrementExternalPatientIdFormat": "YMD_DAILY",
 
     "EmergencyPricing_ApplyEmergencyPricesInNonOperatingHours": false,
@@ -168,6 +169,12 @@ docs {
   - `Patients_AllowB2bPatientWithoutMobile` — when `true`, a B2B order (one with
     a referral panel attached) may register a patient without a mobile number.
     Non-B2B orders still require one. Default `false` (existing behaviour).
+  - `Patients_IsMobileMandatory` — when `true` (the default), a mobile number is
+    MANDATORY during patient registration (Create Patient / Register Patient).
+    When a Branch Admin sets it `false`, patients may be registered without a
+    mobile (their portal login falls back to a generated `PTL-` username). The
+    B2B-without-mobile flag above is a narrower exception that still applies when
+    this is `true`. Enforced on the frontend forms; the backend column is nullable.
   - `Patients_AutoIncrementExternalPatientIdFormat` — same `ExternalIdFormat`
     option set, applied to the patient **UMID** (auto id prefixed with a fixed
     `PAT`, globally unique; `NONE` = operator types the UMID manually, required).
