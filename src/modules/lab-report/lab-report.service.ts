@@ -137,6 +137,8 @@ import {
   WorklistTat,
   fullName,
   toWorklistRow,
+  worklistDepartmentId,
+  worklistTest,
 } from './entities/lab-report.entity';
 import {
   LabReportOption,
@@ -238,6 +240,19 @@ import {
 import { pickDisplayBranchId } from './utils/display-branch.util';
 import { findReceiverReturns } from '../accession/utils/returned-by-receiver.util';
 import { escapeLike } from '../accession/utils/like-escape.util';
+import { sampleStatusRank } from '../accession/utils/in-house-sort.util';
+import type { SortDirection } from '../accession/utils/transfer-sort.util';
+import {
+  rankReportIds,
+  reportStatusRank,
+  viewerSampleIndexes,
+  WORKLIST_SORT_SELECT,
+} from './utils/worklist-sort.util';
+import type {
+  WorklistSortKey,
+  WorklistSortRow,
+  WorklistSortValue,
+} from './utils/worklist-sort.util';
 import {
   NOT_DRAWN_STATUSES,
   findReportTubes,
@@ -470,6 +485,74 @@ export function assertLabReportPanelOwnership(
  */
 /** Most values one database list (`IN (...)`) may carry: the limit is 32,767 per query; stay below it. */
 const MAX_ORDER_ID_LIST = 30000;
+
+/** The worklist column to sort by, and whose sample its Barcode / Sample Status columns show. */
+interface WorklistSort {
+  sortBy: WorklistSortKey;
+  dir: SortDirection;
+  viewerBranchId: string | null;
+}
+
+/** A person's name as the worklist shows it; null when there is none. */
+function personName(
+  p: {
+    firstName: string | null;
+    middleName: string | null;
+    lastName: string | null;
+  } | null,
+): string | null {
+  return p ? fullName([p.firstName, p.middleName, p.lastName]) : null;
+}
+
+/** The columns the sample and branch resolvers (`attach*`) read and fill, still empty. */
+function toSampleRow(r: WorklistSortRow) {
+  const row: Pick<
+    LabReportWorklistRow,
+    | 'id'
+    | 'branchId'
+    | 'branch'
+    | 'displayBranch'
+    | 'orderItemId'
+    | 'labTestId'
+    | 'memberBranchLabTestId'
+    | 'sampleIds'
+    | 'sampleStatuses'
+    | 'sampleBarcodes'
+    | 'sampleBranchIds'
+  > = {
+    id: r.id,
+    branchId: r.branchId,
+    branch: null,
+    displayBranch: null,
+    orderItemId: r.orderItemId,
+    labTestId: r.labTestId,
+    memberBranchLabTestId: r.memberBranchLabTestId,
+    sampleIds: [],
+    sampleStatuses: [],
+    sampleBarcodes: [],
+    sampleBranchIds: [],
+  };
+  return row;
+}
+
+/**
+ * Rows grouped by the branch that holds them: the TAT is computed with ONE branch's calendar and
+ * time zone. A row with no branch counts for the first branch of the request.
+ */
+function rowsByHoldingBranch<T extends { branchId: string | null }>(
+  scope: WorklistBranchScope,
+  rows: readonly T[],
+): Map<string, T[]> {
+  const byBranch = new Map<string, T[]>();
+  for (const row of rows) {
+    const key = row.branchId ?? scope.rules[0]?.branchId;
+    if (!key) continue;
+    const group = byBranch.get(key);
+    if (group) group.push(row);
+    else byBranch.set(key, [row]);
+  }
+  return byBranch;
+}
 
 const FRESH_FLAG_CHOICE = {
   flagOption: ResultFlagOption.DEFAULT,
@@ -1978,12 +2061,15 @@ export class LabReportService {
    * @param scope the branches (and per-branch visible statuses) this request
    *   covers — resolved by the controller from the caller's branch + Technician-
    *   module access (see `TechnicianBranchAccessService.resolveScope`)
+   * @param viewerBranchId the caller's active branch: the screen shows that branch's own sample
+   *   in the Barcode and Sample Status columns, so sorting by them reads the same one
    */
   async findAll(
     tenantId: string,
     scope: WorklistBranchScope,
     filters: ListLabReportsDto,
     personId: string,
+    viewerBranchId?: string | null,
   ) {
     const scopeIds = await this.userDepartmentScope.resolveDepartmentIds(
       tenantId,
@@ -2007,12 +2093,18 @@ export class LabReportService {
     // Worklist order matches the Accession worklist: newest first by when the
     // order's newest sample was created (see `sortWorklistMatches`). Prisma can't
     // order by a to-many aggregate, so the page is picked in two steps.
+    // With `sortBy`, that order is only the tie-break under the chosen column.
     const { pageIds, total } = await this.pageWorklistReportIds(
       tenantId,
       scope,
       where,
       page,
       limit,
+      filters.sortBy && {
+        sortBy: filters.sortBy,
+        dir: filters.sortOrder ?? 'asc',
+        viewerBranchId: viewerBranchId ?? null,
+      },
     );
     const rows = await this.fetchWorklistRowsInOrder(tenantId, pageIds);
 
@@ -2039,13 +2131,7 @@ export class LabReportService {
     // `computeBandsForReports` reads ONE branch's calendar/timezone, so rows of
     // different branches (an "All Branches" page) are computed per branch.
     const tatByReport = new Map<string, WorklistTat>();
-    const rowsByBranch = new Map<string, typeof rows>();
-    for (const row of rows) {
-      const key = row.branchId ?? scope.rules[0]?.branchId ?? '';
-      rowsByBranch.set(key, [...(rowsByBranch.get(key) ?? []), row]);
-    }
-    for (const [rowBranchId, branchRows] of rowsByBranch) {
-      if (!rowBranchId) continue;
+    for (const [rowBranchId, branchRows] of rowsByHoldingBranch(scope, rows)) {
       const bands = await this.tatService.computeBandsForReports(
         tenantId,
         rowBranchId,
@@ -2077,6 +2163,7 @@ export class LabReportService {
    *   order's newest sample at the report's OWN branch (a transferred copy at
    *   another branch must not push this branch's rows up or down), so an "All
    *   Branches" page ranks each branch's rows against that branch's samples.
+   * @param sort the column to sort by; the order above then only separates equal rows
    */
   private async pageWorklistReportIds(
     tenantId: string,
@@ -2084,6 +2171,7 @@ export class LabReportService {
     where: Prisma.LabReportWhereInput,
     page: number,
     limit: number,
+    sort?: WorklistSort,
   ): Promise<{ pageIds: string[]; total: number }> {
     const found = await this.prisma.labReport.findMany({
       where,
@@ -2125,12 +2213,149 @@ export class LabReportService {
         latestSampleByOrder.set(rankKey(branchId, orderId), createdAt);
       }
     }
-    const ordered = sortWorklistMatches(matches, latestSampleByOrder);
+    const newestFirst = sortWorklistMatches(matches, latestSampleByOrder).map(
+      (m) => m.id,
+    );
+    const ordered = sort
+      ? rankReportIds(
+          newestFirst,
+          await this.worklistSortValues(tenantId, scope, newestFirst, sort),
+          sort.dir,
+        )
+      : newestFirst;
     const start = (page - 1) * limit;
     return {
-      pageIds: ordered.slice(start, start + limit).map((m) => m.id),
+      pageIds: ordered.slice(start, start + limit),
       total: ordered.length,
     };
+  }
+
+  /**
+   * What each report shows in the sorted column. Uses the same resolvers as the page itself
+   * (`attach*`, the TAT computation), so a row is always ranked by the value the user sees.
+   * Read in chunks so a wide date range never exceeds the database's bind-parameter limit.
+   */
+  private async worklistSortValues(
+    tenantId: string,
+    scope: WorklistBranchScope,
+    ids: string[],
+    sort: WorklistSort,
+  ): Promise<Map<string, WorklistSortValue[]>> {
+    const values = new Map<string, WorklistSortValue[]>();
+    const CHUNK = 5000;
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const reports = await this.prisma.labReport.findMany({
+        where: { id: { in: ids.slice(i, i + CHUNK) }, tenantId },
+        select: WORKLIST_SORT_SELECT,
+      });
+      const chunk = await this.sortValuesOfReports(
+        tenantId,
+        scope,
+        reports,
+        sort,
+      );
+      for (const [id, shown] of chunk) values.set(id, shown);
+    }
+    return values;
+  }
+
+  /** One chunk of {@link worklistSortValues}: `[report id, the value(s) its cell shows]`. */
+  private async sortValuesOfReports(
+    tenantId: string,
+    scope: WorklistBranchScope,
+    reports: WorklistSortRow[],
+    { sortBy, viewerBranchId }: WorklistSort,
+  ): Promise<Array<[string, WorklistSortValue[]]>> {
+    const each = (
+      read: (r: WorklistSortRow) => WorklistSortValue,
+    ): Array<[string, WorklistSortValue[]]> =>
+      reports.map((r) => [r.id, [read(r)]]);
+
+    switch (sortBy) {
+      case 'orderCode':
+        return each((r) => r.orderItem.order.orderCode);
+      case 'orderDate':
+        return each((r) => r.orderItem.order.orderDate.getTime());
+      case 'patientName':
+        return each((r) => personName(r.orderItem.order.patient));
+      case 'referredBy':
+        return each((r) => personName(r.orderItem.order.referredByDoctor));
+      case 'referralPanel':
+        return each((r) => r.orderItem.order.referralPanel?.name ?? null);
+      case 'reportStatus':
+        return each((r) => reportStatusRank(r.status));
+      case 'department': {
+        const rows = await this.attachDepartmentNames(
+          tenantId,
+          reports.map((r) => ({
+            id: r.id,
+            departmentId: worklistDepartmentId(r),
+            department: null as LabReportWorklistRow['department'],
+          })),
+        );
+        return rows.map((r) => [r.id, [r.department?.name ?? null]]);
+      }
+      case 'testName': {
+        const rows = await this.attachMemberTestNames(
+          reports.map((r) => ({
+            id: r.id,
+            memberBranchLabTestId: r.memberBranchLabTestId,
+            test: worklistTest(r),
+          })),
+        );
+        return rows.map((r) => [r.id, [r.test?.name ?? null]]);
+      }
+      case 'barcode':
+      case 'sampleStatus': {
+        const rows = await this.attachSampleStatuses(
+          tenantId,
+          reports.map(toSampleRow),
+        );
+        return rows.map((r) => [
+          r.id,
+          viewerSampleIndexes(r.sampleBranchIds, viewerBranchId).map((i) =>
+            sortBy === 'barcode'
+              ? (r.sampleBarcodes[i] ?? null)
+              : sampleStatusRank(r.sampleStatuses[i]!),
+          ),
+        ]);
+      }
+      case 'branch': {
+        const named = await this.attachBranchNames(
+          tenantId,
+          reports.map(toSampleRow),
+        );
+        const rows = await this.attachDisplayBranch(
+          tenantId,
+          scope,
+          await this.attachSampleStatuses(tenantId, named),
+        );
+        return rows.map((r) => [
+          r.id,
+          [r.displayBranch?.name ?? r.branch?.name ?? null],
+        ]);
+      }
+      case 'tat': {
+        const out: Array<[string, WorklistSortValue[]]> = [];
+        for (const [branchId, rows] of rowsByHoldingBranch(scope, reports)) {
+          const tats = await this.tatService.computeExactForReports(
+            tenantId,
+            branchId,
+            rows,
+          );
+          for (const [id, { netMinutes, maxTatMinutes }] of tats) {
+            // time left, as the TAT Time column shows it (an overdue report shows 0; the longest
+            // overdue leads)
+            const left =
+              netMinutes === null || maxTatMinutes === null
+                ? null
+                : maxTatMinutes - netMinutes;
+            out.push([id, [left]]);
+          }
+        }
+        return out;
+      }
+    }
   }
 
   /**
@@ -2186,10 +2411,9 @@ export class LabReportService {
    * this mirrors `getOptions`'s existing plain-lookup pattern rather than
    * adding the schema's first real Branch relation.
    */
-  private async attachBranchNames(
-    tenantId: string,
-    rows: LabReportWorklistRow[],
-  ): Promise<LabReportWorklistRow[]> {
+  private async attachBranchNames<
+    T extends Pick<LabReportWorklistRow, 'branchId' | 'branch'>,
+  >(tenantId: string, rows: T[]): Promise<T[]> {
     const branchIds = [
       ...new Set(
         rows.map((r) => r.branchId).filter((id): id is string => id !== null),
@@ -2219,10 +2443,9 @@ export class LabReportService {
    * no Prisma relation) — no different from `branchId`'s treatment above.
    * Replaces the frontend's prior string-matching-on-test-name workaround.
    */
-  private async attachDepartmentNames(
-    tenantId: string,
-    rows: LabReportWorklistRow[],
-  ): Promise<LabReportWorklistRow[]> {
+  private async attachDepartmentNames<
+    T extends Pick<LabReportWorklistRow, 'departmentId' | 'department'>,
+  >(tenantId: string, rows: T[]): Promise<T[]> {
     const departmentIds = [
       ...new Set(
         rows
@@ -2255,9 +2478,9 @@ export class LabReportService {
    * relation — same treatment as `attachBranchNames`/`attachDepartmentNames`
    * above). No-op for every non-panel-member row (the common case).
    */
-  private async attachMemberTestNames(
-    rows: LabReportWorklistRow[],
-  ): Promise<LabReportWorklistRow[]> {
+  private async attachMemberTestNames<
+    T extends Pick<LabReportWorklistRow, 'memberBranchLabTestId' | 'test'>,
+  >(rows: T[]): Promise<T[]> {
     const memberIds = [
       ...new Set(
         rows
@@ -2830,10 +3053,18 @@ export class LabReportService {
     });
   }
 
-  private async attachSampleStatuses(
-    tenantId: string,
-    rows: LabReportWorklistRow[],
-  ): Promise<LabReportWorklistRow[]> {
+  private async attachSampleStatuses<
+    T extends Pick<
+      LabReportWorklistRow,
+      | 'orderItemId'
+      | 'memberBranchLabTestId'
+      | 'labTestId'
+      | 'sampleIds'
+      | 'sampleStatuses'
+      | 'sampleBarcodes'
+      | 'sampleBranchIds'
+    >,
+  >(tenantId: string, rows: T[]): Promise<T[]> {
     const orderItemIds = [...new Set(rows.map((r) => r.orderItemId))];
     if (orderItemIds.length === 0) return rows;
 
@@ -2987,11 +3218,12 @@ export class LabReportService {
    * @param scope the branches this request covers (the caller's "own" branches)
    * @param rows the page's rows, with `sampleIds` already attached
    */
-  private async attachDisplayBranch(
-    tenantId: string,
-    scope: WorklistBranchScope,
-    rows: LabReportWorklistRow[],
-  ): Promise<LabReportWorklistRow[]> {
+  private async attachDisplayBranch<
+    T extends Pick<
+      LabReportWorklistRow,
+      'sampleIds' | 'branchId' | 'displayBranch'
+    >,
+  >(tenantId: string, scope: WorklistBranchScope, rows: T[]): Promise<T[]> {
     const sampleIds = [...new Set(rows.flatMap((r) => r.sampleIds))];
     if (sampleIds.length === 0) return rows;
 

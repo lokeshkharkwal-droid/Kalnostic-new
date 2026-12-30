@@ -19,6 +19,9 @@ import {
   ORDER_REPORT_STATUSES,
   type OrderReportStatus,
 } from '../../../common/utils/derive-report-status.util';
+import type { SortDirection } from '../../accession/utils/transfer-sort.util';
+import { WORKLIST_SORT_KEYS } from '../utils/worklist-sort.util';
+import type { WorklistSortKey } from '../utils/worklist-sort.util';
 import {
   BRANCH_OR_ALL_MESSAGE,
   BRANCH_OR_ALL_PATTERN,
@@ -187,6 +190,19 @@ export class ListLabReportsDto {
   @IsBoolean()
   @Type(() => Boolean)
   homeCollection?: boolean;
+
+  /**
+   * Sort the list (`GET /lab-reports`) by a column, over every matching report before the page is cut.
+   * Absent = newest first. Ignored by `counts` and `tat/summary`, which share this query.
+   */
+  @IsOptional()
+  @IsIn(WORKLIST_SORT_KEYS)
+  sortBy?: WorklistSortKey;
+
+  /** Sort direction; defaults to `asc`. Reports with no value in the column are always last. */
+  @IsOptional()
+  @IsIn(['asc', 'desc'])
+  sortOrder?: SortDirection;
 
   @IsOptional()
   @IsInt()

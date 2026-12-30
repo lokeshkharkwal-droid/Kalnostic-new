@@ -18,11 +18,28 @@ import {
   WorkingShift,
 } from '../../common/utils';
 import { ScheduleShift } from '../schedule/entities/schedule.entity';
-import { LabReportListRow, WorklistTat } from './entities/lab-report.entity';
+import { WorklistTat } from './entities/lab-report.entity';
+import type { WorklistSortRow } from './utils/worklist-sort.util';
 import {
   ActiveBranchRequiredException,
   LabReportNotFoundException,
 } from './exceptions/lab-report.exceptions';
+
+/** The columns the worklist TAT is worked out from. */
+type TatRow = Pick<
+  WorklistSortRow,
+  | 'id'
+  | 'branchId'
+  | 'orderItemId'
+  | 'approvedAt'
+  | 'isNablTat'
+  | 'tatBand'
+  | 'tatNetMinutes'
+  | 'tatMaxMinutes'
+  | 'tatStartAt'
+  | 'performingEntry'
+  | 'orderItem'
+>;
 
 /** Why a report's Analytical TAT could (not) be computed. */
 export type TatReason = 'OK' | 'NO_ACCEPTED_SAMPLE' | 'NO_ACTIVE_SCHEDULE';
@@ -609,18 +626,41 @@ export class TatService {
    * lookup. All rows belong to one branch (the worklist is branch-scoped).
    * @param tenantId tenant scope
    * @param branchId the resolved branch the page is scoped to
-   * @param rows the raw `LabReport` rows (with `orderItem` config included)
+   * @param rows the `LabReport` rows (with `orderItem` config included)
    * @returns a map of report id → its TAT figure
    */
   async computeBandsForReports(
     tenantId: string,
     branchId: string,
-    rows: LabReportListRow[],
+    rows: TatRow[],
+  ): Promise<Map<string, WorklistTat>> {
+    const exact = await this.computeExactForReports(tenantId, branchId, rows);
+    return new Map(
+      [...exact].map(([id, tat]) => [
+        id,
+        {
+          ...tat,
+          netMinutes:
+            tat.netMinutes === null ? null : Math.round(tat.netMinutes),
+        },
+      ]),
+    );
+  }
+
+  /**
+   * Same figures as {@link computeBandsForReports}, with the running reports' net minutes NOT
+   * rounded. Used to sort by time left: the difference between two running reports then stays the
+   * same as the clock moves, so they do not swap places between one page and the next.
+   */
+  async computeExactForReports(
+    tenantId: string,
+    branchId: string,
+    rows: TatRow[],
   ): Promise<Map<string, WorklistTat>> {
     const result = new Map<string, WorklistTat>();
     if (rows.length === 0) return result;
 
-    const inflight: LabReportListRow[] = [];
+    const inflight: TatRow[] = [];
     for (const r of rows) {
       if (r.approvedAt) {
         result.set(r.id, {
@@ -701,7 +741,7 @@ export class TatService {
       );
       result.set(r.id, {
         band: evaluation.band ? TatBand[evaluation.band] : null,
-        netMinutes: Math.round(evaluation.netMinutes),
+        netMinutes: evaluation.netMinutes,
         maxTatMinutes: evaluation.maxTatMinutes,
         isFinal: false,
         computable: true,
