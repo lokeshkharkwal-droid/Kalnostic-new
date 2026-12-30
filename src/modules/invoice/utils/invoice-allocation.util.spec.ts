@@ -408,10 +408,30 @@ describe('sortSourceOrdersForAllocation: money reaches orders oldest-first, Radi
     // Order 2 registered first, order 1 second; each is a combined RAD+DIAG pair. The
     // two pairs must not interleave, and Radiology leads inside each.
     const rows: AllocationOrderSort[] = [
-      so({ orderId: 'o1-d', parentOrderId: 'P1', section: 'DIAGNOSTICS', createdAt: t('2026-02-10T00:00:00Z') }),
-      so({ orderId: 'o1-r', parentOrderId: 'P1', section: 'RADIOLOGY', createdAt: t('2026-02-10T00:00:00Z') }),
-      so({ orderId: 'o2-d', parentOrderId: 'P2', section: 'DIAGNOSTICS', createdAt: t('2026-02-01T00:00:00Z') }),
-      so({ orderId: 'o2-r', parentOrderId: 'P2', section: 'RADIOLOGY', createdAt: t('2026-02-01T00:00:00Z') }),
+      so({
+        orderId: 'o1-d',
+        parentOrderId: 'P1',
+        section: 'DIAGNOSTICS',
+        createdAt: t('2026-02-10T00:00:00Z'),
+      }),
+      so({
+        orderId: 'o1-r',
+        parentOrderId: 'P1',
+        section: 'RADIOLOGY',
+        createdAt: t('2026-02-10T00:00:00Z'),
+      }),
+      so({
+        orderId: 'o2-d',
+        parentOrderId: 'P2',
+        section: 'DIAGNOSTICS',
+        createdAt: t('2026-02-01T00:00:00Z'),
+      }),
+      so({
+        orderId: 'o2-r',
+        parentOrderId: 'P2',
+        section: 'RADIOLOGY',
+        createdAt: t('2026-02-01T00:00:00Z'),
+      }),
     ];
     expect(ids(rows)).toEqual(['o2-r', 'o2-d', 'o1-r', 'o1-d']);
   });
@@ -431,8 +451,22 @@ describe('sortSourceOrdersForAllocation: money reaches orders oldest-first, Radi
     const rows: AllocationOrderSort[] = [];
     for (let i = 1; i <= 10; i++) {
       const at = t(`2026-03-${String(i).padStart(2, '0')}T00:00:00Z`);
-      rows.push(so({ orderId: `o${i}-d`, parentOrderId: `P${i}`, section: 'DIAGNOSTICS', createdAt: at }));
-      rows.push(so({ orderId: `o${i}-r`, parentOrderId: `P${i}`, section: 'RADIOLOGY', createdAt: at }));
+      rows.push(
+        so({
+          orderId: `o${i}-d`,
+          parentOrderId: `P${i}`,
+          section: 'DIAGNOSTICS',
+          createdAt: at,
+        }),
+      );
+      rows.push(
+        so({
+          orderId: `o${i}-r`,
+          parentOrderId: `P${i}`,
+          section: 'RADIOLOGY',
+          createdAt: at,
+        }),
+      );
     }
     const sorted = sortSourceOrdersForAllocation(rows, (r) => r);
     // Lay them on the allocation line (each slot ₹50) and apply a ₹550 receipt.

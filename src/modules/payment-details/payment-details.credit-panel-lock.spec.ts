@@ -35,6 +35,10 @@ function build(opts: {
     prisma as never,
     {} as never,
     {} as never,
+    {
+      debitForPaymentInTx: jest.fn(),
+      refundToWalletInTx: jest.fn(),
+    } as never,
     { emit: jest.fn() } as never,
   );
   (service as unknown as Record<string, unknown>).assertCanCollect = jest

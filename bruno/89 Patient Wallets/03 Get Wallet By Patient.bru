@@ -1,0 +1,22 @@
+meta {
+  name: 03 Get Wallet By Patient
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{baseUrl}}/patient-wallets/by-patient/{{patientId}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The active wallet for a patient, or `null` when they have none (never 404 — a
+  patient without a wallet resolves to `data: null`). This is the balance source
+  for the Create Order + Make Payment screens: the UI shows the wallet balance
+  when a patient is selected and WALLET is the payment mode. Tenant-scoped.
+}

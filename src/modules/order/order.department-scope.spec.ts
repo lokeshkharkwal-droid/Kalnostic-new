@@ -104,12 +104,16 @@ describe('OrderService.findAll — Order Console department visibility', () => {
     // Detect the DEPARTMENT clause by its `departmentId` marker — the DIAGNOSTICS
     // `section` filter now also adds an item-based clause (radiology flow), so a
     // bare `'items' in c` check would conflate the two.
-    expect(and.some((c) => JSON.stringify(c).includes('departmentId'))).toBe(false);
+    expect(and.some((c) => JSON.stringify(c).includes('departmentId'))).toBe(
+      false,
+    );
   });
 
   it('never resolves or scopes departments without the opt-in flag (Billing/Quotations)', async () => {
     const and = await andClausesFor({ section: 'DIAGNOSTICS' }, 'person-1');
     expect(resolveDepartmentIds).not.toHaveBeenCalled();
-    expect(and.some((c) => JSON.stringify(c).includes('departmentId'))).toBe(false);
+    expect(and.some((c) => JSON.stringify(c).includes('departmentId'))).toBe(
+      false,
+    );
   });
 });

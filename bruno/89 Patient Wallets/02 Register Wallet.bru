@@ -1,0 +1,39 @@
+meta {
+  name: 02 Register Wallet
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/patient-wallets
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "patientId": "{{patientId}}"
+  }
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().data;
+  if (data && data.id) bru.setEnvVar("walletId", data.id);
+}
+
+docs {
+  Register a prepaid wallet for a patient — the wallet opens at a ₹0 balance.
+  Only `patientId` is supplied; the tenant and branch come from the JWT (never
+  the body). The patient must belong to the caller's tenant
+  (422 PATIENT_WALLET_PATIENT_NOT_FOUND otherwise). One ACTIVE wallet per patient
+  per tenant — a second register returns 409 PATIENT_WALLET_ALREADY_EXISTS.
+  Captures `walletId`.
+}

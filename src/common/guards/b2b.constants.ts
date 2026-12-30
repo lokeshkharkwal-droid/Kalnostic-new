@@ -19,6 +19,12 @@ export const B2B_ALLOWED_PATH_PREFIXES: readonly string[] = [
   '/payments', //         order payments (billing)
   '/finance/payments', // Finance → Payments ledger
   '/b2b-lab-lists', //    Finance → Lab List (the panel's own assigned lists, read-only)
+  // Finance → Invoices "Make Payment": start an online (PayU) payment for the
+  // panel's OWN invoice and poll its result. Scoped to the `invoice` + `transactions`
+  // sub-paths only — the staff order-payment route (`/payment-gateway/initiate`) and
+  // everything else under `/payment-gateway` stays denied for B2B.
+  '/payment-gateway/invoice', //      Finance → Invoices: pay own invoice online (initiate)
+  '/payment-gateway/transactions', // poll the online-payment transaction status (result page)
   '/lab-reports', //      Technician → Reporting
   '/pdf-report-templates', //             print-template picker + config (bill/trf/report print)
   '/accession/order-samples/order', //  Order Console overview: an order's samples (own panel only, checked in the service)

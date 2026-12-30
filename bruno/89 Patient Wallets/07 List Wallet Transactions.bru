@@ -1,0 +1,28 @@
+meta {
+  name: 07 List Wallet Transactions
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{baseUrl}}/patient-wallets/{{walletId}}/transactions?page=1&limit=20
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 20
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The wallet's append-only ledger history, newest first (paginated). Each entry
+  has `type` (CREDIT | PAYMENT | WITHDRAWAL | REFUND), the positive `amount`, the
+  running `balance` after it, and — for a PAYMENT/REFUND — the `orderId` /
+  `paymentDetailsId` that caused it. Pagination lands in `meta`. 404
+  PATIENT_WALLET_NOT_FOUND if the wallet isn't in the tenant.
+}

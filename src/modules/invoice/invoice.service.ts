@@ -5,6 +5,7 @@ import {
   InvoicePaymentFor,
   InvoicePaymentStatus,
   OrderStatus,
+  PaymentMode,
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -881,6 +882,47 @@ export class InvoiceService {
     );
 
     return this.getOne(id, tenantId);
+  }
+
+  /**
+   * Record a verified online payment-gateway (PayU) collection against an invoice.
+   * Books a single **INVOICE** receipt (`paymentMode = ONLINE`, `reference` = the
+   * gateway transaction id) through the exact same {@link receivePayment} path as a
+   * manual "Receive Payment", so every balance, status and order allocation stays
+   * identical — the gateway flow is just another way to trigger that one booking.
+   *
+   * The amount collected is the invoice's **net** outstanding (the party withholds
+   * TDS and deposits it itself), so no TDS receipt is created here. Invoked by the
+   * payment-gateway callback on a hash-verified SUCCESS (there is no logged-in
+   * actor, so `createdBy` is null).
+   * @param tenantId tenant scope (the callback runs inside this tenant's RLS context)
+   * @param input the invoice, its branch, the confirmed amount, and the gateway ref
+   * @returns the updated invoice detail
+   * @throws InvoiceNotFoundException if the invoice does not resolve
+   * @throws InvoiceAlreadyCancelledException if the invoice is cancelled
+   * @throws InvoicePaymentExceedsOutstandingException if the amount exceeds the net balance
+   */
+  async recordGatewayInvoicePayment(
+    tenantId: string,
+    input: {
+      invoiceId: string;
+      branchId: string | null;
+      amount: number;
+      reference: string;
+    },
+  ): Promise<InvoiceDetail> {
+    return this.receivePayment(
+      input.invoiceId,
+      tenantId,
+      input.branchId,
+      null,
+      {
+        paymentFor: InvoicePaymentFor.INVOICE,
+        amount: input.amount,
+        paymentMode: PaymentMode.ONLINE,
+        reference: input.reference,
+      },
+    );
   }
 
   /**

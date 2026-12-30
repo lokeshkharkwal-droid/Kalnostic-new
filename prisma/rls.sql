@@ -2640,3 +2640,27 @@ DROP POLICY IF EXISTS incident_attachments_tenant_isolation ON incident_attachme
 CREATE POLICY incident_attachments_tenant_isolation ON incident_attachments
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── patient_wallets ────────────────────────────────────────────────────────────
+-- Patient prepaid wallets (ports the legacy `wallet` table). Tenant-scoped;
+-- branch_id (nullable) is the branch the wallet was registered at. The partial
+-- unique index enforces exactly ONE active wallet per patient per tenant (a
+-- soft-deleted wallet never blocks re-registration).
+ALTER TABLE patient_wallets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE patient_wallets FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS patient_wallets_tenant_isolation ON patient_wallets;
+CREATE POLICY patient_wallets_tenant_isolation ON patient_wallets
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS patient_wallets_tenant_patient_active_unique
+  ON patient_wallets (tenant_id, patient_id) WHERE deleted_at IS NULL;
+
+-- ── patient_wallet_transactions ────────────────────────────────────────────────
+-- Append-only wallet ledger (ports `wallet_transaction`). Tenant-scoped +
+-- branch-aware; each row carries the running balance after the entry.
+ALTER TABLE patient_wallet_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE patient_wallet_transactions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS patient_wallet_transactions_tenant_isolation ON patient_wallet_transactions;
+CREATE POLICY patient_wallet_transactions_tenant_isolation ON patient_wallet_transactions
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());

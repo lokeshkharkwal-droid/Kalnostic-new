@@ -1157,7 +1157,11 @@ export class PatientService {
       const timeZone = await this.tenantTimeZone(tenantId);
       where.createdAt = {};
       if (filters.dateFrom) {
-        where.createdAt.gte = localDayBound(filters.dateFrom, 'start', timeZone);
+        where.createdAt.gte = localDayBound(
+          filters.dateFrom,
+          'start',
+          timeZone,
+        );
       }
       if (filters.dateTo) {
         where.createdAt.lte = localDayBound(filters.dateTo, 'end', timeZone);

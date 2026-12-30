@@ -1,0 +1,35 @@
+meta {
+  name: 05 Recharge Wallet
+  type: http
+  seq: 5
+}
+
+post {
+  url: {{baseUrl}}/patient-wallets/{{walletId}}/recharge
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "amount": 1000,
+    "reference": "CASH-RCPT-001",
+    "comment": "Counter top-up"
+  }
+}
+
+docs {
+  Add funds to a wallet (a CREDIT ledger entry) and raise the balance. `amount`
+  is rupees (max 2dp), must be positive. `reference`/`comment` are optional.
+  Returns the updated wallet (new balance). The ledger row records the running
+  balance after the credit. 404 PATIENT_WALLET_NOT_FOUND / 409
+  PATIENT_WALLET_INACTIVE guard the wallet.
+}

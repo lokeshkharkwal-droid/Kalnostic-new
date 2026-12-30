@@ -249,6 +249,15 @@
   <a href="#incident-update">PATCH /incident-reports/:id</a>
   <a href="#incident-status">POST /incident-reports/:id/status</a>
   <a href="#incident-delete">DELETE /incident-reports/:id</a>
+
+  <h3>Patient Wallets <span style="text-transform:none;letter-spacing:0">(Registration / Branch Admin › Wallet)</span></h3>
+  <a href="#wallet-list">GET /patient-wallets</a>
+  <a href="#wallet-by-patient">GET /patient-wallets/by-patient/:patientId</a>
+  <a href="#wallet-create">POST /patient-wallets</a>
+  <a href="#wallet-get">GET /patient-wallets/:id</a>
+  <a href="#wallet-transactions">GET /patient-wallets/:id/transactions</a>
+  <a href="#wallet-recharge">POST /patient-wallets/:id/recharge</a>
+  <a href="#wallet-withdraw">POST /patient-wallets/:id/withdraw</a>
 </nav>
 <main>
 
@@ -4883,6 +4892,70 @@ preventive action). Attachments are DigitalOcean Spaces URL references uploaded 
   <div class="tags"><span class="tag biz">business JWT</span></div>
   <p>Soft-delete (sets <code>deletedAt</code> + stores the reason); the activity history is
   retained. <code>reason</code> (min 3) required. Returns <code>{ "deleted": true }</code>.</p>
+</div>
+
+<h2 id="patient-wallets">Patient Wallets <span style="font-size:13px;color:var(--muted)">(Registration / Branch Admin › Wallet — prepaid patient wallet)</span></h2>
+<p>All routes require a business JWT; the tenant, person and active branch come from
+the token (never the body). Wallets are tenant-scoped (RLS) and carry a nullable
+<code>branchId</code> (the branch they were registered at); soft delete via
+<code>deletedAt</code>. One ACTIVE wallet per patient per tenant (partial unique
+index). Each wallet has a <code>balance</code> (number, rupees) kept in lock-step
+with an append-only ledger; a WALLET-mode payment on an order/bill debits the
+wallet in the same transaction (an overdraw rolls the whole payment back), and
+reverting such a payment credits it back. Overdraw is blocked unless the tenant's
+<code>canPatientWalletGoNegative</code> setting is on.</p>
+
+<div class="ep" id="wallet-list">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-wallets?page=1&amp;limit=20&amp;search=</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The tenant's wallet register, newest first (paginated <code>data</code> + <code>meta</code>).
+  Optional <code>search</code> matches the patient's name or mobile. Each row carries the
+  patient's identity + current <code>balance</code>.</p>
+</div>
+
+<div class="ep" id="wallet-by-patient">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-wallets/by-patient/:patientId</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The patient's active wallet, or <code>data: null</code> when they have none (never 404).
+  The balance source for the Create Order + Make Payment screens.</p>
+</div>
+
+<div class="ep" id="wallet-create">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patient-wallets</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Register a wallet for a patient (opens at ₹0). Body <code>{ "patientId": "p-uuid" }</code>.
+  <span class="pill">422 PATIENT_WALLET_PATIENT_NOT_FOUND</span> if the patient isn't in the
+  tenant; <span class="pill">409 PATIENT_WALLET_ALREADY_EXISTS</span> if they already have one.</p>
+</div>
+
+<div class="ep" id="wallet-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-wallets/:id</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>One wallet with the patient's identity + current balance.
+  <span class="pill">404 PATIENT_WALLET_NOT_FOUND</span> if not in the tenant.</p>
+</div>
+
+<div class="ep" id="wallet-transactions">
+  <div><span class="m get">GET</span><span class="path">/api/v1/patient-wallets/:id/transactions?page=1&amp;limit=20</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The wallet's ledger history, newest first. Each entry: <code>type</code>
+  (CREDIT|PAYMENT|WITHDRAWAL|REFUND), positive <code>amount</code>, running <code>balance</code>,
+  and (for PAYMENT/REFUND) the <code>orderId</code>/<code>paymentDetailsId</code>.</p>
+</div>
+
+<div class="ep" id="wallet-recharge">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patient-wallets/:id/recharge</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Add funds (CREDIT) and raise the balance. HTTP 200. Body
+  <code>{ "amount": 1000, "reference": "…", "comment": "…" }</code> — <code>amount</code>
+  positive (max 2dp).</p>
+</div>
+
+<div class="ep" id="wallet-withdraw">
+  <div><span class="m post">POST</span><span class="path">/api/v1/patient-wallets/:id/withdraw</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Manually remove funds (WITHDRAWAL). HTTP 200. <code>amount</code> may not exceed the
+  balance (<span class="pill">422 PATIENT_WALLET_INSUFFICIENT_BALANCE</span>).</p>
 </div>
 
 <p style="margin:40px 0 10px;color:var(--muted);font-size:13px">

@@ -324,6 +324,7 @@ enum AuditModule {
   LAB_TEST_FIELD_PERMISSIONS
   OVERALL_RESULT_TEMPLATE
   INCIDENT_REPORT // Incident Reporting & CAPA (create / update / status / delete)
+  PATIENT_WALLET // Patient prepaid wallet (register / recharge / withdraw / spend)
 }
 
 /// Type of controlled document managed by the document module.
@@ -6584,6 +6585,11 @@ model Patient {
   // Orders placed for this patient.
   orders Order[]
 
+  // Prepaid wallet(s) held by this patient (one active per tenant — enforced by a
+  // partial unique index in prisma/rls.sql). Funds are topped up and spent as the
+  // WALLET payment mode on orders/bills.
+  patientWallets PatientWallet[]
+
   // Family links: rows where this patient is the anchor / the linked member.
   familyLinks    PatientFamilyLink[] @relation("FamilyAnchor")
   familyMemberOf PatientFamilyLink[] @relation("FamilyMember")
@@ -6649,6 +6655,83 @@ model PatientFamilyLink {
   @@index([patientId])
   @@index([memberId])
   @@map("patient_family_links")
+}
+
+/// Transaction type for a patient wallet ledger entry (mirrors the legacy
+/// EzHealthTrack `wallet_transaction.transaction_type`). CREDIT/REFUND add funds;
+/// PAYMENT/WITHDRAWAL remove them. `balance` on each row is the running balance
+/// AFTER the entry, so the ledger reconstructs history without recomputation.
+enum PatientWalletTransactionType {
+  CREDIT // top-up / add funds
+  PAYMENT // debit — spent on an order/bill (WALLET payment mode)
+  WITHDRAWAL // manual debit
+  REFUND // credit back — a reverted/refunded wallet payment returns money
+}
+
+/// A patient's prepaid wallet (ports the legacy `wallet` table). Tenant-scoped
+/// (RLS) and branch-level (the branch it was registered at). One ACTIVE wallet per
+/// patient per tenant — the partial unique index
+/// `patient_wallets_tenant_patient_active_unique` (prisma/rls.sql) enforces it.
+/// `balance` is the authoritative current balance, kept in lock-step with the
+/// ledger inside a transaction; overdraw is blocked unless
+/// `TenantSetting.canPatientWalletGoNegative` is set.
+model PatientWallet {
+  id        String  @id @default(uuid())
+  tenantId  String  @map("tenant_id")
+  branchId  String? @map("branch_id") // branch the wallet was registered at
+  patientId String  @map("patient_id")
+
+  patient Patient @relation(fields: [patientId], references: [id])
+
+  balance  Decimal @default(0) @db.Decimal(12, 2)
+  isActive Boolean @default(true) @map("is_active")
+
+  transactions PatientWalletTransaction[]
+
+  createdBy String? @map("created_by")
+  updatedBy String? @map("updated_by")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([tenantId])
+  @@index([branchId])
+  @@index([patientId])
+  @@index([deletedAt])
+  @@map("patient_wallets")
+}
+
+/// Append-only ledger for a patient wallet (ports `wallet_transaction`).
+/// Tenant-scoped (RLS) and branch-level. `amount` is a positive magnitude; `type`
+/// says whether it added or removed funds; `balance` is the running balance after
+/// the entry. A PAYMENT/REFUND links back to the order (`orderId`) and payment row
+/// (`paymentDetailsId`) that caused it, for full traceability.
+model PatientWalletTransaction {
+  id       String  @id @default(uuid())
+  tenantId String  @map("tenant_id")
+  branchId String? @map("branch_id")
+
+  walletId String        @map("wallet_id")
+  wallet   PatientWallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  amount  Decimal                      @db.Decimal(12, 2) // positive magnitude
+  balance Decimal                      @db.Decimal(12, 2) // running balance AFTER this entry
+  type    PatientWalletTransactionType
+
+  orderId          String? @map("order_id")
+  paymentDetailsId String? @map("payment_details_id")
+  reference        String?
+  comment          String?
+
+  createdBy String?  @map("created_by")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([tenantId])
+  @@index([branchId])
+  @@index([walletId])
+  @@index([orderId])
+  @@map("patient_wallet_transactions")
 }
 
 /// A medical-history record for a patient (one-to-many). Tenant-scoped (RLS) and
@@ -7044,11 +7127,15 @@ enum PaymentGatewayTxnStatus {
 
 /// Which surface started the gateway payment — used for reporting and to pick the
 /// right return URLs. PUBLIC = the unauthenticated QR bill page; STAFF = a
-/// logged-in user collecting online; PATIENT_PORTAL = the patient's own portal.
+/// logged-in user collecting online; PATIENT_PORTAL = the patient's own portal;
+/// INVOICE = a Finance invoice collection (e.g. a B2B Referring Panel paying its
+/// own outstanding invoice online — the verified success is funnelled into the
+/// invoice ledger via the same path as a manual "Receive Payment").
 enum PaymentGatewayContext {
   PUBLIC
   STAFF
   PATIENT_PORTAL
+  INVOICE
 }
 
 /// B2B client billing type on an order.
@@ -9214,8 +9301,15 @@ model PaymentGatewayTransaction {
   tenantId String  @map("tenant_id")
   branchId String? @map("branch_id")
 
-  /// The order (bill) this payment settles. Logical ref — no FK.
-  orderId String @map("order_id")
+  /// The order (bill) this payment settles — set for an order-context payment
+  /// (PUBLIC / STAFF / PATIENT_PORTAL). Null for an INVOICE-context payment, which
+  /// settles a Finance invoice instead (see `invoiceId`). Logical ref — no FK.
+  orderId String? @map("order_id")
+
+  /// The Finance invoice this payment settles — set only for an INVOICE-context
+  /// payment (null otherwise). Exactly one of `orderId` / `invoiceId` is populated.
+  /// Logical ref — no FK.
+  invoiceId String? @map("invoice_id")
 
   provider PaymentGatewayProvider
   context  PaymentGatewayContext   @default(PUBLIC)
@@ -9259,6 +9353,7 @@ model PaymentGatewayTransaction {
   @@index([tenantId])
   @@index([branchId])
   @@index([orderId])
+  @@index([invoiceId])
   @@index([status])
   @@index([merchantTxnId])
   @@index([deletedAt])

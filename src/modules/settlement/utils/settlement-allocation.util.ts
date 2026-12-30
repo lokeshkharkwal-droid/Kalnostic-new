@@ -135,7 +135,8 @@ export function buildSettlementAllocation(
     bySection.set(key, agg);
   }
   const sections = [...bySection.values()].sort(
-    (a, b) => SECTION_ORDER.indexOf(a.section) - SECTION_ORDER.indexOf(b.section),
+    (a, b) =>
+      SECTION_ORDER.indexOf(a.section) - SECTION_ORDER.indexOf(b.section),
   );
 
   return {

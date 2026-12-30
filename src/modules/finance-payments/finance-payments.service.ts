@@ -304,10 +304,7 @@ export class FinancePaymentsService {
       },
       _sum: { paidAmount: true, tdsDeduction: true, revertedAmount: true },
     });
-    const byReceipt = new Map<
-      string,
-      { active: number; reverted: number }
-    >();
+    const byReceipt = new Map<string, { active: number; reverted: number }>();
     for (const g of grouped) {
       if (!g.invoicePaymentId) continue;
       byReceipt.set(g.invoicePaymentId, {
@@ -756,7 +753,9 @@ export class FinancePaymentsService {
     // in `applyInvoiceSectionAmounts`. Added only when a section is selected, so the
     // default ("All") query is unchanged.
     if (q.section) {
-      clauses.push({ orderPayments: { some: sectionAllocationWhere(q.section) } });
+      clauses.push({
+        orderPayments: { some: sectionAllocationWhere(q.section) },
+      });
     }
     return { AND: clauses };
   }

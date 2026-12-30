@@ -72,16 +72,29 @@ describe('OrderService — quotation list search', () => {
 
   it('a full name requires every word to match some name part', async () => {
     const where = await build({ patientName: ' Asha   Kumari Sharma ' });
-    const and = (where.patient as { is: { AND: { OR: { firstName: { contains: string } }[] }[] } }).is.AND;
+    const and = (
+      where.patient as {
+        is: { AND: { OR: { firstName: { contains: string } }[] }[] };
+      }
+    ).is.AND;
     expect(and).toHaveLength(3);
-    expect(and.map((c) => c.OR[0]!.firstName.contains)).toEqual(['Asha', 'Kumari', 'Sharma']);
+    expect(and.map((c) => c.OR[0]!.firstName.contains)).toEqual([
+      'Asha',
+      'Kumari',
+      'Sharma',
+    ]);
   });
 
   it('combines a patient name with a mobile filter', async () => {
-    const where = await build({ patientName: 'Asha Sharma', patientMobile: '98765' });
+    const where = await build({
+      patientName: 'Asha Sharma',
+      patientMobile: '98765',
+    });
     expect(where.patient).toMatchObject({
       is: { mobile: { contains: '98765', mode: 'insensitive' } },
     });
-    expect((where.patient as { is: { AND: unknown[] } }).is.AND).toHaveLength(2);
+    expect((where.patient as { is: { AND: unknown[] } }).is.AND).toHaveLength(
+      2,
+    );
   });
 });

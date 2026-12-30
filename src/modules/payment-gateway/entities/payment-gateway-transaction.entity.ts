@@ -43,7 +43,10 @@ export interface GatewayTransactionStatusView {
   provider: PaymentGatewayProvider;
   status: PaymentGatewayTxnStatus;
   amount: number;
-  orderId: string;
+  /** Target of the payment — exactly one is set (`orderId` for an order payment,
+   *  `invoiceId` for an INVOICE-context payment). */
+  orderId: string | null;
+  invoiceId: string | null;
   providerPaymentId: string | null;
   providerReference: string | null;
   failureReason: string | null;

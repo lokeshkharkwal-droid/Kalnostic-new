@@ -425,7 +425,11 @@ export class SettlementService {
     let radiologyStandalone = new Set<string>();
     if (standaloneIds.length > 0) {
       const rows = await this.prisma.order.findMany({
-        where: { id: { in: standaloneIds }, tenantId, ...RADIOLOGY_ORDER_WHERE },
+        where: {
+          id: { in: standaloneIds },
+          tenantId,
+          ...RADIOLOGY_ORDER_WHERE,
+        },
         select: { id: true },
       });
       radiologyStandalone = new Set(rows.map((r) => r.id));

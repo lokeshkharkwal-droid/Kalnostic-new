@@ -25,6 +25,7 @@ import type { OrderAuditEvent } from '../order-audit-trail/entities/order-audit-
 import { RegistrationSettingsService } from '../registration-settings/registration-settings.service';
 import { PermissionCheckService } from '../permissions/services/permission-check.service';
 import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
+import { PatientWalletService } from '../patient-wallet/patient-wallet.service';
 import { CreatePaymentDetailsDto } from './dto/create-payment-details.dto';
 import { UpdatePaymentDetailsDto } from './dto/update-payment-details.dto';
 import { ListPaymentDetailsDto } from './dto/list-payment-details.dto';
@@ -70,6 +71,7 @@ export class PaymentDetailsService {
     private readonly prisma: PrismaService,
     private readonly registrationSettingsService: RegistrationSettingsService,
     private readonly permissionCheck: PermissionCheckService,
+    private readonly walletService: PatientWalletService,
     private readonly eventEmitter: EventEmitter2,
     // Order Audit Trail. Optional so positional unit specs need no change (no
     // trail row is written without it).
@@ -206,6 +208,7 @@ export class PaymentDetailsService {
       select: {
         id: true,
         branchId: true,
+        patientId: true,
         status: true,
         createdBy: true,
         cancellationCharge: true,
@@ -280,6 +283,26 @@ export class PaymentDetailsService {
               : TransactionType.BILL,
         },
       });
+      // WALLET payment: debit the patient's prepaid wallet in THIS transaction,
+      // so an overdraw throws and rolls the payment back (money is never deducted
+      // for a payment that doesn't persist). Appointment DRAFT payments collect
+      // nothing (paidAmount 0), so they never touch the wallet.
+      if (
+        row.paymentMode === PaymentMode.WALLET &&
+        row.paidAmount.toNumber() > 0
+      ) {
+        await this.walletService.debitForPaymentInTx(tx, {
+          tenantId,
+          patientId: order.patientId,
+          amount: row.paidAmount.toNumber(),
+          branchId: order.branchId,
+          orderId: dto.orderId,
+          paymentDetailsId: row.id,
+          actorId: personId,
+          reference: dto.reference ?? null,
+          comment: dto.notes ?? null,
+        });
+      }
       await this.recomputePaymentStatus(tx, tenantId, dto.orderId);
       const created = mapPaymentDetails(row);
       await this.recordPaymentAudit(tx, {
@@ -698,6 +721,32 @@ export class PaymentDetailsService {
           deductFromPoints: 0,
         },
       });
+      // Reverting a WALLET payment returns the money to the patient's wallet (a
+      // REFUND ledger entry), so the balance is never left short after an undo.
+      if (
+        existing.paymentMode === PaymentMode.WALLET &&
+        existing.entryType === PaymentEntryType.PAYMENT &&
+        (existing.paidAmount ?? 0) > 0
+      ) {
+        const owner = await tx.order.findFirst({
+          where: { id: existing.orderId, tenantId },
+          select: { patientId: true },
+        });
+        if (owner) {
+          await this.walletService.refundToWalletInTx(tx, {
+            tenantId,
+            patientId: owner.patientId,
+            amount: existing.paidAmount ?? 0,
+            branchId: existing.branchId,
+            orderId: existing.orderId,
+            paymentDetailsId: existing.id,
+            actorId: personId,
+            comment: reason
+              ? `Payment reverted: ${reason}`
+              : 'Payment reverted',
+          });
+        }
+      }
       await this.recomputePaymentStatus(tx, tenantId, existing.orderId);
       const reverted = mapPaymentDetails(row);
       await this.recordPaymentAudit(tx, {

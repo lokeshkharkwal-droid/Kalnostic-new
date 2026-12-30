@@ -11,10 +11,42 @@ function twoCombined(): SettlementSourceInput[] {
   const o2 = at('2026-03-02T00:00:00Z');
   // Deliberately shuffled, so the util must order them itself.
   return [
-    { id: 's-o2-d', orderId: 'o2-d', orderCode: 'ORD-2-D', parentOrderId: 'P2', section: 'DIAGNOSTICS', createdAt: o2, collectedAmount: 50 },
-    { id: 's-o1-d', orderId: 'o1-d', orderCode: 'ORD-1-D', parentOrderId: 'P1', section: 'DIAGNOSTICS', createdAt: o1, collectedAmount: 50 },
-    { id: 's-o2-r', orderId: 'o2-r', orderCode: 'ORD-2-R', parentOrderId: 'P2', section: 'RADIOLOGY', createdAt: o2, collectedAmount: 50 },
-    { id: 's-o1-r', orderId: 'o1-r', orderCode: 'ORD-1-R', parentOrderId: 'P1', section: 'RADIOLOGY', createdAt: o1, collectedAmount: 50 },
+    {
+      id: 's-o2-d',
+      orderId: 'o2-d',
+      orderCode: 'ORD-2-D',
+      parentOrderId: 'P2',
+      section: 'DIAGNOSTICS',
+      createdAt: o2,
+      collectedAmount: 50,
+    },
+    {
+      id: 's-o1-d',
+      orderId: 'o1-d',
+      orderCode: 'ORD-1-D',
+      parentOrderId: 'P1',
+      section: 'DIAGNOSTICS',
+      createdAt: o1,
+      collectedAmount: 50,
+    },
+    {
+      id: 's-o2-r',
+      orderId: 'o2-r',
+      orderCode: 'ORD-2-R',
+      parentOrderId: 'P2',
+      section: 'RADIOLOGY',
+      createdAt: o2,
+      collectedAmount: 50,
+    },
+    {
+      id: 's-o1-r',
+      orderId: 'o1-r',
+      orderCode: 'ORD-1-R',
+      parentOrderId: 'P1',
+      section: 'RADIOLOGY',
+      createdAt: o1,
+      collectedAmount: 50,
+    },
   ];
 }
 
@@ -44,7 +76,7 @@ describe('buildSettlementAllocation', () => {
     }
   });
 
-  it('a ₹50 partial settlement clears only the first order\'s Radiology', () => {
+  it("a ₹50 partial settlement clears only the first order's Radiology", () => {
     const v = buildSettlementAllocation(200, 50, twoCombined());
     expect(byOrder(v, 'o1-r').settled).toBe(50);
     expect(byOrder(v, 'o1-r').outstanding).toBe(0);
@@ -79,15 +111,41 @@ describe('buildSettlementAllocation', () => {
     ]);
     const rad = v.sections[0]!;
     const diag = v.sections[1]!;
-    expect(rad).toMatchObject({ target: 100, settled: 100, outstanding: 0, orderCount: 2 });
+    expect(rad).toMatchObject({
+      target: 100,
+      settled: 100,
+      outstanding: 0,
+      orderCount: 2,
+    });
     // ₹150 − ₹100 radiology = ₹50 into diagnostics (order 1's).
-    expect(diag).toMatchObject({ target: 100, settled: 50, outstanding: 50, orderCount: 2 });
+    expect(diag).toMatchObject({
+      target: 100,
+      settled: 50,
+      outstanding: 50,
+      orderCount: 2,
+    });
   });
 
   it('scales targets to the approved amount when it is less than the collected basis', () => {
     const sources: SettlementSourceInput[] = [
-      { id: 's1', orderId: 'o1-r', orderCode: 'R', parentOrderId: 'P1', section: 'RADIOLOGY', createdAt: at('2026-03-01T00:00:00Z'), collectedAmount: 100 },
-      { id: 's2', orderId: 'o1-d', orderCode: 'D', parentOrderId: 'P1', section: 'DIAGNOSTICS', createdAt: at('2026-03-01T00:00:00Z'), collectedAmount: 100 },
+      {
+        id: 's1',
+        orderId: 'o1-r',
+        orderCode: 'R',
+        parentOrderId: 'P1',
+        section: 'RADIOLOGY',
+        createdAt: at('2026-03-01T00:00:00Z'),
+        collectedAmount: 100,
+      },
+      {
+        id: 's2',
+        orderId: 'o1-d',
+        orderCode: 'D',
+        parentOrderId: 'P1',
+        section: 'DIAGNOSTICS',
+        createdAt: at('2026-03-01T00:00:00Z'),
+        collectedAmount: 100,
+      },
     ];
     const v = buildSettlementAllocation(180, 0, sources);
     expect(v.sources.map((s) => s.target)).toEqual([90, 90]);

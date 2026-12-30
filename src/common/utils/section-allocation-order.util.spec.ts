@@ -7,7 +7,9 @@ import {
 
 describe('distributeIntByWeight', () => {
   it('returns the weights themselves when the total equals their sum', () => {
-    expect(distributeIntByWeight(300, [100, 100, 100])).toEqual([100, 100, 100]);
+    expect(distributeIntByWeight(300, [100, 100, 100])).toEqual([
+      100, 100, 100,
+    ]);
   });
 
   it('splits proportionally and always sums to the total (largest-remainder)', () => {
@@ -38,9 +40,9 @@ describe('distributeIntByWeight', () => {
 
 describe('fillSequentially', () => {
   it('fills each bucket fully before moving to the next', () => {
-    expect(fillSequentially(550, [50, 50, 50, 50, 50, 50, 50, 50, 50, 50])).toEqual(
-      [50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
-    );
+    expect(
+      fillSequentially(550, [50, 50, 50, 50, 50, 50, 50, 50, 50, 50]),
+    ).toEqual([50, 50, 50, 50, 50, 50, 50, 50, 50, 50]);
   });
 
   it('clears the Radiology slot and leaves the Diagnostics slot outstanding on a partial amount', () => {
@@ -71,10 +73,30 @@ describe('sortSourceOrdersForAllocation (shared home)', () => {
 
   it('keeps each combined order together, Radiology before Diagnostics, in registration order', () => {
     const rows: AllocationOrderSort[] = [
-      so({ orderId: 'o1-d', parentOrderId: 'P1', section: 'DIAGNOSTICS', createdAt: t('2026-02-10T00:00:00Z') }),
-      so({ orderId: 'o1-r', parentOrderId: 'P1', section: 'RADIOLOGY', createdAt: t('2026-02-10T00:00:00Z') }),
-      so({ orderId: 'o2-d', parentOrderId: 'P2', section: 'DIAGNOSTICS', createdAt: t('2026-02-01T00:00:00Z') }),
-      so({ orderId: 'o2-r', parentOrderId: 'P2', section: 'RADIOLOGY', createdAt: t('2026-02-01T00:00:00Z') }),
+      so({
+        orderId: 'o1-d',
+        parentOrderId: 'P1',
+        section: 'DIAGNOSTICS',
+        createdAt: t('2026-02-10T00:00:00Z'),
+      }),
+      so({
+        orderId: 'o1-r',
+        parentOrderId: 'P1',
+        section: 'RADIOLOGY',
+        createdAt: t('2026-02-10T00:00:00Z'),
+      }),
+      so({
+        orderId: 'o2-d',
+        parentOrderId: 'P2',
+        section: 'DIAGNOSTICS',
+        createdAt: t('2026-02-01T00:00:00Z'),
+      }),
+      so({
+        orderId: 'o2-r',
+        parentOrderId: 'P2',
+        section: 'RADIOLOGY',
+        createdAt: t('2026-02-01T00:00:00Z'),
+      }),
     ];
     expect(
       sortSourceOrdersForAllocation(rows, (r) => r).map((r) => r.orderId),

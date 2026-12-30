@@ -72,6 +72,7 @@ import { ReferralCreditService } from '../referral-credit/referral-credit.servic
 import { CommunicationRecipientNotAllowedException } from '../referral-credit/referral-credit.exceptions';
 import { TenantService } from '../tenant/tenant.service';
 import { PatientService } from '../patient/patient.service';
+import { PatientWalletService } from '../patient-wallet/patient-wallet.service';
 import { UserDepartmentScopeService } from '../department/user-department-scope.service';
 import { PermissionCheckService } from '../permissions/services/permission-check.service';
 import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
@@ -733,7 +734,57 @@ export class OrderService {
     // positional-spec reason; when absent (unit specs) the permission assertions
     // are simply skipped — the real app always injects it (global provider).
     private readonly permissionCheck?: PermissionCheckService,
+    // Patient prepaid wallet. Optional for the same positional-spec reason; when
+    // absent (unit specs) a WALLET inline payment simply records the ledger row
+    // without debiting — the real app always injects it (global provider).
+    private readonly patientWalletService?: PatientWalletService,
   ) {}
+
+  /**
+   * Debit the patient's prepaid wallet for each WALLET-mode inline payment of a
+   * just-created order, INSIDE its creation transaction. Mirrors the standalone
+   * Make-Payment debit ({@link PaymentDetailsService.create}): an overdraw throws
+   * and rolls the whole order back, so money is never deducted for an order that
+   * doesn't persist. A no-op when no wallet service is injected (unit specs), when
+   * the bill wasn't generated / the payment is an appointment draft (nothing is
+   * collected), or when no recorded row uses the WALLET mode.
+   * @param tx the order-creation transaction client
+   * @param input the order context + the payment rows actually recorded
+   */
+  private async debitWalletInlinePaymentsInTx(
+    tx: Prisma.TransactionClient,
+    input: {
+      tenantId: string;
+      patientId: string;
+      branchId: string | null;
+      orderId: string;
+      actorId: string | null;
+      skip: boolean;
+      rows: Array<{
+        paymentMode?: PaymentMode | null;
+        paidAmount?: number | null;
+        reference?: string | null;
+        notes?: string | null;
+      }>;
+    },
+  ): Promise<void> {
+    if (!this.patientWalletService || input.skip) return;
+    for (const r of input.rows) {
+      if (r.paymentMode === PaymentMode.WALLET && (r.paidAmount ?? 0) > 0) {
+        await this.patientWalletService.debitForPaymentInTx(tx, {
+          tenantId: input.tenantId,
+          patientId: input.patientId,
+          amount: r.paidAmount ?? 0,
+          branchId: input.branchId,
+          orderId: input.orderId,
+          paymentDetailsId: null,
+          actorId: input.actorId,
+          reference: r.reference ?? null,
+          comment: r.notes ?? null,
+        });
+      }
+    }
+  }
 
   /**
    * When `orderId` is a CHILD sub-order of a combined order, re-aggregate its
@@ -1461,6 +1512,18 @@ export class OrderService {
               collectedBy: personId,
             })),
           });
+          // WALLET inline payments: debit the patient's wallet in this same tx so
+          // an overdraw rolls the whole order back. Skipped when nothing is
+          // actually collected (no bill generated, or an appointment draft).
+          await this.debitWalletInlinePaymentsInTx(tx, {
+            tenantId,
+            patientId: dto.patientId,
+            branchId,
+            orderId: order.id,
+            actorId: personId,
+            skip: billNotGenerated || deferAppointmentPayment,
+            rows: dto.payments,
+          });
         }
         // Cross-order settlement: an order created directly as ORDER is entering
         // the ORDER state now, so apply any amount collected toward previous dues
@@ -2058,6 +2121,23 @@ export class OrderService {
                 : {}),
             };
           }),
+        });
+        // WALLET inline payments for this section's split rows — debit the
+        // patient's wallet in this same tx (the split shares of one WALLET payment
+        // sum to the amount entered). Skipped when no bill is generated.
+        await this.debitWalletInlinePaymentsInTx(tx, {
+          tenantId,
+          patientId: dto.patientId,
+          branchId,
+          orderId: child.id,
+          actorId: personId,
+          skip: billNotGenerated,
+          rows: money.map((m, idx) => ({
+            paymentMode: srcPayments[idx]?.paymentMode ?? PaymentMode.CASH,
+            paidAmount: m.paidAmount,
+            reference: srcPayments[idx]?.reference ?? null,
+            notes: srcPayments[idx]?.notes ?? null,
+          })),
         });
       }
 

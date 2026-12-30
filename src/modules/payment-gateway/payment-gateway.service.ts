@@ -3,6 +3,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   BranchStatus,
+  InvoicePaymentStatus,
   OrderStatus,
   PaymentGatewayContext,
   PaymentGatewayProvider,
@@ -17,6 +18,8 @@ import { OrderWithRelations } from '../order/entities/order.entity';
 import { PaymentBlockedOrderInvoicedException } from '../payment-details/exceptions/payment-details.exceptions';
 import { CreditPanelPaymentBlockedException } from '../../common/exceptions/credit-panel-payment-blocked.exception';
 import { PaymentDetailsService } from '../payment-details/payment-details.service';
+import { InvoiceService } from '../invoice/invoice.service';
+import { InvoiceDetail } from '../invoice/entities/invoice.entity';
 import { PaymentGatewayProviderRegistry } from './payment-gateway-provider.registry';
 import { GatewayCallbackResult } from './providers/payment-gateway-provider.interface';
 import {
@@ -41,6 +44,13 @@ interface PayerContact {
 interface PayableOrder {
   order: OrderWithRelations;
   outstanding: number;
+}
+
+/** A validated, payable invoice plus its net outstanding balance and payer. */
+interface PayableInvoice {
+  invoice: InvoiceDetail;
+  outstanding: number;
+  payer: PayerContact;
 }
 
 /**
@@ -68,6 +78,7 @@ export class PaymentGatewayService {
     private readonly tenantService: TenantService,
     private readonly branchService: BranchService,
     private readonly orderService: OrderService,
+    private readonly invoiceService: InvoiceService,
   ) {}
 
   /**
@@ -145,6 +156,50 @@ export class PaymentGatewayService {
   }
 
   /**
+   * Start an online payment against a Finance **invoice** (e.g. a B2B Referring
+   * Panel paying its own outstanding invoice from `/finance/invoices`). Collects
+   * the invoice's **net** outstanding (the party withholds TDS and deposits it
+   * itself); `amount`, when given, is validated against that balance.
+   *
+   * On the verified callback this funnels into {@link InvoiceService.receivePayment}
+   * (a single `INVOICE` receipt, `paymentMode = ONLINE`), so the whole invoice →
+   * order allocation and all balances update exactly as a manual "Receive Payment"
+   * would. `getOne` enforces B2B panel isolation, so a panel user can only start a
+   * payment for one of its own invoices.
+   * @param tenantId caller's tenant (from JWT)
+   * @param personId acting user's `Person.id` (recorded as `initiatedBy`)
+   * @param invoiceId the invoice to collect against
+   * @throws NothingToPayException when the invoice is cancelled or has no net balance
+   */
+  async initiateInvoice(
+    tenantId: string,
+    personId: string,
+    invoiceId: string,
+    provider: PaymentGatewayProvider,
+    amount?: number,
+  ): Promise<GatewayInitiationResponse> {
+    this.assertEnabledAndConfigured(provider);
+    const { invoice, outstanding, payer } = await this.loadPayableInvoice(
+      tenantId,
+      invoiceId,
+    );
+    const collect = amount ?? outstanding;
+    if (collect <= 0 || collect > outstanding) {
+      throw new NothingToPayException(invoiceId, collect);
+    }
+    return this.createInvoiceInitiation({
+      tenantId,
+      branchId: invoice.branchId,
+      invoiceId,
+      invoiceNo: invoice.invoiceNo,
+      amount: collect,
+      payer,
+      provider,
+      initiatedBy: personId,
+    });
+  }
+
+  /**
    * Handle a provider callback (the gateway POSTs here after the payer finishes).
    * Verifies the response signature, then — only if valid — resolves the
    * transaction (via the hash-protected `udf` context) and, on SUCCESS, funnels
@@ -201,6 +256,7 @@ export class PaymentGatewayService {
         status: txn.status,
         amount: txn.amount.toNumber(),
         orderId: txn.orderId,
+        invoiceId: txn.invoiceId,
         providerPaymentId: txn.providerPaymentId,
         providerReference: txn.providerReference,
         failureReason: txn.failureReason,
@@ -280,19 +336,30 @@ export class PaymentGatewayService {
     // Funnel the confirmed money into the clean ledger. If that fails (e.g. the
     // bill was settled by another channel meanwhile → overpayment guard), the
     // gateway money still moved, so keep the txn SUCCESS but flag it for ops to
-    // reconcile rather than losing the record.
+    // reconcile rather than losing the record. An INVOICE-context payment settles a
+    // Finance invoice (same path as a manual Receive Payment); every other context
+    // settles an order.
     let paymentDetailsId: string | null = null;
     let failureReason: string | null = null;
     try {
-      const payment = await this.paymentDetailsService.recordGatewayPayment(
-        tenantId,
-        {
-          orderId: txn.orderId,
+      if (txn.context === PaymentGatewayContext.INVOICE) {
+        await this.invoiceService.recordGatewayInvoicePayment(tenantId, {
+          invoiceId: txn.invoiceId ?? '',
+          branchId: txn.branchId,
           amount: expected,
           reference: txn.merchantTxnId,
-        },
-      );
-      paymentDetailsId = payment.id;
+        });
+      } else {
+        const payment = await this.paymentDetailsService.recordGatewayPayment(
+          tenantId,
+          {
+            orderId: txn.orderId ?? '',
+            amount: expected,
+            reference: txn.merchantTxnId,
+          },
+        );
+        paymentDetailsId = payment.id;
+      }
     } catch (err) {
       failureReason = `ledger_record_failed: ${err instanceof Error ? err.message : String(err)}`;
       this.logger.error(
@@ -427,6 +494,113 @@ export class PaymentGatewayService {
       this.assertNotInvoiced(order);
       return { order, outstanding: this.outstandingOf(order) };
     });
+  }
+
+  /**
+   * Load a payable invoice and compute its **net** outstanding + payer identity.
+   * `getOne` runs in the caller's request context, so it enforces B2B panel
+   * isolation (a panel user can only reach its own invoices) and 404s a cancelled /
+   * other-tenant invoice. Called from the authenticated initiate path only.
+   */
+  private async loadPayableInvoice(
+    tenantId: string,
+    invoiceId: string,
+  ): Promise<PayableInvoice> {
+    const invoice = await this.invoiceService.getOne(invoiceId, tenantId);
+    if (invoice.paymentStatus === InvoicePaymentStatus.CANCELLED) {
+      throw new NothingToPayException(invoiceId, 0);
+    }
+    return {
+      invoice,
+      outstanding: Math.max(0, invoice.outstandingInvoice),
+      // PayU requires a non-empty name/email/phone; these never route the money
+      // (the invoice is identified by the hash-protected udf), so a missing mobile
+      // falls back to a safe placeholder and there is no email column to read.
+      payer: {
+        firstName: invoice.partyName?.trim() || 'Customer',
+        email: 'payments@kalnostics.com',
+        phone: invoice.partyMobile?.trim() || '0000000000',
+      },
+    };
+  }
+
+  /**
+   * Build the provider hand-off and persist the INITIATED transaction for an
+   * INVOICE-context payment. Mirrors {@link createInitiation} but stores `invoiceId`
+   * (with `orderId` null) and carries the invoice id in the hash-protected udf
+   * order-id slot so the callback can resolve it by context.
+   */
+  private async createInvoiceInitiation(params: {
+    tenantId: string;
+    branchId: string | null;
+    invoiceId: string;
+    invoiceNo: string;
+    amount: number;
+    payer: PayerContact;
+    provider: PaymentGatewayProvider;
+    initiatedBy: string | null;
+  }): Promise<GatewayInitiationResponse> {
+    const {
+      tenantId,
+      branchId,
+      invoiceId,
+      invoiceNo,
+      amount,
+      payer,
+      provider,
+    } = params;
+    if (amount <= 0) {
+      throw new NothingToPayException(invoiceId, amount);
+    }
+    const adapter = this.registry.resolve(provider);
+    const merchantTxnId = this.generateMerchantTxnId();
+    const apiBaseUrl = this.apiBaseUrl();
+    const callbackUrl = `${apiBaseUrl}/public/payments/${provider}/callback`;
+
+    const initiation = adapter.buildInitiation({
+      merchantTxnId,
+      amount,
+      productInfo: `Invoice ${invoiceNo}`,
+      customer: payer,
+      successUrl: callbackUrl,
+      failureUrl: callbackUrl,
+      udf: {
+        tenantId,
+        branchId: branchId ?? '',
+        // INVOICE context carries the invoice id in the (hash-protected) order-id
+        // udf slot; the callback reads it back by context.
+        orderId: invoiceId,
+        context: PaymentGatewayContext.INVOICE,
+      },
+    });
+
+    await this.prisma.runWithTenant(tenantId, () =>
+      this.prisma.paymentGatewayTransaction.create({
+        data: {
+          tenantId,
+          branchId,
+          orderId: null,
+          invoiceId,
+          provider,
+          context: PaymentGatewayContext.INVOICE,
+          status: PaymentGatewayTxnStatus.INITIATED,
+          amount,
+          merchantTxnId,
+          requestHash: initiation.requestHash,
+          initiatedBy: params.initiatedBy,
+        },
+      }),
+    );
+
+    return {
+      merchantTxnId,
+      provider,
+      redirect: {
+        method: initiation.method,
+        action: initiation.action,
+        fields: initiation.fields,
+      },
+    };
   }
 
   /**

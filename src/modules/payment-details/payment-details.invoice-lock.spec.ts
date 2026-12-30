@@ -49,6 +49,10 @@ function build(opts: { invoiced: boolean }) {
     prisma as never,
     {} as never,
     {} as never,
+    {
+      debitForPaymentInTx: jest.fn(),
+      refundToWalletInTx: jest.fn(),
+    } as never,
     { emit: jest.fn() } as never,
   );
   const s = service as unknown as Record<

@@ -12,6 +12,7 @@ import { CommunicationModule } from '../communication/communication.module';
 import { PermissionsModule } from '../permissions/permissions.module';
 import { TenantModule } from '../tenant/tenant.module';
 import { PatientModule } from '../patient/patient.module';
+import { PatientWalletModule } from '../patient-wallet/patient-wallet.module';
 import { UserDepartmentScopeModule } from '../department/user-department-scope.module';
 import { OrderAuditTrailModule } from '../order-audit-trail/order-audit-trail.module';
 import { ReferralListModule } from '../referral-list/referral-list.module';
@@ -51,6 +52,7 @@ import { OrderPriceSyncService } from './order-price-sync.service';
     PermissionsModule,
     TenantModule,
     PatientModule,
+    PatientWalletModule,
     UserDepartmentScopeModule,
     OrderAuditTrailModule,
     ReferralListModule,

@@ -1,0 +1,34 @@
+meta {
+  name: 06 Withdraw Wallet
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{baseUrl}}/patient-wallets/{{walletId}}/withdraw
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "amount": 200,
+    "comment": "Refund to patient at counter"
+  }
+}
+
+docs {
+  Manually remove funds from a wallet (a WITHDRAWAL ledger entry). `amount` is
+  rupees (max 2dp), positive, and may NOT exceed the available balance
+  (422 PATIENT_WALLET_INSUFFICIENT_BALANCE otherwise). Returns the updated
+  wallet. 404 PATIENT_WALLET_NOT_FOUND / 409 PATIENT_WALLET_INACTIVE guard the
+  wallet.
+}

@@ -1,0 +1,21 @@
+meta {
+  name: 04 Get Wallet
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/patient-wallets/{{walletId}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  One wallet by id with the patient's identity + current `balance`. Tenant-scoped
+  — 404 PATIENT_WALLET_NOT_FOUND if it's missing, soft-deleted, or in another
+  tenant.
+}

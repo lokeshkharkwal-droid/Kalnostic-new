@@ -3,6 +3,7 @@ import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { PaymentGatewayService } from './payment-gateway.service';
 import { InitiateOrderPaymentDto } from './dto/initiate-order-payment.dto';
+import { InitiateInvoicePaymentDto } from './dto/initiate-invoice-payment.dto';
 import {
   GatewayInitiationResponse,
   GatewayTransactionStatusView,
@@ -34,6 +35,28 @@ export class PaymentGatewayController {
       tenantId,
       personId,
       dto.orderId,
+      dto.provider,
+      dto.amount,
+    );
+  }
+
+  /**
+   * Start an online payment against a Finance **invoice** and return the gateway
+   * form hand-off the frontend auto-submits. Used by the B2B Referring Panel "Make
+   * Payment" action on `/finance/invoices`. Collects `dto.amount`, or the full net
+   * outstanding when omitted. Tenant/actor come from the JWT; `getOne` enforces B2B
+   * panel isolation so a panel can only pay its own invoices.
+   */
+  @Post('invoice/initiate')
+  initiateInvoice(
+    @CurrentTenant() tenantId: string,
+    @CurrentUser('person_id') personId: string,
+    @Body() dto: InitiateInvoicePaymentDto,
+  ): Promise<GatewayInitiationResponse> {
+    return this.paymentGatewayService.initiateInvoice(
+      tenantId,
+      personId,
+      dto.invoiceId,
       dto.provider,
       dto.amount,
     );

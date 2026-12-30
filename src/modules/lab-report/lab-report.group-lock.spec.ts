@@ -107,8 +107,7 @@ const save = (
   dto: Partial<UpsertResultValuesDto> & {
     values: UpsertResultValuesDto['values'];
   },
-) =>
-  m.service.upsertResultValues('r1', T, B, dto as UpsertResultValuesDto, ACTOR);
+) => m.service.upsertResultValues('r1', T, B, dto, ACTOR);
 
 describe('upsertResultValues — an unchecked group is locked', () => {
   it('refuses a changed value in an unchecked group (409) and writes nothing', async () => {
@@ -181,7 +180,10 @@ describe('upsertResultValues — an unchecked group is locked', () => {
   });
 
   it('only the group the save checks is opened: a second unchecked group in the same save stays locked', async () => {
-    const m = build(['First 24H', 'Second 24H'], [stored(P1, '5'), stored(P2, '7')]);
+    const m = build(
+      ['First 24H', 'Second 24H'],
+      [stored(P1, '5'), stored(P2, '7')],
+    );
     const err = await save(m, {
       values: [
         { resultParamId: P1, observed1: '6' },
