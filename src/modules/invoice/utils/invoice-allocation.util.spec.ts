@@ -1,9 +1,11 @@
 import {
   allocateInvoiceReceipts,
   describeUnplacedMoney,
+  sortSourceOrdersForAllocation,
   type AllocationInput,
   type AllocationOrder,
   type AllocationRow,
+  type AllocationOrderSort,
 } from './invoice-allocation.util';
 
 const order = (
@@ -356,6 +358,100 @@ describe('allocateInvoiceReceipts invariants (generated invoices)', () => {
     // The 300 covers A's slot of the invoice, and A owes nothing: that money stays on the invoice (the service reports it as
     // "unallocated" so it is never silently lost). It is NOT pushed onto B or C, whose own slots it does not cover.
     expect(sum(rows, 'B') + sum(rows, 'C')).toBe(0);
+  });
+});
+
+describe('sortSourceOrdersForAllocation: money reaches orders oldest-first, Radiology before Diagnostics', () => {
+  const t = (iso: string) => new Date(iso);
+  const so = (
+    over: Partial<AllocationOrderSort> & { orderId: string },
+  ): AllocationOrderSort => ({
+    parentOrderId: null,
+    section: null,
+    createdAt: t('2026-01-01T00:00:00Z'),
+    ...over,
+  });
+  const ids = (rows: AllocationOrderSort[]) =>
+    sortSourceOrdersForAllocation(rows, (r) => r).map((r) => r.orderId);
+
+  it('orders standalone orders by registration time (oldest first)', () => {
+    expect(
+      ids([
+        so({ orderId: 'C', createdAt: t('2026-01-03T00:00:00Z') }),
+        so({ orderId: 'A', createdAt: t('2026-01-01T00:00:00Z') }),
+        so({ orderId: 'B', createdAt: t('2026-01-02T00:00:00Z') }),
+      ]),
+    ).toEqual(['A', 'B', 'C']);
+  });
+
+  it('puts the RADIOLOGY sub-order before the DIAGNOSTICS one within a combined order, whatever the input order or ids', () => {
+    // Diagnostics child has the smaller id and an earlier createdAt, yet Radiology must still come first.
+    expect(
+      ids([
+        so({
+          orderId: 'zzz-diag',
+          parentOrderId: 'P1',
+          section: 'DIAGNOSTICS',
+          createdAt: t('2026-01-01T00:00:00.000Z'),
+        }),
+        so({
+          orderId: 'aaa-rad',
+          parentOrderId: 'P1',
+          section: 'RADIOLOGY',
+          createdAt: t('2026-01-01T00:00:00.100Z'),
+        }),
+      ]),
+    ).toEqual(['aaa-rad', 'zzz-diag']);
+  });
+
+  it('keeps each combined order together and in Radiology→Diagnostics order, across orders in registration sequence', () => {
+    // Order 2 registered first, order 1 second; each is a combined RAD+DIAG pair. The
+    // two pairs must not interleave, and Radiology leads inside each.
+    const rows: AllocationOrderSort[] = [
+      so({ orderId: 'o1-d', parentOrderId: 'P1', section: 'DIAGNOSTICS', createdAt: t('2026-02-10T00:00:00Z') }),
+      so({ orderId: 'o1-r', parentOrderId: 'P1', section: 'RADIOLOGY', createdAt: t('2026-02-10T00:00:00Z') }),
+      so({ orderId: 'o2-d', parentOrderId: 'P2', section: 'DIAGNOSTICS', createdAt: t('2026-02-01T00:00:00Z') }),
+      so({ orderId: 'o2-r', parentOrderId: 'P2', section: 'RADIOLOGY', createdAt: t('2026-02-01T00:00:00Z') }),
+    ];
+    expect(ids(rows)).toEqual(['o2-r', 'o2-d', 'o1-r', 'o1-d']);
+  });
+
+  it('does not mutate the input array', () => {
+    const rows = [
+      so({ orderId: 'B', createdAt: t('2026-01-02T00:00:00Z') }),
+      so({ orderId: 'A', createdAt: t('2026-01-01T00:00:00Z') }),
+    ];
+    const copy = [...rows];
+    sortSourceOrdersForAllocation(rows, (r) => r);
+    expect(rows).toEqual(copy);
+  });
+
+  it('reproduces the ticket example: ₹550 over ten ₹100 combined orders clears orders 1-5 and order 6 Radiology', () => {
+    // Ten combined orders, each Radiology ₹50 + Diagnostics ₹50, registered in sequence.
+    const rows: AllocationOrderSort[] = [];
+    for (let i = 1; i <= 10; i++) {
+      const at = t(`2026-03-${String(i).padStart(2, '0')}T00:00:00Z`);
+      rows.push(so({ orderId: `o${i}-d`, parentOrderId: `P${i}`, section: 'DIAGNOSTICS', createdAt: at }));
+      rows.push(so({ orderId: `o${i}-r`, parentOrderId: `P${i}`, section: 'RADIOLOGY', createdAt: at }));
+    }
+    const sorted = sortSourceOrdersForAllocation(rows, (r) => r);
+    // Lay them on the allocation line (each slot ₹50) and apply a ₹550 receipt.
+    const orders = sorted.map((r) => order(r.orderId, 50));
+    const alloc = allocateInvoiceReceipts({
+      grossAmount: 1000,
+      netAmount: 1000,
+      tdsAmount: 0,
+      orders,
+      receipts: [{ id: 'R1', amount: 550 }],
+    });
+    // Orders 1-5 fully cleared (both sections), order 6 Radiology cleared, order 6 Diagnostics outstanding.
+    for (let i = 1; i <= 5; i++) {
+      expect(sum(alloc, `o${i}-r`)).toBe(50);
+      expect(sum(alloc, `o${i}-d`)).toBe(50);
+    }
+    expect(sum(alloc, 'o6-r')).toBe(50);
+    expect(sum(alloc, 'o6-d')).toBe(0);
+    expect(sum(alloc, 'o7-r')).toBe(0);
   });
 });
 

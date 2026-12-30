@@ -21,6 +21,7 @@ params:query {
   ~internalReferralId: {{internalReferralId}}
   ~externalReferralId: {{externalReferralId}}
   ~userId: {{personId}}
+  ~section: RADIOLOGY
 }
 
 auth:bearer {
@@ -54,4 +55,10 @@ docs {
 
   Wallet/Privilege/Loyalty are intentionally excluded (those cards are greyed on
   the FE for this phase). Run **Business Auth → Login** first.
+
+  `section` (`RADIOLOGY` | `DIAGNOSTICS`, combined branches) scopes the totals to one
+  service section by the underlying order/allocation (see **Payment Records**): Direct
+  totals are matched by the order's section; each invoice receipt contributes only its
+  allocated share of that section (its Radiology-first per-order split, `paid − TDS`),
+  so Radiology + Diagnostics reconcile to the unscoped totals. Omit for "All".
 }

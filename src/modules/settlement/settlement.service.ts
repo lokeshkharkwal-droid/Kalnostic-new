@@ -1,5 +1,11 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma, SettlementPartyType, SettlementStatus } from '@prisma/client';
+import {
+  OrderKind,
+  OrderSection,
+  Prisma,
+  SettlementPartyType,
+  SettlementStatus,
+} from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { OrderService } from '../order/order.service';
@@ -14,10 +20,17 @@ import {
   SETTLEMENT_DETAIL_INCLUDE,
   SETTLEMENT_LIST_INCLUDE,
   SettlementDetail,
+  SettlementDetailView,
   SettlementListRow,
   SettlementPaymentHistoryRow,
   SettlementSummary,
 } from './entities/settlement.entity';
+import {
+  buildSettlementAllocation,
+  SettlementAllocationView,
+  SettlementSection,
+  SettlementSourceInput,
+} from './utils/settlement-allocation.util';
 import {
   SettlementApprovedExceedsBasisException,
   SettlementInvalidStatusException,
@@ -53,6 +66,30 @@ interface ResolvedParty {
   name: string;
   mobile: string | null;
 }
+
+/**
+ * Matches an order that belongs to the RADIOLOGY section — a radiology CHILD
+ * sub-order, or a standalone order carrying any radiology item. Used to classify a
+ * settlement's STANDALONE source orders (combined CHILD sources already carry a
+ * `section`). Mirrors `OrderService.buildOrderWhere` / the Finance section filter.
+ */
+const RADIOLOGY_ORDER_WHERE: Prisma.OrderWhereInput = {
+  OR: [
+    { orderKind: OrderKind.CHILD, section: OrderSection.RADIOLOGY },
+    {
+      orderKind: { not: OrderKind.CHILD },
+      items: {
+        some: {
+          deletedAt: null,
+          OR: [
+            { branchRadiologyTestId: { not: null } },
+            { branchRadiologyPanelId: { not: null } },
+          ],
+        },
+      },
+    },
+  ],
+};
 
 /**
  * Finance settlement management. Tenant-scoped + branch-level; Prisma-direct.
@@ -96,7 +133,7 @@ export class SettlementService {
     branchId: string | null,
     actorId: string | null,
     dto: CreateSettlementDto,
-  ): Promise<SettlementDetail> {
+  ): Promise<SettlementDetailView> {
     if (dto.sourcePaymentIds.length === 0) {
       throw new SettlementSourcePaymentsEmptyException();
     }
@@ -341,10 +378,11 @@ export class SettlementService {
   }
 
   /**
-   * Fetch one settlement with its source orders + payout history.
+   * Fetch one settlement with its source orders + payout history, plus the derived
+   * per-order / per-section settle breakdown (Radiology-first allocation).
    * @throws SettlementNotFoundException if missing/soft-deleted/other tenant
    */
-  async getOne(id: string, tenantId: string): Promise<SettlementDetail> {
+  async getOne(id: string, tenantId: string): Promise<SettlementDetailView> {
     const settlement = await this.prisma.settlement.findFirst({
       where: { id, tenantId, deletedAt: null },
       include: SETTLEMENT_DETAIL_INCLUDE,
@@ -352,7 +390,66 @@ export class SettlementService {
     if (!settlement) {
       throw new SettlementNotFoundException(id);
     }
-    return settlement;
+    const allocation = await this.buildAllocationView(tenantId, settlement);
+    return { ...settlement, allocation };
+  }
+
+  /**
+   * Build the Radiology-first settle breakdown for a settlement (see
+   * {@link buildSettlementAllocation}). Each source order's service section comes
+   * from its CHILD `section`; a STANDALONE order (no `section`) is classified by
+   * whether it carries any radiology item. The target/settled/outstanding numbers
+   * are derived from the settlement's approved and cumulative-settled amounts, so
+   * nothing is stored and historical settlements get a coherent breakdown too.
+   * @param tenantId tenant scope
+   * @param settlement the settlement with its source payments loaded
+   * @returns the per-source + per-section allocation view
+   */
+  private async buildAllocationView(
+    tenantId: string,
+    settlement: SettlementDetail,
+  ): Promise<SettlementAllocationView> {
+    const sources = settlement.sourcePayments;
+    if (sources.length === 0) {
+      return buildSettlementAllocation(
+        settlement.approvedAmount,
+        settlement.settledAmount,
+        [],
+      );
+    }
+    // Classify STANDALONE sources (no CHILD `section`) as Radiology-or-Diagnostics
+    // by whether the order carries a radiology item — one scoped query.
+    const standaloneIds = sources
+      .filter((s) => s.order && s.order.section === null)
+      .map((s) => s.orderId);
+    let radiologyStandalone = new Set<string>();
+    if (standaloneIds.length > 0) {
+      const rows = await this.prisma.order.findMany({
+        where: { id: { in: standaloneIds }, tenantId, ...RADIOLOGY_ORDER_WHERE },
+        select: { id: true },
+      });
+      radiologyStandalone = new Set(rows.map((r) => r.id));
+    }
+    const inputs: SettlementSourceInput[] = sources.map((s) => {
+      const childSection = s.order?.section ?? null;
+      const section: SettlementSection =
+        childSection ??
+        (radiologyStandalone.has(s.orderId) ? 'RADIOLOGY' : 'DIAGNOSTICS');
+      return {
+        id: s.id,
+        orderId: s.orderId,
+        orderCode: s.order?.orderCode ?? null,
+        parentOrderId: s.order?.parentOrderId ?? null,
+        section,
+        createdAt: s.order?.createdAt ?? s.payment?.createdAt ?? new Date(0),
+        collectedAmount: s.collectedAmount,
+      };
+    });
+    return buildSettlementAllocation(
+      settlement.approvedAmount,
+      settlement.settledAmount,
+      inputs,
+    );
   }
 
   /**
@@ -404,7 +501,7 @@ export class SettlementService {
     tenantId: string,
     actorId: string | null,
     dto: ApproveSettlementDto,
-  ): Promise<SettlementDetail> {
+  ): Promise<SettlementDetailView> {
     const settlement = await this.getOne(id, tenantId);
     if (
       settlement.status !== SettlementStatus.PENDING_APPROVAL &&
@@ -472,7 +569,7 @@ export class SettlementService {
     tenantId: string,
     actorId: string | null,
     dto: RejectSettlementDto,
-  ): Promise<SettlementDetail> {
+  ): Promise<SettlementDetailView> {
     const settlement = await this.getOne(id, tenantId);
     if (settlement.status !== SettlementStatus.PENDING_APPROVAL) {
       throw new SettlementInvalidStatusException(
@@ -514,7 +611,7 @@ export class SettlementService {
     branchId: string | null,
     actorId: string | null,
     dto: SettleSettlementDto,
-  ): Promise<SettlementDetail> {
+  ): Promise<SettlementDetailView> {
     const settlement = await this.getOne(id, tenantId);
     if (
       settlement.status !== SettlementStatus.APPROVED &&
@@ -569,7 +666,7 @@ export class SettlementService {
     tenantId: string,
     actorId: string | null,
     dto: UpdateSettlementDto,
-  ): Promise<SettlementDetail> {
+  ): Promise<SettlementDetailView> {
     await this.getOne(id, tenantId);
 
     const data: Prisma.SettlementUpdateInput = { updatedBy: actorId };

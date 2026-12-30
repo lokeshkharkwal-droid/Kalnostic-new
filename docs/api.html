@@ -241,6 +241,14 @@
   <a href="#messaging-report-list">GET /messaging-reports/whatsapp|sms</a>
   <a href="#messaging-report-detail">GET /messaging-reports/whatsapp|sms/:id</a>
   <a href="#communication-log-delivery">GET /communications/delivery</a>
+  <h3>Incident Reports <span style="text-transform:none;letter-spacing:0">(Registration › Incident Report)</span></h3>
+  <a href="#incident-list">GET /incident-reports</a>
+  <a href="#incident-lookups">GET /incident-reports/lookups</a>
+  <a href="#incident-create">POST /incident-reports</a>
+  <a href="#incident-get">GET /incident-reports/:id</a>
+  <a href="#incident-update">PATCH /incident-reports/:id</a>
+  <a href="#incident-status">POST /incident-reports/:id/status</a>
+  <a href="#incident-delete">DELETE /incident-reports/:id</a>
 </nav>
 <main>
 
@@ -4785,6 +4793,96 @@ through (<code>dateFrom</code>/<code>dateTo</code>, <code>search</code>, referra
   <div class="tags"><span class="tag biz">business JWT</span></div>
   <p>The Userwise panel: one row — the caller (<code>{ userId, userName, orderCount, …the summary's totals }</code>) — or
   <code>[]</code> when they have no records.</p>
+</div>
+
+<h2 id="incident-reports">Incident Reports <span style="font-size:13px;color:var(--muted)">(Registration › Incident Report — Incident Reporting &amp; CAPA)</span></h2>
+<p>All routes require a business JWT; the tenant, person and active branch come from
+the token (never the body). Per-permission RBAC is gated on the frontend
+(consistent with the rest of the business API). Incidents are tenant-scoped (RLS)
+and carry a nullable <code>branchId</code> (the branch they occurred at); soft
+delete via <code>deletedAt</code>. Reference is a per-tenant sequential
+<code>INC-YYYY-NNNN</code>. Status workflow: Open → In Progress / On Hold /
+Reassigned → Resolved → Closed, with stage-gated CAPA (root cause / corrective /
+preventive action). Attachments are DigitalOcean Spaces URL references uploaded via
+<a href="#upload-attachment">POST /uploads/attachment</a>.</p>
+
+<div class="ep" id="incident-list">
+  <div><span class="m get">GET</span><span class="path">/api/v1/incident-reports?page=1&amp;limit=1000&amp;group=all</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The tenant's incident register, newest first (paginated <code>data</code> + <code>meta</code>).
+  The screens load the whole register once and filter on-screen. Server-side filters:
+  <code>query</code>, <code>group</code> (all|open|active|done), <code>status</code>,
+  <code>priority</code>, <code>branch</code>, <code>branchId</code>, <code>department</code>,
+  <code>category</code>, <code>subcategory</code>, <code>assignedToUserId</code>,
+  <code>reportedBy</code>, <code>resolvedBy</code>, and the
+  <code>from</code>/<code>to</code>/<code>resolvedFrom</code>/<code>resolvedTo</code>
+  (YYYY-MM-DD) ranges.</p>
+  <pre>{ "success": true, "data": [ { "id":"uuid","ref":"INC-2026-0001","title":"…",
+  "priority":"High","status":"Open","branch":"Andheri","reporterName":"…", … } ],
+  "meta": { "total": 12, "page": 1, "limit": 1000, "totalPages": 1, "timestamp": "…" } }</pre>
+</div>
+
+<div class="ep" id="incident-lookups">
+  <div><span class="m get">GET</span><span class="path">/api/v1/incident-reports/lookups</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The incident form's lists, built from the tenant's own masters: <code>branches</code>,
+  <code>departments</code>, <code>categories</code> (each with its <code>subcategories</code>),
+  <code>departmentSubcategories</code>, and <code>users</code> (active staff). Also
+  <code>defaultBranchId</code> and <code>branchLocked</code>. Optional <code>?branchId=</code>
+  scopes the default branch.</p>
+</div>
+
+<div class="ep" id="incident-create">
+  <div><span class="m post">POST</span><span class="path">/api/v1/incident-reports</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Report an incident. Ids come from <a href="#incident-lookups">lookups</a>; the server
+  fills the names. <code>branchId</code> is validated against the caller's tenant.
+  <code>priority</code> ∈ Low|Medium|High|Critical. <code>reporterRef</code> defaults to the
+  signed-in user; <code>assignedToUserId</code> optional. <code>attachments</code> are url
+  references. Allocates <code>INC-YYYY-NNNN</code> and writes the first activity step.</p>
+  <p class="lbl">Request body</p>
+  <pre>{ "title": "Analyser calibration drift", "branchId": "b-uuid", "priority": "High",
+  "description": "Chemistry analyser failed the morning QC calibration.",
+  "immediateAction": "Re-ran calibration; flagged the batch.",
+  "attachments": [ { "url": "https://…/x.pdf", "fileName": "qc.pdf", "mimeType": "application/pdf", "sizeBytes": 20481 } ] }</pre>
+</div>
+
+<div class="ep" id="incident-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/incident-reports/:id</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>One incident with its activity log (<code>history</code>) and <code>attachments</code>.
+  <span class="pill">404 INCIDENT_NOT_FOUND</span> if not in the tenant or soft-deleted.</p>
+</div>
+
+<div class="ep" id="incident-update">
+  <div><span class="m patch">PATCH</span><span class="path">/api/v1/incident-reports/:id</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Edit details. A <code>reason</code> (min 3) is mandatory and logged as a
+  "Details edited" step. Nullable <code>departmentId</code>/<code>categoryId</code>/<code>subcategoryId</code>
+  accept <code>null</code> to clear. <span class="pill">409 INCIDENT_CLOSED</span> — a closed
+  incident must be re-opened first.</p>
+  <pre>{ "priority": "Critical", "description": "…", "reason": "Escalated after a repeat failure" }</pre>
+</div>
+
+<div class="ep" id="incident-status">
+  <div><span class="m post">POST</span><span class="path">/api/v1/incident-reports/:id/status</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Move through the workflow. <code>comment</code> (min 3) required.
+  <code>reassignToUserId</code> required only for Reassigned
+  (<span class="pill">422 INCIDENT_REASSIGN_TARGET_REQUIRED</span>). CAPA is stage-gated
+  (<span class="pill">422 INCIDENT_CAPA_REQUIRED</span>): In Progress needs <code>rootCause</code>;
+  Resolved also <code>correctiveAction</code>; Closed also <code>preventiveAction</code>.
+  Resolved/Closed stamp <code>resolvedAt</code>/<code>closedAt</code>; moving back clears them.
+  Files for this step are sent inline as <code>attachments</code>. HTTP 200.</p>
+  <pre>{ "status": "In Progress", "comment": "Engineer assigned; investigating.",
+  "rootCause": "Worn sampling probe seal causing volume error." }</pre>
+</div>
+
+<div class="ep" id="incident-delete">
+  <div><span class="m delete">DELETE</span><span class="path">/api/v1/incident-reports/:id?reason=…</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Soft-delete (sets <code>deletedAt</code> + stores the reason); the activity history is
+  retained. <code>reason</code> (min 3) required. Returns <code>{ "deleted": true }</code>.</p>
 </div>
 
 <p style="margin:40px 0 10px;color:var(--muted);font-size:13px">

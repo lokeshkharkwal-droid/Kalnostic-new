@@ -1,0 +1,38 @@
+meta {
+  name: 06 Change Incident Status
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{baseUrl}}/incident-reports/{{incidentId}}/status
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "status": "In Progress",
+    "comment": "Engineer assigned; investigating the calibration drift.",
+    "rootCause": "Worn sampling probe seal causing volume error."
+  }
+}
+
+docs {
+  Move an incident through its workflow: Open → In Progress / On Hold /
+  Reassigned → Resolved → Closed. A `comment` (min 3 chars) is required.
+  `reassignToUserId` is required only when `status` is Reassigned. CAPA is gated
+  by stage (422 `INCIDENT_CAPA_REQUIRED`): In Progress needs `rootCause`;
+  Resolved also needs `correctiveAction`; Closed also needs `preventiveAction`
+  (a value saved earlier counts). Resolved/Closed stamp `resolvedAt`/`closedAt`
+  and the resolver/closer; moving back clears them. Files uploaded for this step
+  are sent inline as `attachments` url references. Tenant-scoped; HTTP 200.
+}

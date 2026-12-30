@@ -1,0 +1,21 @@
+meta {
+  name: 04 Get Incident
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/incident-reports/{{incidentId}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  One incident with its activity log (`history`, oldest first) and `attachments`
+  (url references). 404 (`INCIDENT_NOT_FOUND`) if it isn't in the caller's tenant
+  or has been soft-deleted. Tenant-scoped.
+}

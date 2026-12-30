@@ -65,6 +65,7 @@ import { DocumentModule } from './modules/document/document.module';
 import { TemplateModule } from './modules/template/template.module';
 import { PdfReportTemplateModule } from './modules/pdf-report-template/pdf-report-template.module';
 import { ScheduleModule } from './modules/schedule/schedule.module';
+import { IncidentReportModule } from './modules/incident-report/incident-report.module';
 import { TenantModule } from './modules/tenant/tenant.module';
 import { UsersModule } from './modules/users/users.module';
 import { AuthModule } from './modules/auth/auth.module';
@@ -210,6 +211,7 @@ import { B2bModuleGuard } from './common/guards/b2b-module.guard';
     TemplateModule,
     PdfReportTemplateModule,
     ScheduleModule,
+    IncidentReportModule,
     TenantModule,
     UsersModule,
     AuthModule,

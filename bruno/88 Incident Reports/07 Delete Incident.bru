@@ -1,0 +1,25 @@
+meta {
+  name: 07 Delete Incident
+  type: http
+  seq: 7
+}
+
+delete {
+  url: {{baseUrl}}/incident-reports/{{incidentId}}?reason=Logged in error
+  body: none
+  auth: bearer
+}
+
+params:query {
+  reason: Logged in error
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Soft-delete an incident. A `reason` (min 3 chars) is required and stored on the
+  row; the activity history is retained for the audit. Returns `{ deleted: true }`.
+  Tenant-scoped.
+}

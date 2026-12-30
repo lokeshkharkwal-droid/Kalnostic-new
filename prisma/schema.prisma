@@ -323,6 +323,7 @@ enum AuditModule {
   COMMUNICATION // Outbound messaging (Email/SMS/WhatsApp) + in-app notifications
   LAB_TEST_FIELD_PERMISSIONS
   OVERALL_RESULT_TEMPLATE
+  INCIDENT_REPORT // Incident Reporting & CAPA (create / update / status / delete)
 }
 
 /// Type of controlled document managed by the document module.
@@ -11618,4 +11619,128 @@ model RadiologyCertificateIssued {
   @@index([patientId])
   @@index([deletedAt])
   @@map("radiology_certificates_issued")
+}
+
+/// An incident / CAPA record (equipment fault, sample issue, safety event).
+/// Ported from the Incident Reporting & CAPA module. Tenant-scoped (CLAUDE.md
+/// §4.6) and branch-scoped via a nullable `branch_id` (the branch the incident
+/// occurred at). `status`/`priority` are validated strings (their values contain
+/// spaces, like other workflow states), not Prisma enums — the DTO pipe enforces
+/// the allowed set. Each classification carries a snapshot name + the paired
+/// *_id that references the host masters (branches / departments / categories /
+/// sub_categories / persons), so an old record stays readable if a master is
+/// later renamed or removed. Reference `ref` is "INC-YYYY-NNNN", unique per
+/// tenant and retained across soft-delete so a reference is never reused.
+model Incident {
+  id       String  @id @default(uuid())
+  tenantId String  @map("tenant_id")
+  branchId String? @map("branch_id")
+
+  ref      String
+  title    String
+  priority String
+  status   String @default("Open")
+
+  // Classification: snapshot name + id (id → host masters).
+  branch        String?
+  department    String?
+  departmentId  String? @map("department_id")
+  category      String?
+  categoryId    String? @map("category_id")
+  subcategory   String?
+  subcategoryId String? @map("subcategory_id")
+
+  // Who reported it / who it's assigned to (person id + snapshot name).
+  reporterPersonId   String? @map("reporter_person_id")
+  reporterName       String  @map("reporter_name")
+  assignedToPersonId String? @map("assigned_to_person_id")
+  assignedToName     String? @map("assigned_to_name")
+
+  incidentAt      DateTime? @map("incident_at")
+  description     String
+  immediateAction String?   @map("immediate_action")
+
+  // CAPA (ISO 15189) — filled stage by stage as the incident progresses.
+  rootCause        String? @map("root_cause")
+  correctiveAction String? @map("corrective_action")
+  preventiveAction String? @map("preventive_action")
+
+  resolvedAt         DateTime? @map("resolved_at")
+  resolvedByPersonId String?   @map("resolved_by_person_id")
+  resolvedByName     String?   @map("resolved_by_name")
+  closedAt           DateTime? @map("closed_at")
+  closedByName       String?   @map("closed_by_name")
+
+  deletedByName String? @map("deleted_by_name")
+  deleteReason  String? @map("delete_reason")
+
+  history     IncidentHistory[]
+  attachments IncidentAttachment[]
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@unique([tenantId, ref])
+  @@index([tenantId])
+  @@index([branchId])
+  @@index([status])
+  @@index([createdAt])
+  @@index([assignedToPersonId])
+  @@index([resolvedAt])
+  @@index([deletedAt])
+  @@map("incidents")
+}
+
+/// One step of an incident's activity log: a status change, a reassignment, or a
+/// details edit (same from/to status). Tenant-scoped; cascades with its incident.
+model IncidentHistory {
+  id         String   @id @default(uuid())
+  tenantId   String   @map("tenant_id")
+  incidentId String   @map("incident_id")
+  incident   Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  fromStatus String? @map("from_status")
+  toStatus   String  @map("to_status")
+  comment    String
+
+  byPersonId String? @map("by_person_id")
+  byName     String  @map("by_name")
+
+  reassignedToPersonId String? @map("reassigned_to_person_id")
+  reassignedToName     String? @map("reassigned_to_name")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([incidentId])
+  @@index([tenantId])
+  @@map("incident_history")
+}
+
+/// A file attached to an incident (or to one activity-log step). Stored as a
+/// DigitalOcean Spaces URL reference uploaded via `POST /uploads/attachment` —
+/// no bytes in the database. Tenant-scoped; cascades with its incident.
+model IncidentAttachment {
+  id         String   @id @default(uuid())
+  tenantId   String   @map("tenant_id")
+  incidentId String   @map("incident_id")
+  incident   Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  url       String
+  fileName  String @map("file_name")
+  mimeType  String @map("mime_type")
+  sizeBytes Int    @map("size_bytes")
+
+  uploadedByPersonId String? @map("uploaded_by_person_id")
+  uploadedByName     String  @map("uploaded_by_name")
+
+  // The activity-log step this file was attached to (null = attached at creation).
+  historyId String? @map("history_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([incidentId])
+  @@index([historyId])
+  @@index([tenantId])
+  @@map("incident_attachments")
 }

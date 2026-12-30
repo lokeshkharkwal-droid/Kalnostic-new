@@ -2613,3 +2613,30 @@ CREATE POLICY sample_master_entries_tenant_isolation ON sample_master_entries
   WITH CHECK (tenant_id = current_tenant_id());
 CREATE UNIQUE INDEX IF NOT EXISTS sample_master_entries_key_active_unique
   ON sample_master_entries (tenant_id, kind, normalized_key) WHERE deleted_at IS NULL;
+
+-- ── incidents ─────────────────────────────────────────────────────────────────
+-- Incident Reporting & CAPA. Tenant-scoped; branch_id (nullable) narrows to the
+-- branch an incident occurred at. The ref "INC-YYYY-NNNN" is unique per tenant
+-- (plain unique index below spans soft-deleted rows too, so a ref is never reused).
+ALTER TABLE incidents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE incidents FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS incidents_tenant_isolation ON incidents;
+CREATE POLICY incidents_tenant_isolation ON incidents
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── incident_history ──────────────────────────────────────────────────────────
+ALTER TABLE incident_history ENABLE ROW LEVEL SECURITY;
+ALTER TABLE incident_history FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS incident_history_tenant_isolation ON incident_history;
+CREATE POLICY incident_history_tenant_isolation ON incident_history
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── incident_attachments ──────────────────────────────────────────────────────
+ALTER TABLE incident_attachments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE incident_attachments FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS incident_attachments_tenant_isolation ON incident_attachments;
+CREATE POLICY incident_attachments_tenant_isolation ON incident_attachments
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
