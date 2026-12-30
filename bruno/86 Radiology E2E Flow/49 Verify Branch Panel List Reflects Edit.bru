@@ -1,0 +1,45 @@
+meta {
+  name: 49 Verify Branch Panel List Reflects Edit
+  type: http
+  seq: 49
+}
+
+get {
+  url: {{baseUrl}}/branch-radiology-panels?page=1&limit=50
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 50
+}
+
+auth:bearer {
+  token: {{operatorToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("branch panel copy reflects the master edit (name)", function () {
+    const data = res.getBody() && res.getBody().data;
+    const copy = data.find(function (p) { return p.id === bru.getVar("branchRadiologyPanelId"); });
+    expect(copy, "branch panel copy present").to.be.an("object");
+    expect(copy.panelName).to.equal(bru.getVar("syncPanelName"));
+  });
+  test("branch variant flag (isDefault) preserved through sync", function () {
+    const data = res.getBody() && res.getBody().data;
+    const copy = data.find(function (p) { return p.id === bru.getVar("branchRadiologyPanelId"); });
+    expect(copy.isDefault).to.equal(true);
+  });
+}
+
+docs {
+  Radiology panel live-sync verify 3 — the branch Radiology Panel List copy (same id
+  captured in step 46) now shows the edited panel name, proving a Business-Admin
+  master edit reflects in the Branch Admin radiology panel list WITHOUT a manual
+  "Import Master Data". `isDefault` is unchanged, proving the sync preserves
+  branch-specific variant settings.
+}

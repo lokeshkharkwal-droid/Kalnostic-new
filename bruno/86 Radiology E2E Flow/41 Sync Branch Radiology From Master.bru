@@ -1,0 +1,70 @@
+meta {
+  name: 41 Sync Radiology Test To Branches
+  type: http
+  seq: 41
+}
+
+post {
+  url: {{baseUrl}}/master-data/{{masterDataId}}/radiology-tests/{{radiologyTestId}}/sync-to-branches
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAdminToken}}
+}
+
+tests {
+  test("2xx sync", function () {
+    expect([200, 201]).to.include(res.getStatus());
+  });
+  test("returns branch + list copy counts", function () {
+    const data = res.getBody() && res.getBody().data;
+    expect(data).to.be.an("object");
+    expect(data.branchesUpdated).to.be.a("number");
+    expect(data.branchesDeleted).to.be.a("number");
+    expect(data.listCopiesUpdated).to.be.a("number");
+    expect(data.listRefreshFailures).to.be.a("number");
+  });
+  test("refreshed at least one branch Radiology Test List copy", function () {
+    const data = res.getBody() && res.getBody().data;
+    expect(data.listCopiesUpdated).to.be.at.least(1);
+  });
+}
+
+docs {
+  Radiology live-sync verify 2 — the "second API" of the Business Admin edit → sync
+  flow, and the fix for this feature. After editing a Master Data radiology test
+  (step 40), the frontend auto-calls this endpoint (no manual "Import Master Data"
+  needed), mirroring the lab `POST /master-data/:id/lab-tests/:id/sync-to-branches`.
+
+  POST /master-data/:masterDataId/radiology-tests/:radiologyTestId/sync-to-branches
+  (business JWT; `business_admin:master_data__update_test`; the admin bypasses RBAC).
+  No request body — the tenant comes from the JWT and the test from the path.
+
+  What it does, for every branch that already holds a copy of this Tenant Master
+  Data test (branches that never imported are skipped):
+    1. Branch Master Data — overwrites the branch copy's BUSINESS-OWNED fields
+       (name, display name, code, aka, modality, body part, view, contrast,
+       department, hide-in-order, preference, active, and all notes) while
+       PRESERVING the branch's BRANCH-EDITABLE fields (pricing overrides, TAT,
+       schedule, report template, CMS/outsource/bill-only flags), bumping its
+       version history. Prices are clamped so a lowered MSRP never breaks the
+       price-ordering CHECK.
+    2. Radiology Test List — refreshes the branch's operational `BranchRadiologyTest`
+       copies (every list, user duplicates excluded) the same way: business-owned
+       fields re-snapshotted, branch customisations kept, TAT inherited only when not
+       customised, a branch-customised list price kept, and `isActive` followed only
+       when it actually changed in Master Data.
+  A soft-deleted source removes the branch copy and its list copies instead.
+  Brand-new tests are NOT pushed — a branch pulls those in via "Import Master Data".
+
+  Response `data`: { branchesUpdated, branchesDeleted, listCopiesUpdated,
+  listRefreshFailures } — each branch runs in its own transaction, so a single
+  branch's list-refresh failure is counted (`listRefreshFailures`) rather than
+  rolling back the others.
+
+  Note: this collection is single-branch and creates its test inside the branch's
+  own master data, so the sync resolves that same branch's copies; in production the
+  Business Admin edits the Tenant Master Data and this fans out to every branch.
+}

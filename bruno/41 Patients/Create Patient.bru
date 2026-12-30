@@ -100,8 +100,14 @@ docs {
   
   ## Fields
   
-  Only `firstName` and `mobile` are REQUIRED; everything else is optional.
-  
+  Only `firstName` is REQUIRED; everything else is optional.
+
+  - `mobile` — OPTIONAL (4–30 chars when sent). A patient may be registered with
+    NO mobile; omit the field (never send `""`, stored as NULL). When present it
+    must be unique among the tenant's active, non-family patients (409
+    `PATIENT_MOBILE_CONFLICT` on a duplicate). A patient with no mobile still gets a
+    portal login (see below).
+
   - Enums: `salutation` (`DR`/`MR`/`MRS`/`MS`/`PROF`), `gender`
     (`MALE`/`FEMALE`/`OTHER`/`PREFER_NOT_TO_SAY`), `bloodGroup`
     (`A_POS`/`A_NEG`/`B_POS`/`B_NEG`/`O_POS`/`O_NEG`/`AB_POS`/`AB_NEG`/`UNKNOWN`),
@@ -163,7 +169,11 @@ docs {
     change-password reminder) is queued via the Exchange gateway
     (`communication_logs`, worker-delivered + retried).
   - No email on record → the login is still created; the email is skipped and the
-    reason logged. A patient with neither phone nor email gets no login (logged).
+    reason logged. A patient with neither a phone nor an email STILL gets a login
+    (decided 2026-12-29), keyed on a generated `PTL-` + 6-char username (e.g.
+    `PTL-K7H4M2`); with no delivery channel the credentials are not emailed — staff
+    read the username from the patient's login-management view (the temporary
+    password is the standard `Password@123`).
   - Delivery requires the tenant to be registered with the Exchange and the
     communication worker enabled; otherwise the email is logged for later retry.
 

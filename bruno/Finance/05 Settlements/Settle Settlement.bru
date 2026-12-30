@@ -36,4 +36,12 @@ docs {
   (balance remains) or `SETTLED` (balance zero). Errors: 404
   `SETTLEMENT_NOT_FOUND`, 409 `SETTLEMENT_NOT_APPROVED` (Pending/Rejected),
   422 `SETTLEMENT_OVER_SETTLEMENT`.
+
+  The payout is allocated across the settlement's source orders **Radiology-first,
+  order by order**: each order's Radiology share is cleared before its Diagnostics
+  share, and the next order is only reached once the current one is fully cleared
+  (an insufficient amount leaves the trailing Diagnostics balance outstanding). The
+  response is the updated settlement incl. the recomputed `allocation` breakdown
+  (see Get Settlement) — `settled`/`outstanding` per order and per section reflect
+  this payout.
 }

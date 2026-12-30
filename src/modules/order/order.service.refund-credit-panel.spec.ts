@@ -59,7 +59,12 @@ describe('OrderService.refund - Credit panel order', () => {
     );
     const tx = {
       paymentDetails: { aggregate, create: paymentCreate },
-      order: { update: orderUpdate },
+      // `findFirst` feeds the combined-order parent-aggregate sync that now runs
+      // after a refund; a standalone order has no parent, so it is a no-op.
+      order: {
+        update: orderUpdate,
+        findFirst: jest.fn().mockResolvedValue({ parentOrderId: null }),
+      },
     };
     Object.assign(service as unknown as Record<string, unknown>, {
       findById: jest.fn().mockResolvedValue({

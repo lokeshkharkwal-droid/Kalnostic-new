@@ -18,4 +18,18 @@ docs {
   Fetch one settlement (Overview) with its source-order links (each carrying the
   order's collected/gross/discount/net/due snapshot) and payout history. Returns
   404 `SETTLEMENT_NOT_FOUND` if missing / soft-deleted / another tenant.
+
+  The response also carries a derived `allocation` object — the per-order /
+  per-section "settled vs outstanding" breakdown of the payout, allocated
+  Radiology-first, order by order:
+    allocation: {
+      sources: [{ id, orderId, orderCode, parentOrderId, section, target, settled, outstanding }],
+      sections: [{ section, target, settled, outstanding, orderCount }],   // Radiology first
+      approvedAmount, settledAmount, balance
+    }
+  `section` ∈ RADIOLOGY / DIAGNOSTICS / OPD / null (a combined order's two children
+  carry their own section; a standalone order is classified by its items). `target`
+  is each source's share of the approved amount; `settled` is derived from the
+  cumulative settled amount by the same sequential (Radiology-first) fill — nothing
+  is stored, so historical settlements get a coherent breakdown too.
 }

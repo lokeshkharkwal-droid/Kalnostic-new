@@ -41,6 +41,16 @@ export class OrderItemDto {
   @IsUUID()
   branchLabPanelId?: string;
 
+  /** The branch radiology test this line represents (mutually exclusive with the others). */
+  @IsOptional()
+  @IsUUID()
+  branchRadiologyTestId?: string;
+
+  /** The branch radiology panel this line represents (mutually exclusive with the others). */
+  @IsOptional()
+  @IsUUID()
+  branchRadiologyPanelId?: string;
+
   /**
    * PANEL lines only (`branchLabPanelId` set): the subset of the panel's member
    * tests to actually run, as the selected members' `BranchLabTest` ids (i.e.

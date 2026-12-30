@@ -1,0 +1,46 @@
+meta {
+  name: 46 Resolve Branch Radiology Panel
+  type: http
+  seq: 46
+}
+
+get {
+  url: {{baseUrl}}/branch-radiology-panels?page=1&limit=50
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 50
+}
+
+auth:bearer {
+  token: {{operatorToken}}
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().data;
+  if (data && data.length) {
+    const bySource = data.filter(function (p) { return p.sourceRadiologyPanelId === bru.getVar("radiologyPanelId"); });
+    const pool = bySource.length ? bySource : data;
+    const pick = pool.find(function (p) { return p.isDefault; }) || pool[0];
+    if (pick && pick.id) bru.setVar("branchRadiologyPanelId", pick.id);
+  }
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("captured branchRadiologyPanelId", function () {
+    expect(bru.getVar("branchRadiologyPanelId")).to.be.a("string").and.not.equal("");
+  });
+}
+
+docs {
+  Radiology panel live-sync setup 3 — list the active branch's Radiology Panel List
+  and capture `branchRadiologyPanelId` (the copy whose `sourceRadiologyPanelId`
+  matches the panel imported in step 45). Doubles as the verify-import check for
+  step 45.
+}

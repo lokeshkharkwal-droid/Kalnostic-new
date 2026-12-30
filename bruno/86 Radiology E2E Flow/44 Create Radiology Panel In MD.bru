@@ -1,0 +1,74 @@
+meta {
+  name: 44 Create Radiology Panel In MD
+  type: http
+  seq: 44
+}
+
+post {
+  url: {{baseUrl}}/master-data/{{masterDataId}}/radiology-panels
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAdminToken}}
+}
+
+script:pre-request {
+  const suffix = String(Date.now()).slice(-6);
+  bru.setVar("panelName", "E2E Combo Panel " + suffix);
+  bru.setVar("panelCode", "E2E-RPNL-" + suffix);
+}
+
+body:json {
+  {
+    "panelName": "{{panelName}}",
+    "panelCode": "{{panelCode}}",
+    "applicableGender": "ALL",
+    "applicableAgeGroup": "ADULT",
+    "reportType": "COMBINED",
+    "turnaroundPriority": "ROUTINE",
+    "isActive": true,
+    "priceMsrp": 9000,
+    "priceMaximum": 8500,
+    "priceMinimum": 6000,
+    "priceOriginal": 8800,
+    "tatMinValue": 2,
+    "tatMinUnit": "HOURS",
+    "tatMaxValue": 24,
+    "tatMaxUnit": "HOURS",
+    "panelInstructions": "Fast for 4 hours before the study",
+    "tests": [
+      {
+        "radiologyTestId": "{{radiologyTestId}}",
+        "sortOrder": 1,
+        "isRemovable": true
+      }
+    ]
+  }
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().success && res.getBody().data;
+  if (data && data.id) bru.setVar("radiologyPanelId", data.id);
+}
+
+tests {
+  test("201 Created", function () {
+    expect(res.getStatus()).to.equal(201);
+  });
+  test("captured radiologyPanelId", function () {
+    expect(bru.getVar("radiologyPanelId")).to.be.a("string").and.not.equal("");
+  });
+}
+
+docs {
+  Radiology panel live-sync setup 1 — the Business Admin creates a radiology panel
+  in the Master Data with one member test (`radiologyTestId` from step 09). Captures
+  `radiologyPanelId`. Steps 45-50 then prove a Master Data panel edit auto-syncs
+  down to the branch Radiology Panel List and the Create-Order selector.
+}

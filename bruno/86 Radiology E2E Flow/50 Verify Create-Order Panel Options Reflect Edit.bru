@@ -1,0 +1,42 @@
+meta {
+  name: 50 Verify Create-Order Panel Options Reflect Edit
+  type: http
+  seq: 50
+}
+
+get {
+  url: {{baseUrl}}/branch-radiology-panels/options?search={{syncPanelName}}&page=1&limit=20
+  body: none
+  auth: bearer
+}
+
+params:query {
+  search: {{syncPanelName}}
+  page: 1
+  limit: 20
+}
+
+auth:bearer {
+  token: {{operatorToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("Create-Order radiology panel selector reflects the edited panel", function () {
+    const body = res.getBody() && res.getBody().data;
+    const list = Array.isArray(body) ? body : (body && body.data) || [];
+    const match = list.find(function (o) { return o.id === bru.getVar("branchRadiologyPanelId"); });
+    expect(match, "edited panel is selectable in Create Order").to.be.an("object");
+    expect(match.name).to.equal(bru.getVar("syncPanelName"));
+  });
+}
+
+docs {
+  Radiology panel live-sync verify 4 — the Create-Order radiology panel picker
+  (`GET /branch-radiology-panels/options`, the same endpoint the Registration /
+  Create-Order screen calls) returns the edited panel with its new name, proving the
+  master-data change flows all the way through to order creation. The picker searches
+  by `panelName` and returns `{ id, name, price, ... }`.
+}

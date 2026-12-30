@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { SettlementAllocationView } from '../utils/settlement-allocation.util';
 
 /** Detail include: a settlement with its source-payment links and payout history. */
 export const SETTLEMENT_DETAIL_INCLUDE = {
@@ -29,6 +30,12 @@ export const SETTLEMENT_DETAIL_INCLUDE = {
           billId: true,
           orderDate: true,
           createdAt: true,
+          // Needed to place each source in the settle sequence (combined order →
+          // its PARENT groups the two children; `section` orders Radiology first)
+          // and to classify it in the per-section breakdown.
+          orderKind: true,
+          parentOrderId: true,
+          section: true,
         },
       },
     },
@@ -59,6 +66,15 @@ export const SETTLEMENT_LIST_INCLUDE = {
 export type SettlementDetail = Prisma.SettlementGetPayload<{
   include: typeof SETTLEMENT_DETAIL_INCLUDE;
 }>;
+
+/**
+ * The detail returned by the API: the raw settlement plus the derived per-order /
+ * per-section settle breakdown (Radiology-first allocation; see
+ * {@link SettlementAllocationView}). The breakdown is computed, not stored.
+ */
+export type SettlementDetailView = SettlementDetail & {
+  allocation: SettlementAllocationView;
+};
 
 /** A settlement list row with its source-payment count. */
 export type SettlementListRow = Prisma.SettlementGetPayload<{

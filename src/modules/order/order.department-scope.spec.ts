@@ -56,7 +56,7 @@ describe('OrderService.findAll — Order Console department visibility', () => {
     return Array.isArray(and) ? and : and ? [and] : [];
   };
 
-  it('scopes to the caller’s departments (unassigned OR their depts) when opted in', async () => {
+  it('scopes to the caller’s departments across BOTH service lines and via a combined parent’s children', async () => {
     resolveDepartmentIds.mockResolvedValue(['dept-a', 'dept-b']);
     const and = await andClausesFor(
       { scopeByDepartment: true, section: 'DIAGNOSTICS' },
@@ -70,16 +70,27 @@ describe('OrderService.findAll — Order Console department visibility', () => {
         { departmentId: { in: ['dept-a', 'dept-b'] } },
       ],
     };
+    // An item is visible across lab AND radiology (a radiology-only order has no
+    // lab item and must still be visible), and a combined order's item-less
+    // PARENT is visible when any CHILD sub-order has a visible item.
+    const itemDeptVisible = {
+      deletedAt: null,
+      OR: [
+        { branchLabTest: { is: deptVisible } },
+        { branchLabPanel: { is: deptVisible } },
+        { branchRadiologyTest: { is: deptVisible } },
+        { branchRadiologyPanel: { is: deptVisible } },
+      ],
+    };
     expect(and).toContainEqual({
-      items: {
-        some: {
-          deletedAt: null,
-          OR: [
-            { branchLabTest: { is: deptVisible } },
-            { branchLabPanel: { is: deptVisible } },
-          ],
+      OR: [
+        { items: { some: itemDeptVisible } },
+        {
+          childOrders: {
+            some: { deletedAt: null, items: { some: itemDeptVisible } },
+          },
         },
-      },
+      ],
     });
   });
 
@@ -90,12 +101,15 @@ describe('OrderService.findAll — Order Console department visibility', () => {
       'person-1',
     );
     expect(resolveDepartmentIds).toHaveBeenCalledTimes(1);
-    expect(and.some((c) => 'items' in c)).toBe(false);
+    // Detect the DEPARTMENT clause by its `departmentId` marker — the DIAGNOSTICS
+    // `section` filter now also adds an item-based clause (radiology flow), so a
+    // bare `'items' in c` check would conflate the two.
+    expect(and.some((c) => JSON.stringify(c).includes('departmentId'))).toBe(false);
   });
 
   it('never resolves or scopes departments without the opt-in flag (Billing/Quotations)', async () => {
     const and = await andClausesFor({ section: 'DIAGNOSTICS' }, 'person-1');
     expect(resolveDepartmentIds).not.toHaveBeenCalled();
-    expect(and.some((c) => 'items' in c)).toBe(false);
+    expect(and.some((c) => JSON.stringify(c).includes('departmentId'))).toBe(false);
   });
 });
