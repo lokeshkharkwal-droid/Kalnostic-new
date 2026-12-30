@@ -25,6 +25,7 @@ import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
+import { ReportDepartmentGuard } from './access/report-department.guard';
 
 /**
  * Generate Inventory endpoints (LABORATORY.docx §5.9) — manual material-usage
@@ -34,7 +35,7 @@ import { Audit } from '../../common/decorators/audit.decorator';
  * which have their own tenant-wide list views).
  */
 @Controller('lab-reports/:labReportId/inventory')
-@UseGuards(ReportBranchScopeGuard, PermissionGuard)
+@UseGuards(ReportBranchScopeGuard, ReportDepartmentGuard, PermissionGuard)
 @ReportBranchScope({ entity: 'report', param: 'labReportId' })
 export class InventoryUsageController {
   constructor(private readonly inventoryUsageService: InventoryUsageService) {}

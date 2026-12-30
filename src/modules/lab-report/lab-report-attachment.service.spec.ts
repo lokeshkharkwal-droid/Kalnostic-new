@@ -53,7 +53,10 @@ function setup(stored: StoredAttachment[]) {
     },
     withTenant: jest.fn((_t: string, fn: (t: typeof tx) => unknown) => fn(tx)),
   };
-  const svc = new LabReportAttachmentService(prisma as never);
+  const svc = new LabReportAttachmentService(
+    prisma as never,
+    { storedSize: jest.fn().mockResolvedValue(1024) } as never,
+  );
   return { svc, findMany, create };
 }
 

@@ -4,7 +4,7 @@ import {
   type WorklistBranchScope,
 } from './access/worklist-branch-scope';
 import { Injectable } from '@nestjs/common';
-import { ReRunStatus } from '@prisma/client';
+import { ReRunStatus, type ReRunRequest } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { assertReportWritable } from './utils/sent-out-report.util';
 import { LabReportService } from './lab-report.service';
@@ -64,30 +64,32 @@ export class ReRunService {
     if (!report) throw new LabReportNotFoundException(labReportId);
     await assertReportWritable(this.prisma, tenantId, labReportId);
 
+    // One transaction: if the request cannot be saved, the results are not cleared either.
+    let created!: ReRunRequest;
     await this.labReportService.resetForRerun(
       labReportId,
       tenantId,
       activeBranchId,
       actorId,
-    );
-
-    const created = await this.prisma.reRunRequest.create({
-      data: {
-        tenantId,
-        branchId: activeBranchId,
-        labReportId,
-        status: ReRunStatus.PENDING,
-        requestedBy: actorId,
-        requestNotes: dto.notes,
+      async (tx) => {
+        created = await tx.reRunRequest.create({
+          data: {
+            tenantId,
+            branchId: activeBranchId,
+            labReportId,
+            status: ReRunStatus.PENDING,
+            requestedBy: actorId,
+            requestNotes: dto.notes,
+          },
+        });
+        await this.labReportService.recordRerunRequestedInTx(
+          tx,
+          tenantId,
+          labReportId,
+          actorId,
+          dto.notes,
+        );
       },
-    });
-
-    await this.labReportService.recordWorklistHistory(
-      tenantId,
-      labReportId,
-      're_run_requested',
-      actorId,
-      dto.notes,
     );
 
     return created;
@@ -155,7 +157,9 @@ export class ReRunService {
       },
     });
     if (!entry) throw new WorklistEntryNotFoundException('re_run_request', id);
-    await assertReportWritable(this.prisma, tenantId, entry.labReportId);
+    await assertReportWritable(this.prisma, tenantId, entry.labReportId, {
+      refuseLocked: true,
+    });
 
     const updated = await this.prisma.reRunRequest.update({
       where: { id },

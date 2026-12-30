@@ -16,6 +16,7 @@ import {
   ReportBranchScopeGuard,
 } from './access/report-branch-scope.guard';
 import { TrendReportService } from './trend-report.service';
+import { ReportDepartmentGuard } from './access/report-department.guard';
 
 /**
  * Trend Report on Test Entry: two read-only endpoints so each Reload button refreshes its own
@@ -24,7 +25,7 @@ import { TrendReportService } from './trend-report.service';
  * Published reports answer; the history is the same test copy, same patient, same branch.
  */
 @Controller('lab-reports/:id/trend-report')
-@UseGuards(ReportBranchScopeGuard, PermissionGuard)
+@UseGuards(ReportBranchScopeGuard, ReportDepartmentGuard, PermissionGuard)
 @ReportBranchScope({ entity: 'report' })
 export class TrendReportController {
   constructor(private readonly trendReportService: TrendReportService) {}

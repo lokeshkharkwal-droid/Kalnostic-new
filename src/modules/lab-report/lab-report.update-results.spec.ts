@@ -162,7 +162,7 @@ function buildSave(opts: {
     .mockResolvedValue(undefined);
   internals.assertNoGroupRenamedSinceReleased = jest
     .fn()
-    .mockResolvedValue(undefined);
+    .mockResolvedValue(new Map());
   const inTransaction =
     opts.inTransaction ?? jest.fn().mockResolvedValue([] as string[]);
   const correction = { versionNo: 1, inTransaction };
@@ -257,6 +257,8 @@ describe('upsertResultValues as a correction (Update Results)', () => {
       T,
       'r1',
       ['rv1'],
+      expect.anything(),
+      expect.anything(),
     );
     expect(m.tx.$executeRaw).toHaveBeenCalledTimes(1);
     // the tagged-template call: strings first, then the tenant id and the ids of the readings to re-freeze
@@ -419,7 +421,7 @@ function buildFlow(
     .mockResolvedValue(undefined);
   internals.assertNoGroupRenamedSinceReleased = jest
     .fn()
-    .mockResolvedValue(undefined);
+    .mockResolvedValue(new Map());
   internals.requireReport = jest.fn().mockResolvedValue({
     id: 'r1',
     status: opts.status ?? 'PROVISIONAL',

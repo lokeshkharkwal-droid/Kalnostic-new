@@ -426,6 +426,7 @@ describe('LabReportService.getShareInfo - how many tests are still pending', () 
           findFirst: jest.fn().mockResolvedValue({
             id: 'o1',
             orderCode: 'ORD-1',
+            branchId: 'A',
             patient: {
               id: 'p1',
               firstName: 'Rahul',

@@ -25,6 +25,8 @@ import type { ActiveProfile } from '../auth/decorators/current-profile.decorator
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
+import { ReportDepartmentGuard } from './access/report-department.guard';
+import { UserDepartmentScopeService } from '../department/user-department-scope.service';
 
 /**
  * Schedule Test worklist endpoints (LABORATORY.docx §8.5). Creating a schedule
@@ -33,12 +35,13 @@ import { Audit } from '../../common/decorators/audit.decorator';
  * status update on an existing row.
  */
 @Controller('scheduled-tests')
-@UseGuards(ReportBranchScopeGuard, PermissionGuard)
+@UseGuards(ReportBranchScopeGuard, ReportDepartmentGuard, PermissionGuard)
 @ReportBranchScope({ entity: 'scheduledTest' })
 export class ScheduledTestController {
   constructor(
     private readonly scheduledTestService: ScheduledTestService,
     private readonly branchAccess: TechnicianBranchAccessService,
+    private readonly departments: UserDepartmentScopeService,
   ) {}
 
   @Get()
@@ -55,6 +58,10 @@ export class ScheduledTestController {
       profile,
       query.branchId,
       PERMISSION_KEYS.LAB_ACCESS_SCHEDULED_LIST,
+    );
+    scope.departmentIds = await this.departments.resolveDepartmentIds(
+      tenantId,
+      personId,
     );
     return this.scheduledTestService.findAll(tenantId, scope, {
       dateFrom: query.dateFrom,

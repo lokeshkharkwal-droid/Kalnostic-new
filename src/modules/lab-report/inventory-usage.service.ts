@@ -41,7 +41,10 @@ export class InventoryUsageService {
       where: { id, tenantId, branchId, deletedAt: null },
     });
     if (!report) throw new LabReportNotFoundException(id);
-    if (!opts.forRead) await assertReportWritable(this.prisma, tenantId, id);
+    if (!opts.forRead)
+      await assertReportWritable(this.prisma, tenantId, id, {
+        refuseLocked: true,
+      });
     return report;
   }
 

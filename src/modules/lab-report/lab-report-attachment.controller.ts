@@ -22,6 +22,7 @@ import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
 import { LabReportAttachmentService } from './lab-report-attachment.service';
 import { CreateLabReportAttachmentDto } from './dto/create-lab-report-attachment.dto';
+import { ReportDepartmentGuard } from './access/report-department.guard';
 
 /**
  * Technician Reporting attachments (LABORATORY.docx §4.4) — the Image/Doc/File
@@ -31,7 +32,7 @@ import { CreateLabReportAttachmentDto } from './dto/create-lab-report-attachment
  * analyzer histogram images the EMI submit flow attaches.
  */
 @Controller('lab-reports')
-@UseGuards(ReportBranchScopeGuard, PermissionGuard)
+@UseGuards(ReportBranchScopeGuard, ReportDepartmentGuard, PermissionGuard)
 @ReportBranchScope({ entity: 'report', param: 'id' })
 export class LabReportAttachmentController {
   constructor(private readonly service: LabReportAttachmentService) {}

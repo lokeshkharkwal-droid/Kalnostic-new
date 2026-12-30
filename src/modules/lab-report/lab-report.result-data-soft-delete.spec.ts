@@ -69,7 +69,13 @@ describe('LabReportAttachmentService readers', () => {
           fn(prisma),
       ),
     };
-    return { prisma, service: new LabReportAttachmentService(prisma as never) };
+    return {
+      prisma,
+      service: new LabReportAttachmentService(
+        prisma as never,
+        { storedSize: jest.fn().mockResolvedValue(1024) } as never,
+      ),
+    };
   }
 
   it('lists only live attachments', async () => {

@@ -115,6 +115,23 @@ export function outsourceCenterWhere(
 }
 
 /**
+ * Work done by an outside lab: the line was booked as outsourced (the report's
+ * own flag), OR a sample of it was outsourced from Accession afterwards.
+ */
+export function outsourcedWhere(): Prisma.LabReportWhereInput {
+  return {
+    OR: [{ isOutsourced: true }, viaTransfer(TransferKind.OUTSOURCE, {})],
+  };
+}
+
+/** Urgent: the report's own flag, or the order was billed as urgent. */
+export function urgentWhere(): Prisma.LabReportWhereInput {
+  return {
+    OR: [{ isUrgent: true }, { orderItem: { order: { isUrgentBill: true } } }],
+  };
+}
+
+/**
  * "Internal Ref. Center": the collection centre the report came from - the order was registered at that branch,
  * OR one of the report's samples was sent from it on a current INTERNAL transfer to the lab branch.
  *

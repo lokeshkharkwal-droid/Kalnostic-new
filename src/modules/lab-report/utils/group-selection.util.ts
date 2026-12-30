@@ -70,6 +70,53 @@ export function groupRenamesSinceFrozen(
   return out;
 }
 
+/** The released group a parameter without a frozen name belongs to, after a rename. */
+export interface AdoptedGroup {
+  from: string;
+  /** False when the live group also holds readings released under that very name (two groups were merged). */
+  certain: boolean;
+}
+
+/**
+ * A parameter with no saved result has no frozen group name. When the saved results now under its live group were released under
+ * another name, the group was renamed, and the parameter still belongs to the released group: otherwise it would show up in a
+ * new, ticked group and a value typed there would print although the released group was unticked (D-06).
+ *
+ * @param rows each parameter with the group name frozen on its reading (null or missing = not frozen) and its live group name
+ * @returns by parameter id, the released group of each unfrozen parameter whose live group was renamed
+ */
+export function adoptRenamedGroups(
+  rows: ReadonlyArray<{ paramId: string; frozen: unknown; live: unknown }>,
+): Map<string, AdoptedGroup> {
+  const liveNames = new Set(rows.map((r) => groupKey(r.live)));
+  const releasedByLive = new Map<string, Set<string>>();
+  for (const r of rows) {
+    if (typeof r.frozen !== 'string') continue;
+    const live = groupKey(r.live);
+    const set = releasedByLive.get(live) ?? new Set<string>();
+    set.add(groupKey(r.frozen));
+    releasedByLive.set(live, set);
+  }
+  const out = new Map<string, AdoptedGroup>();
+  for (const r of rows) {
+    if (typeof r.frozen === 'string') continue;
+    const live = groupKey(r.live);
+    const released = releasedByLive.get(live);
+    if (!released) continue;
+    // A name given to results that had no group cannot have been unticked, so it is not adopted.
+    const others = [...released].filter((g) => g !== live && g !== '');
+    const [from] = others;
+    if (from === undefined) continue;
+    // This group has released results of its own and the other one still exists: a result was moved, nothing was renamed.
+    if (released.has(live) && liveNames.has(from)) continue;
+    out.set(r.paramId, {
+      from,
+      certain: others.length === 1 && !released.has(live),
+    });
+  }
+  return out;
+}
+
 /** The part of a printed row the rule reads. */
 export interface GroupedRow {
   group_name?: unknown;

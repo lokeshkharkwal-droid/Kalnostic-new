@@ -38,7 +38,9 @@ export class TatAdjustmentService {
     });
     if (!report) throw new LabReportNotFoundException(labReportId);
     if (!opts.forRead) {
-      await assertReportWritable(this.prisma, tenantId, labReportId);
+      await assertReportWritable(this.prisma, tenantId, labReportId, {
+        refuseLocked: true,
+      });
     }
   }
 
