@@ -122,7 +122,10 @@ describe('LabReportService.getHistory - a sent-out report can be read', () => {
 
 describe('the small report services: reads open, writes locked', () => {
   const attachment = () =>
-    new LabReportAttachmentService(sentOutPrisma(true) as never);
+    new LabReportAttachmentService(
+      sentOutPrisma(true) as never,
+      { storedSize: jest.fn().mockResolvedValue(1024) } as never,
+    );
   const inventory = () =>
     new InventoryUsageService(sentOutPrisma(true) as never);
   const tat = () => new TatAdjustmentService(sentOutPrisma(true) as never);

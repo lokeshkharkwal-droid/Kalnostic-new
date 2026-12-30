@@ -23,6 +23,7 @@ import {
   LabReportNotFoundException,
   WorklistEntryNotFoundException,
 } from './exceptions/lab-report.exceptions';
+import { LabReportLockedException } from './exceptions/lab-report.exceptions';
 
 /**
  * Schedule Test worklist (LABORATORY.docx §5.6, §8.5). Per CR-03, there is no
@@ -61,6 +62,8 @@ export class ScheduledTestService {
       },
     });
     if (!report) throw new LabReportNotFoundException(labReportId);
+    // A locked test cannot be edited or progressed until it is unlocked.
+    if (report.isLocked) throw new LabReportLockedException(labReportId);
     await assertReportWritable(this.prisma, tenantId, labReportId);
 
     if (dto.assignedToId) {
@@ -174,7 +177,9 @@ export class ScheduledTestService {
       },
     });
     if (!entry) throw new WorklistEntryNotFoundException('scheduled_test', id);
-    await assertReportWritable(this.prisma, tenantId, entry.labReportId);
+    await assertReportWritable(this.prisma, tenantId, entry.labReportId, {
+      refuseLocked: true,
+    });
 
     if (dto.assignedToId) {
       await this.directory.assertActiveTechnician(
@@ -243,7 +248,9 @@ export class ScheduledTestService {
       },
     });
     if (!entry) throw new WorklistEntryNotFoundException('scheduled_test', id);
-    await assertReportWritable(this.prisma, tenantId, entry.labReportId);
+    await assertReportWritable(this.prisma, tenantId, entry.labReportId, {
+      refuseLocked: true,
+    });
 
     const updated = await this.prisma.withTenant(tenantId, async (tx) => {
       const updatedEntry = await tx.scheduledTest.update({

@@ -1,4 +1,15 @@
-import { Body, Controller, Get, Put, Query, UseFilters } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Put,
+  Query,
+  UseFilters,
+  UseGuards,
+} from '@nestjs/common';
+import { PermissionGuard } from '../permissions/guards/permission.guard';
+import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
+import { PERMISSION_KEYS } from '../permissions/constants/module-permissions.constant';
 import { InventoryConsumptionService } from './inventory-consumption.service';
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
@@ -40,6 +51,8 @@ export class InventoryIntegrationController {
 
   /** Order-level manual adjustment view (products across the order's proformas). */
   @Get('order-adjustment')
+  @UseGuards(PermissionGuard)
+  @RequirePermission(PERMISSION_KEYS.LAB_VIEW_INVENTORY)
   loadOrderAdjustment(
     @CurrentTenant() tenantId: string,
     @Query('orderId') orderId: string,
@@ -49,6 +62,8 @@ export class InventoryIntegrationController {
 
   /** Apply an order-level manual inventory adjustment. */
   @Put('order-adjustment')
+  @UseGuards(PermissionGuard)
+  @RequirePermission(PERMISSION_KEYS.LAB_UPDATE_INVENTORY)
   saveOrderAdjustment(
     @CurrentTenant() tenantId: string,
     @Body() dto: SaveOrderAdjustmentDto,
@@ -64,6 +79,8 @@ export class InventoryIntegrationController {
 
   /** Test-level manual adjustment view for one of the order's lab tests. */
   @Get('test-adjustment')
+  @UseGuards(PermissionGuard)
+  @RequirePermission(PERMISSION_KEYS.LAB_VIEW_INVENTORY)
   loadTestAdjustment(
     @CurrentTenant() tenantId: string,
     @Query('orderId') orderId: string,
@@ -74,6 +91,8 @@ export class InventoryIntegrationController {
 
   /** Apply a test-level manual inventory adjustment for one of the order's tests. */
   @Put('test-adjustment')
+  @UseGuards(PermissionGuard)
+  @RequirePermission(PERMISSION_KEYS.LAB_UPDATE_INVENTORY)
   saveTestAdjustment(
     @CurrentTenant() tenantId: string,
     @Body() dto: SaveTestAdjustmentDto,

@@ -490,7 +490,13 @@ describe('notes on a locked test', () => {
     const m = buildNotes();
     await m.service.findNotes('r1', T, B, {});
     const where = m.prisma.labReportNote.findMany.mock.calls[0]![0].where;
-    expect(where.category.in).toEqual(['ORDER', 'SAMPLE', 'TECH']);
+    // UPDATE_STATUS is the row's "Technician Notes" button, read under Tech Notes.
+    expect(where.category.in).toEqual([
+      'ORDER',
+      'SAMPLE',
+      'TECH',
+      'UPDATE_STATUS',
+    ]);
   });
 
   it('still refuses a report that does not exist', async () => {
