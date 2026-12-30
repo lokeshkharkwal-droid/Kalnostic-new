@@ -24,6 +24,8 @@ import type { ActiveProfile } from '../auth/decorators/current-profile.decorator
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
+import { ReportDepartmentGuard } from './access/report-department.guard';
+import { UserDepartmentScopeService } from '../department/user-department-scope.service';
 
 /**
  * Re-Run worklist endpoints (LABORATORY.docx §8.1). Raising a re-run lives on
@@ -31,12 +33,13 @@ import { Audit } from '../../common/decorators/audit.decorator';
  * report itself; this controller covers the worklist's own list/status-update.
  */
 @Controller('re-run-requests')
-@UseGuards(ReportBranchScopeGuard, PermissionGuard)
+@UseGuards(ReportBranchScopeGuard, ReportDepartmentGuard, PermissionGuard)
 @ReportBranchScope({ entity: 'reRunRequest' })
 export class ReRunController {
   constructor(
     private readonly reRunService: ReRunService,
     private readonly branchAccess: TechnicianBranchAccessService,
+    private readonly departments: UserDepartmentScopeService,
   ) {}
 
   @Get()
@@ -53,6 +56,10 @@ export class ReRunController {
       profile,
       query.branchId,
       PERMISSION_KEYS.LAB_ACCESS_RE_RUN_LIST,
+    );
+    scope.departmentIds = await this.departments.resolveDepartmentIds(
+      tenantId,
+      personId,
     );
     return this.reRunService.findAll(tenantId, scope, {
       dateFrom: query.dateFrom,

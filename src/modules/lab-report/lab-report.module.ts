@@ -36,6 +36,8 @@ import { TatService } from './tat.service';
 import { NablTatCronService } from './nabl-tat-cron.service';
 import { TechnicianBranchAccessService } from './access/technician-branch-access.service';
 import { ReportBranchScopeGuard } from './access/report-branch-scope.guard';
+import { ReportDepartmentGuard } from './access/report-department.guard';
+import { UploadsModule } from '../uploads/uploads.module';
 
 /**
  * Technician Reporting feature module (LABORATORY.docx). Exports
@@ -60,6 +62,7 @@ import { ReportBranchScopeGuard } from './access/report-branch-scope.guard';
     PrismaModule,
     PdfReportTemplateModule,
     TechnicianSettingsModule,
+    UploadsModule,
     CommunicationModule,
     TemplateModule,
     PermissionsModule,
@@ -84,6 +87,7 @@ import { ReportBranchScopeGuard } from './access/report-branch-scope.guard';
   providers: [
     TechnicianBranchAccessService,
     ReportBranchScopeGuard,
+    ReportDepartmentGuard,
     LabReportService,
     TrendReportService,
     LabReportAttachmentService,

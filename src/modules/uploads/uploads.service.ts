@@ -1,6 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  HeadObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { randomUUID } from 'crypto';
 import { basename, extname } from 'path';
 import { UploadAttachmentResult } from './dto/upload-attachment.dto';
@@ -104,13 +108,47 @@ export class UploadsService {
     return this.put(buffer, contentType, `${randomUUID()}${ext}`, tenantId);
   }
 
-  /** Shared put: builds the namespaced key, sends the object, returns its URL. */
-  private async put(
-    body: Buffer,
-    contentType: string,
-    filename: string,
-    tenantId: string,
-  ): Promise<UploadAttachmentResult> {
+  /**
+   * The size of a file this tenant uploaded, read from storage itself, so a limit never rests on the size the
+   * caller declares.
+   * @param url the URL returned by the upload
+   * @param tenantId the tenant that must own the object
+   * @throws InvalidUploadFileException if the URL is not one of this tenant's uploads, or nothing is stored there
+   * @throws UploadNotConfiguredException if storage is not configured
+   * @throws UploadFailedException if storage could not be read
+   */
+  async storedSize(url: string, tenantId: string): Promise<number> {
+    const { client, bucket, endpoint } = this.storage();
+    const root = this.buildPublicUrl(bucket, '', endpoint);
+    const key = url.startsWith(root)
+      ? (url.slice(root.length).split('?')[0] ?? '')
+      : '';
+    // Keys are `{env}/{tenantId}/…`: another tenant's file is as foreign as an outside URL.
+    if (key.split('/')[1] !== tenantId || key.includes('..')) {
+      throw new InvalidUploadFileException(
+        'Upload the file before attaching it',
+      );
+    }
+    try {
+      const head = await client.send(
+        new HeadObjectCommand({ Bucket: bucket, Key: key }),
+      );
+      return head.ContentLength ?? 0;
+    } catch (err) {
+      const status = (err as { $metadata?: { httpStatusCode?: number } })
+        .$metadata?.httpStatusCode;
+      if (status === 404) {
+        throw new InvalidUploadFileException('The uploaded file was not found');
+      }
+      this.logger.error(
+        `Spaces head failed for key ${key}: ${(err as Error).message}`,
+      );
+      throw new UploadFailedException({ key });
+    }
+  }
+
+  /** The configured Spaces client. */
+  private storage() {
     const bucket = this.config.get<string>('SPACES_BUCKET');
     const accessKeyId = this.config.get<string>('SPACES_ACCESS_KEY');
     const secretAccessKey = this.config.get<string>('SPACES_SECRET_KEY');
@@ -129,8 +167,6 @@ export class UploadsService {
       throw new UploadNotConfiguredException(missing);
     }
 
-    const key = this.buildKey(tenantId, filename);
-
     const client = new S3Client({
       region,
       // Points the S3 client at DigitalOcean Spaces.
@@ -145,10 +181,23 @@ export class UploadsService {
       },
     });
 
+    return { client, bucket: bucket!, endpoint: endpoint! };
+  }
+
+  /** Shared put: builds the namespaced key, sends the object, returns its URL. */
+  private async put(
+    body: Buffer,
+    contentType: string,
+    filename: string,
+    tenantId: string,
+  ): Promise<UploadAttachmentResult> {
+    const { client, bucket, endpoint } = this.storage();
+    const key = this.buildKey(tenantId, filename);
+
     try {
       await client.send(
         new PutObjectCommand({
-          Bucket: bucket!,
+          Bucket: bucket,
           Key: key,
           Body: body,
           ContentType: contentType,
@@ -169,7 +218,7 @@ export class UploadsService {
     }
 
     return {
-      url: this.buildPublicUrl(bucket!, key, endpoint!),
+      url: this.buildPublicUrl(bucket, key, endpoint),
       size: body.length,
     };
   }

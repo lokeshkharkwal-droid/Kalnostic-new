@@ -670,6 +670,17 @@ const BILL_DOCUMENT_PRINT_TYPES = new Set<OrderPrintType>([
   'referral_patient_bill_print',
 ]);
 
+/** A line's discount as stored. With Generate Bill = No nothing is billed, so nothing is discounted. */
+function lineDiscountFields(item: OrderItemDto, billGenerated: boolean) {
+  return billGenerated
+    ? {
+        discount: item.discount ?? 0,
+        discountMode: item.discountMode ?? null,
+        discountValue: item.discountValue ?? null,
+      }
+    : { discount: 0, discountMode: null, discountValue: null };
+}
+
 /**
  * Sum a sub-order's active payment rows into the {@link LedgerAggregate} the
  * pending/refundable helpers consume (Prisma `Decimal` → `number` via `toNum`).
@@ -1341,9 +1352,7 @@ export class OrderService {
                   i.branchLabTestId ?? i.branchLabPanelId ?? '',
                 ),
               ),
-              discount: i.discount ?? 0,
-              discountMode: i.discountMode ?? null,
-              discountValue: i.discountValue ?? null,
+              ...lineDiscountFields(i, !billNotGenerated),
               outsourceCenterId: i.outsourceCenterId ?? null,
             })),
           });
@@ -1426,6 +1435,8 @@ export class OrderService {
               ...(billNotGenerated
                 ? {
                     orderDiscount: 0,
+                    orderDiscountMode: null,
+                    orderDiscountValue: null,
                     netDiscount: 0,
                     netAmount: 0,
                     payableAmount: 0,
@@ -8488,7 +8499,7 @@ export class OrderService {
    * `collection` report `paid` is the sum of the five physical receipt modes
    * (WALLET excluded); for `billing` it stays the full ledger paid.
    */
-  private orderLevelFigures(
+  private rawOrderLevelFigures(
     order: BillingOrder,
     report: BillingReport,
   ): BillingFigures {
@@ -8589,6 +8600,62 @@ export class OrderService {
       refundAmount: roundToTwoDecimalPlaces(refundAmount),
       // The cancellation charge retained on the order (Cancel report).
       cancelAmount: toNum(order.cancellationCharge),
+    };
+  }
+
+  /**
+   * True when the order must be shown without billed amounts: a CANCELLED order in the
+   * Billing report (list rows, cards, User-wise and every dimension). Collection, Refund,
+   * Cancel and Outstanding keep their own rules.
+   */
+  private isCancelledBillingView(
+    order: BillingOrder,
+    report: BillingReport,
+  ): boolean {
+    return report === 'billing' && order.status === OrderStatus.CANCELLED;
+  }
+
+  /**
+   * The figures an order contributes to a report at order level. For a cancelled order in the Billing report
+   * (decided 2026-12-24) the billed amounts are shown as 0: a cancelled order bills nothing and owes nothing.
+   * The only money still shown is what the lab still holds (paid minus refunded), so a cancelled order that
+   * was never refunded does not disappear; the refund and the cancellation charge keep their figures. The stored
+   * order values are untouched (the Refund dialog and the Cancel report still read them).
+   */
+  private orderLevelFigures(
+    order: BillingOrder,
+    report: BillingReport,
+  ): BillingFigures {
+    const raw = this.rawOrderLevelFigures(order, report);
+    if (!this.isCancelledBillingView(order, report)) return raw;
+    const held = roundToTwoDecimalPlaces(
+      Math.max(0, raw.paid - raw.refundAmount),
+    );
+    const modes = [
+      raw.cash,
+      raw.upi,
+      raw.bankTransfer,
+      raw.debitCard,
+      raw.creditCard,
+    ];
+    const split = this.allocateProportional(
+      held,
+      modes,
+      modes.reduce((a, b) => a + b, 0),
+    );
+    return {
+      ...raw,
+      gross: 0,
+      discount: 0,
+      net: 0,
+      due: 0,
+      tds: 0,
+      paid: held,
+      cash: split[0] ?? 0,
+      upi: split[1] ?? 0,
+      bankTransfer: split[2] ?? 0,
+      debitCard: split[3] ?? 0,
+      creditCard: split[4] ?? 0,
     };
   }
 
@@ -8865,6 +8932,52 @@ export class OrderService {
   }
 
   /**
+   * {@link rawAllocateOrderLines}, shown the way {@link orderLevelFigures} shows the order: for a cancelled
+   * order in the Billing report every line has no billed amount and carries only its share of the money the
+   * lab still holds, so item-dimension tabs reconcile with the order-level figures.
+   */
+  private allocateOrderLines(
+    order: BillingOrder,
+    report: BillingReport,
+    classMap?: ClassificationFallback,
+  ): AllocatedBillingLine[] {
+    const lines = this.rawAllocateOrderLines(order, report, classMap);
+    if (!this.isCancelledBillingView(order, report)) return lines;
+    const view = this.orderLevelFigures(order, report);
+    const heldByLine = this.allocateProportional(
+      view.paid,
+      lines.map((l) => l.paid),
+      lines.reduce((sum, l) => sum + l.paid, 0),
+    );
+    const modes = [
+      view.cash,
+      view.upi,
+      view.bankTransfer,
+      view.debitCard,
+      view.creditCard,
+    ];
+    const modeTotal = modes.reduce((a, b) => a + b, 0);
+    return lines.map((l, k) => {
+      const held = heldByLine[k] ?? 0;
+      const split = this.allocateProportional(held, modes, modeTotal);
+      return {
+        ...l,
+        gross: 0,
+        discount: 0,
+        net: 0,
+        due: 0,
+        tds: 0,
+        paid: held,
+        cash: split[0] ?? 0,
+        upi: split[1] ?? 0,
+        bankTransfer: split[2] ?? 0,
+        debitCard: split[3] ?? 0,
+        creditCard: split[4] ?? 0,
+      };
+    });
+  }
+
+  /**
    * Allocate the order-level money across its line items so the per-line sums
    * reconcile with the order totals exactly:
    * - `gross` per line = `unitPrice` (Σ = totalAmount).
@@ -8878,12 +8991,12 @@ export class OrderService {
    *   (TDS is a % of net, so it spreads evenly; Σ tds = tdsDeduction).
    * - `due` per line = `net − paid` (Σ = order due).
    */
-  private allocateOrderLines(
+  private rawAllocateOrderLines(
     order: BillingOrder,
     report: BillingReport,
     classMap?: ClassificationFallback,
   ): AllocatedBillingLine[] {
-    const fig = this.orderLevelFigures(order, report);
+    const fig = this.rawOrderLevelFigures(order, report);
     // Only the ORDER-LEVEL discount is shared proportionally across lines; each
     // line's own item discount is added back per-line below. (`fig.discount`
     // already bundles order + every item discount, so using it here would
@@ -11789,9 +11902,7 @@ export class OrderService {
                       keepSnapshots.get(catalogKey),
                     ),
                   }),
-              discount: i.discount ?? 0,
-              discountMode: i.discountMode ?? null,
-              discountValue: i.discountValue ?? null,
+              ...lineDiscountFields(i, effectiveBillGenerated),
               outsourceCenterId: i.outsourceCenterId ?? null,
             },
           });
@@ -11842,9 +11953,7 @@ export class OrderService {
                     i.branchLabTestId ?? i.branchLabPanelId ?? '',
                   ),
                 ),
-                discount: i.discount ?? 0,
-                discountMode: i.discountMode ?? null,
-                discountValue: i.discountValue ?? null,
+                ...lineDiscountFields(i, effectiveBillGenerated),
                 outsourceCenterId: i.outsourceCenterId ?? null,
               },
             });

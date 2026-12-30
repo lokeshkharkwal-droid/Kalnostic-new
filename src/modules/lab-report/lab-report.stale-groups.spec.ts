@@ -36,6 +36,7 @@ function build(opts: {
     resultParamId: string;
     printSnapshot: unknown;
     id?: string;
+    observed1?: string;
   }>;
 }) {
   const db = {
@@ -56,7 +57,7 @@ function build(opts: {
           where.id
             ? (opts.readings ?? [])
                 .filter((r) => where.id!.in.includes(r.id ?? ''))
-                .map((r) => ({ resultParamId: r.resultParamId }))
+                .map((r) => ({ observed1: '9', ...r }))
             : (opts.readings ?? []),
         ),
       ),
@@ -85,7 +86,9 @@ function build(opts: {
       t: string,
       id: string,
       changed: string[],
-    ): Promise<void>;
+      before: unknown[],
+      overridden: Set<string>,
+    ): Promise<Map<string, string>>;
   };
   return { db, s };
 }
@@ -198,11 +201,16 @@ describe('assertNoGroupRenamedSinceReleased (Update Results)', () => {
       ticks: [],
       params: [{ id: 'p2', groupName: '48 Hour' }],
       readings: [
-        { id: 'v2', resultParamId: 'p2', printSnapshot: frozen('Second 24H') },
+        {
+          id: 'v2',
+          resultParamId: 'p2',
+          observed1: '9',
+          printSnapshot: frozen('Second 24H'),
+        },
       ],
     });
     const err = await s
-      .assertNoGroupRenamedSinceReleased(db, T, ID, ['v2'])
+      .assertNoGroupRenamedSinceReleased(db, T, ID, ['v2'], [], new Set())
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(LabReportGroupRenamedException);
     expect(messageOf(err)).toContain('"Second 24H" to "48 Hour"');
@@ -223,15 +231,15 @@ describe('assertNoGroupRenamedSinceReleased (Update Results)', () => {
     });
     // Only p1 changed: the renamed group of p2 is not re-frozen, so nothing prints under two names.
     await expect(
-      s.assertNoGroupRenamedSinceReleased(db, T, ID, ['v1']),
-    ).resolves.toBeUndefined();
+      s.assertNoGroupRenamedSinceReleased(db, T, ID, ['v1'], [], new Set()),
+    ).resolves.toEqual(new Map());
   });
 
   it('does nothing when no reading changed, and reads nothing', async () => {
     const { db, s } = build({ ticks: [], params: [] });
     await expect(
-      s.assertNoGroupRenamedSinceReleased(db, T, ID, []),
-    ).resolves.toBeUndefined();
+      s.assertNoGroupRenamedSinceReleased(db, T, ID, [], [], new Set()),
+    ).resolves.toEqual(new Map());
     expect(db.labReport.findFirst).not.toHaveBeenCalled();
   });
 
@@ -242,7 +250,45 @@ describe('assertNoGroupRenamedSinceReleased (Update Results)', () => {
       readings: [{ id: 'v2', resultParamId: 'p2', printSnapshot: null }],
     });
     await expect(
-      s.assertNoGroupRenamedSinceReleased(db, T, ID, ['v2']),
-    ).resolves.toBeUndefined();
+      s.assertNoGroupRenamedSinceReleased(db, T, ID, ['v2'], [], new Set()),
+    ).resolves.toEqual(new Map());
+  });
+});
+
+describe('assertNoGroupRenamedSinceReleased: a first value in a renamed group (D-06)', () => {
+  const renamed = () =>
+    build({
+      ticks: ['Second 24H'],
+      params: [
+        { id: 'p0', groupName: 'First 24H' },
+        { id: 'p1', groupName: '48 Hour' },
+        { id: 'p2', groupName: '48 Hour' },
+      ],
+      readings: [
+        { id: 'v0', resultParamId: 'p0', printSnapshot: frozen('First 24H') },
+        { id: 'v1', resultParamId: 'p1', printSnapshot: frozen('Second 24H') },
+        { id: 'v2', resultParamId: 'p2', printSnapshot: null },
+      ],
+    });
+
+  it('refuses it, naming the rename', async () => {
+    const { db, s } = renamed();
+    (db.labReportResultValue.findMany as jest.Mock).mockImplementation(
+      (args: { where: { id?: unknown } }) =>
+        Promise.resolve(
+          args.where.id
+            ? [{ id: 'v2', resultParamId: 'p2', observed1: '9' }]
+            : [
+                { resultParamId: 'p0', printSnapshot: frozen('First 24H') },
+                { resultParamId: 'p1', printSnapshot: frozen('Second 24H') },
+                { resultParamId: 'p2', printSnapshot: null },
+              ],
+        ),
+    );
+    const err = await s
+      .assertNoGroupRenamedSinceReleased(db, T, ID, ['v2'], [], new Set())
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LabReportGroupRenamedException);
+    expect(messageOf(err)).toContain('"Second 24H" to "48 Hour"');
   });
 });

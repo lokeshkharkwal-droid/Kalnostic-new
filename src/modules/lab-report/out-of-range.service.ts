@@ -21,6 +21,7 @@ import {
   LabReportNotFoundException,
   WorklistEntryNotFoundException,
 } from './exceptions/lab-report.exceptions';
+import { LabReportLockedException } from './exceptions/lab-report.exceptions';
 
 /**
  * Out of Range worklist (LABORATORY.docx §5.4, §8.3). Same shape as
@@ -57,6 +58,8 @@ export class OutOfRangeService {
       },
     });
     if (!report) throw new LabReportNotFoundException(labReportId);
+    // A locked test cannot be edited or progressed until it is unlocked.
+    if (report.isLocked) throw new LabReportLockedException(labReportId);
     await assertReportWritable(this.prisma, tenantId, labReportId);
 
     return this.prisma
@@ -153,7 +156,9 @@ export class OutOfRangeService {
     });
     if (!entry)
       throw new WorklistEntryNotFoundException('out_of_range_flag', id);
-    await assertReportWritable(this.prisma, tenantId, entry.labReportId);
+    await assertReportWritable(this.prisma, tenantId, entry.labReportId, {
+      refuseLocked: true,
+    });
 
     const updated = await this.prisma.withTenant(tenantId, async (tx) => {
       const updatedEntry = await tx.outOfRangeFlag.update({

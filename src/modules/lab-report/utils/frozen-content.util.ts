@@ -1,3 +1,4 @@
+import { adoptRenamedGroups } from './group-selection.util';
 import { LabReportFreezeSource } from '@prisma/client';
 import { LabReportContentSections } from '../entities/lab-report.entity';
 import { parseResultPrintSnapshot } from './print-snapshot.util';
@@ -152,9 +153,19 @@ export function overlayFrozenParams<P extends OverlayableParam>(
     if (snap) snapByParam.set(v.resultParamId, snap);
   }
   if (snapByParam.size === 0) return params;
+  const adopted = adoptRenamedGroups(
+    params.map((p) => ({
+      paramId: p.id,
+      frozen: snapByParam.get(p.id)?.group,
+      live: p.groupName,
+    })),
+  );
   const out = params.map((p) => {
     const snap = snapByParam.get(p.id);
-    if (!snap) return p;
+    if (!snap) {
+      const released = adopted.get(p.id);
+      return released?.certain ? { ...p, groupName: released.from } : p;
+    }
     return {
       ...p,
       parameterName: snap.name,

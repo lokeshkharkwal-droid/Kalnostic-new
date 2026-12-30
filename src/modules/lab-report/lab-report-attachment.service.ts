@@ -8,6 +8,7 @@ import {
   TestFileAttachmentsTooLargeException,
   TooManyTestFileAttachmentsException,
 } from './exceptions/lab-report.exceptions';
+import { UploadsService } from '../uploads/uploads.service';
 
 /** The Test Entry "File +" bucket (PDFs + images the print tag renders). */
 const FILE_KIND = 'file';
@@ -25,7 +26,10 @@ const MAX_FILE_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024;
  */
 @Injectable()
 export class LabReportAttachmentService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly uploads: UploadsService,
+  ) {}
 
   /**
    * Attach an already-uploaded file to a report. For "File +" uploads
@@ -49,6 +53,11 @@ export class LabReportAttachmentService {
     actorId: string,
   ): Promise<LabReportAttachment> {
     await this.requireReport(reportId, tenantId, branchId);
+    // The limit and the stored size come from storage, never from the size the caller declares.
+    const fileSizeBytes =
+      dto.kind === FILE_KIND
+        ? await this.uploads.storedSize(dto.fileUrl, tenantId)
+        : (dto.fileSizeBytes ?? null);
     return this.prisma.withTenant(tenantId, async (tx) => {
       if (dto.kind === FILE_KIND) {
         const existing = await tx.labReportAttachment.findMany({
@@ -70,7 +79,7 @@ export class LabReportAttachmentService {
         }
         const total =
           existing.reduce((sum, a) => sum + (a.fileSizeBytes ?? 0), 0) +
-          (dto.fileSizeBytes ?? 0);
+          (fileSizeBytes ?? 0);
         if (total > MAX_FILE_ATTACHMENT_TOTAL_BYTES) {
           throw new TestFileAttachmentsTooLargeException(
             reportId,
@@ -86,7 +95,7 @@ export class LabReportAttachmentService {
           fileUrl: dto.fileUrl,
           fileName: dto.fileName,
           notes: dto.notes ?? null,
-          fileSizeBytes: dto.fileSizeBytes ?? null,
+          fileSizeBytes,
           uploadedBy: actorId,
         },
       });
@@ -160,7 +169,9 @@ export class LabReportAttachmentService {
       throw new LabReportNotFoundException(reportId);
     }
     if (!opts.forRead) {
-      await assertReportWritable(this.prisma, tenantId, reportId);
+      await assertReportWritable(this.prisma, tenantId, reportId, {
+        refuseLocked: true,
+      });
     }
   }
 }

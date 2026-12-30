@@ -94,7 +94,10 @@ describe('LabReportService — worklist note counts', () => {
     ]);
     expect(findMany).toHaveBeenCalledTimes(1);
     const where = findMany.mock.calls[0]![0].where;
-    expect(where.category).toEqual({ in: ['ORDER', 'SAMPLE', 'TECH'] });
+    // UPDATE_STATUS (the row's "Technician Notes") is counted as Tech.
+    expect(where.category).toEqual({
+      in: ['ORDER', 'SAMPLE', 'TECH', 'UPDATE_STATUS'],
+    });
     expect(where.deletedAt).toBeNull();
     expect(where.labReport.orderItem.orderId.in).toEqual(['o1', 'o2']);
   });

@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import {
+  AppointmentStatus,
   Branch,
   BranchStatus,
   OrderStatus,
@@ -209,7 +210,7 @@ export class PublicService {
         .catch(() => null);
       if (!order) return notFound('order-missing');
       if (order.branchId !== branchId) return notFound('order-branch-mismatch');
-      if (order.status !== OrderStatus.ORDER)
+      if (!(await this.isPlacedOrder(tenantId, order)))
         return notFound('order-not-final');
 
       // Photo lives on `Patient.photoUrl` (not in the order include).
@@ -224,6 +225,36 @@ export class PublicService {
         patientPhotoUrl: patient?.photoUrl ?? null,
       };
     });
+  }
+
+  /**
+   * A real order, not just a booking: a booked order, or an appointment that has
+   * been checked in (check-in keeps the order's status APPOINTMENT).
+   */
+  private async isPlacedOrder(
+    tenantId: string,
+    order: { status: OrderStatus; appointmentId?: string | null },
+  ): Promise<boolean> {
+    if (order.status === OrderStatus.ORDER) return true;
+    if (order.status !== OrderStatus.APPOINTMENT || !order.appointmentId) {
+      return false;
+    }
+    const checkedIn = await this.prisma.appointment.findFirst({
+      where: {
+        id: order.appointmentId,
+        tenantId,
+        deletedAt: null,
+        status: {
+          in: [
+            AppointmentStatus.CHECKED_IN,
+            AppointmentStatus.IN_PROGRESS,
+            AppointmentStatus.COMPLETED,
+          ],
+        },
+      },
+      select: { id: true },
+    });
+    return !!checkedIn;
   }
 
   /**
