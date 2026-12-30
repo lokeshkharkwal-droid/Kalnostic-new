@@ -164,7 +164,9 @@ export class CriticalAlertService {
       },
     });
     if (!entry) throw new WorklistEntryNotFoundException('critical_alert', id);
-    await assertReportWritable(this.prisma, tenantId, entry.labReportId);
+    await assertReportWritable(this.prisma, tenantId, entry.labReportId, {
+      refuseLocked: true,
+    });
 
     const updated = await this.prisma.withTenant(tenantId, async (tx) => {
       const updatedEntry = await tx.criticalAlert.update({

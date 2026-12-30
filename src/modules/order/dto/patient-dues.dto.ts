@@ -9,9 +9,13 @@ export class PatientDuesQueryDto {
   /** The patient to compute outstanding dues for. */
   @IsUUID()
   patientId: string;
+
   /**
-   * An order to leave out of the total: the one being edited, so its own unpaid balance is
-   * not counted as the patient's "previous dues". Optional (omitted = every order).
+   * The order currently being edited, if any — excluded from the outstanding
+   * total so an order's OWN unpaid balance is never shown/charged as its
+   * "previous dues". Matches the server-side previous-dues gate (which also
+   * excludes the order being finalized), so the Create screen's figure and the
+   * finalize-time check always agree. Omitted when creating a brand-new order.
    */
   @IsOptional()
   @IsUUID()

@@ -24,6 +24,8 @@ import type { ActiveProfile } from '../auth/decorators/current-profile.decorator
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
+import { ReportDepartmentGuard } from './access/report-department.guard';
+import { UserDepartmentScopeService } from '../department/user-department-scope.service';
 
 /**
  * Out of Range worklist endpoints (LABORATORY.docx §8.3). Raising a flag lives
@@ -31,12 +33,13 @@ import { Audit } from '../../common/decorators/audit.decorator';
  * controller covers the worklist's own list/status-update.
  */
 @Controller('out-of-range-flags')
-@UseGuards(ReportBranchScopeGuard, PermissionGuard)
+@UseGuards(ReportBranchScopeGuard, ReportDepartmentGuard, PermissionGuard)
 @ReportBranchScope({ entity: 'outOfRangeFlag' })
 export class OutOfRangeController {
   constructor(
     private readonly outOfRangeService: OutOfRangeService,
     private readonly branchAccess: TechnicianBranchAccessService,
+    private readonly departments: UserDepartmentScopeService,
   ) {}
 
   @Get()
@@ -53,6 +56,10 @@ export class OutOfRangeController {
       profile,
       query.branchId,
       PERMISSION_KEYS.LAB_ACCESS_OOR,
+    );
+    scope.departmentIds = await this.departments.resolveDepartmentIds(
+      tenantId,
+      personId,
     );
     return this.outOfRangeService.findAll(tenantId, scope, {
       dateFrom: query.dateFrom,

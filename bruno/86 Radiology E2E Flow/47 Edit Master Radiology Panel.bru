@@ -1,0 +1,51 @@
+meta {
+  name: 47 Edit Master Radiology Panel
+  type: http
+  seq: 47
+}
+
+patch {
+  url: {{baseUrl}}/master-data/{{masterDataId}}/radiology-panels/{{radiologyPanelId}}
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAdminToken}}
+}
+
+script:pre-request {
+  const suffix = String(Date.now()).slice(-6);
+  bru.setVar("syncPanelName", "E2E SYNCED Combo Panel " + suffix);
+}
+
+body:json {
+  {
+    "panelName": "{{syncPanelName}}",
+    "priceMsrp": 9500,
+    "priceMaximum": 9200,
+    "turnaroundPriority": "URGENT",
+    "panelInstructions": "Updated prep: fast for 6 hours"
+  }
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("master panel edit persisted", function () {
+    const data = res.getBody() && res.getBody().data;
+    expect(data.panelName).to.equal(bru.getVar("syncPanelName"));
+  });
+}
+
+docs {
+  Radiology panel live-sync verify 1 — the Business Admin edits the Master Data
+  panel (name, pricing, priority, instructions). `tests` is omitted, so membership is
+  untouched. This is the "update master data in Business Admin" action; steps 48-50
+  prove it propagates to the branch Panel List and the Create-Order selector.
+}

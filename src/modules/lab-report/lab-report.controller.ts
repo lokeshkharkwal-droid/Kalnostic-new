@@ -76,6 +76,7 @@ import {
   ReportBranchScope,
   ReportBranchScopeGuard,
 } from './access/report-branch-scope.guard';
+import { ReportDepartmentGuard } from './access/report-department.guard';
 
 /**
  * Technician Reporting endpoints (LABORATORY.docx §1-6). Business-authenticated;
@@ -84,7 +85,7 @@ import {
  * as ids, mirroring PhlebotomistScheduleController's ordering convention.
  */
 @Controller('lab-reports')
-@UseGuards(ReportBranchScopeGuard, PermissionGuard)
+@UseGuards(ReportBranchScopeGuard, ReportDepartmentGuard, PermissionGuard)
 @ReportBranchScope({ entity: 'report' })
 export class LabReportController {
   constructor(
@@ -284,6 +285,8 @@ export class LabReportController {
       dto.templateId,
       dto.orderItemIds,
       scope,
+      false,
+      personId,
     );
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
@@ -305,15 +308,17 @@ export class LabReportController {
    * have an activated console-share template. Declared before `:id`.
    */
   @Get('order/:orderId/share-info')
-  shareInfo(
+  async shareInfo(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
+    @CurrentUser('person_id') personId: string,
     @Param('orderId') orderId: string,
   ) {
     return this.labReportService.getShareInfo(
       orderId,
       tenantId,
       profile.branchId,
+      await this.branchAccess.resolveScope(tenantId, personId, profile, 'all'),
     );
   }
 
@@ -323,7 +328,7 @@ export class LabReportController {
     action: AuditAction.CREATE,
     description: 'Shared an order lab report with the patient',
   })
-  shareOrderReport(
+  async shareOrderReport(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
@@ -336,6 +341,7 @@ export class LabReportController {
       profile.branchId,
       dto,
       personId,
+      await this.branchAccess.resolveScope(tenantId, personId, profile, 'all'),
     );
   }
 
@@ -352,7 +358,7 @@ export class LabReportController {
     action: AuditAction.CREATE,
     description: 'Shared an order lab report with the patient on all channels',
   })
-  shareAllOrderReport(
+  async shareAllOrderReport(
     @CurrentTenant() tenantId: string,
     @CurrentProfile() profile: ActiveProfile,
     @CurrentUser('person_id') personId: string,
@@ -365,6 +371,7 @@ export class LabReportController {
       profile.branchId,
       dto,
       personId,
+      await this.branchAccess.resolveScope(tenantId, personId, profile, 'all'),
     );
   }
 
@@ -1007,6 +1014,16 @@ export class LabReportController {
       profile.branchId,
       personId,
       dto,
+      () =>
+        this.permissionCheck.assert(
+          {
+            tenantId,
+            personId,
+            branchId: profile.branchId,
+            profileKey: profile.profileKey,
+          },
+          PERMISSION_KEYS.LAB_ACCESS_PROVISIONAL,
+        ),
     );
   }
 

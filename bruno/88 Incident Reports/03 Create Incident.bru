@@ -1,0 +1,46 @@
+meta {
+  name: 03 Create Incident
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/incident-reports
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "title": "Analyser calibration drift",
+    "branchId": "{{branchId}}",
+    "priority": "High",
+    "description": "The chemistry analyser failed calibration on the morning QC run.",
+    "immediateAction": "Re-ran calibration and flagged the batch for review.",
+    "attachments": []
+  }
+}
+
+script:post-response {
+  const data = res.getBody() && res.getBody().data;
+  if (data && data.id) bru.setEnvVar("incidentId", data.id);
+}
+
+docs {
+  Report a new incident. Branch/department/category/subcategory and people are
+  ids from `GET /incident-reports/lookups`; the server fills the names. `branchId`
+  is validated against the caller's tenant (never trusted blindly). `priority`
+  is one of Low|Medium|High|Critical. `reporterRef` defaults to the signed-in
+  user when omitted; `assignedToUserId` is optional. `attachments` are url
+  references already uploaded via `POST /uploads/attachment` ({ url, fileName,
+  mimeType?, sizeBytes? }). Allocates the per-tenant reference "INC-YYYY-NNNN"
+  and writes the first activity-log step. Captures `incidentId`.
+}

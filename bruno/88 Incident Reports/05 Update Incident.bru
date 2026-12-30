@@ -1,0 +1,35 @@
+meta {
+  name: 05 Update Incident
+  type: http
+  seq: 5
+}
+
+patch {
+  url: {{baseUrl}}/incident-reports/{{incidentId}}
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+body:json {
+  {
+    "priority": "Critical",
+    "description": "Calibration drift confirmed on a second QC run; results held.",
+    "reason": "Escalated after a repeat failure"
+  }
+}
+
+docs {
+  Edit an incident's details. A `reason` (min 3 chars) is mandatory and written
+  to the activity log as a "Details edited" step. Nullable id fields
+  (`departmentId`/`categoryId`/`subcategoryId`) accept `null` to clear the
+  classification; omitting a field leaves it unchanged. A Closed incident cannot
+  be edited (409 `INCIDENT_CLOSED`) — re-open it first. Tenant-scoped.
+}

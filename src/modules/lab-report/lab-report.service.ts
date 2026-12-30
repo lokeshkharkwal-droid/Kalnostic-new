@@ -48,7 +48,10 @@ import {
   resolveReportLabels,
   type NoteCounts,
 } from '../../common/utils';
-import { recomputeCalculatedValues } from './utils/recompute-calculated-values';
+import {
+  recomputeAfterMachineValues,
+  recomputeCalculatedValues,
+} from './utils/recompute-calculated-values';
 import { lockReportRows } from './utils/report-row-lock.util';
 import { definitionFingerprint } from './utils/definition-fingerprint.util';
 import { TenantService } from '../tenant/tenant.service';
@@ -197,8 +200,6 @@ import {
   compareRangeCandidates,
   type ExactAge,
   genderMatches,
-  isExactAgeMatch,
-  rangeAgeMatch,
   type RangeLimits,
   sortRangesByAgeSpecificity,
   toRangeLimits,
@@ -231,6 +232,7 @@ import {
   RESULTS_CLEARED_FOR_REPEAT,
   describeResultsClearedByRerun,
 } from './utils/result-edit-after-validation.util';
+import { reopenedReportData } from './utils/reopened-report.util';
 import {
   FrozenContentRecord,
   overlayFrozenParams,
@@ -268,6 +270,8 @@ import {
   internalCenterWhere,
   normalizePartnerName,
   outsourceCenterWhere,
+  outsourcedWhere,
+  urgentWhere,
   reportDateWhere,
 } from './utils/worklist-report-filters.util';
 import { labTestIdsInClassification } from '../../common/utils/classification-test-ids.util';
@@ -299,6 +303,7 @@ import {
   carriesGroupTicks,
   groupKey,
   groupRenamesSinceFrozen,
+  adoptRenamedGroups,
   hasValueInPrintedGroup,
   missingInPrintedGroups,
   normaliseGroupNames,
@@ -306,6 +311,7 @@ import {
   staleGroupSelections,
   valueChangesInUncheckedGroups,
 } from './utils/group-selection.util';
+import { reportDepartmentWhere } from './access/report-department.util';
 import {
   buildVersionSnapshot,
   markAwaitedResults,
@@ -363,6 +369,32 @@ const LOCK_EVENT_NOTE_CATEGORIES: LabReportNoteCategory[] = [
   LabReportNoteCategory.LOCK,
   LabReportNoteCategory.UNLOCK,
 ];
+
+/**
+ * The stored categories a notes tab lists. The worklist row's "Technician Notes"
+ * button stores UPDATE_STATUS notes; they are read under Tech Notes.
+ */
+function listedNoteCategories(
+  asked?: LabReportNoteCategory,
+): LabReportNoteCategory[] {
+  const shown = asked ? [asked] : [...PLAIN_NOTE_CATEGORIES];
+  return shown.includes(LabReportNoteCategory.TECH)
+    ? [...shown, LabReportNoteCategory.UPDATE_STATUS]
+    : shown;
+}
+
+/** `where` with one more rule ANDed on, keeping everything it already has. */
+function andAlso(
+  where: Prisma.LabReportWhereInput,
+  rule: Prisma.LabReportWhereInput,
+): Prisma.LabReportWhereInput {
+  const existing = where.AND
+    ? Array.isArray(where.AND)
+      ? where.AND
+      : [where.AND]
+    : [];
+  return { ...where, AND: [...existing, rule] };
+}
 
 const RESULT_BOUND_NOTE_CATEGORIES: LabReportNoteCategory[] = [
   LabReportNoteCategory.TECH,
@@ -1428,7 +1460,11 @@ export class LabReportService {
   ): Promise<void> {
     const orderItem = await tx.orderItem.findFirst({
       where: { id: orderItemId, tenantId, deletedAt: null },
-      include: { branchLabTest: true, branchLabPanel: true },
+      include: {
+        branchLabTest: true,
+        branchLabPanel: true,
+        order: { select: { isUrgentBill: true } },
+      },
     });
     if (!orderItem) return;
 
@@ -1445,6 +1481,7 @@ export class LabReportService {
     );
 
     const actorId = acceptedBy ?? orderItem.collectedBy ?? 'system';
+    const urgentBill = orderItem.order?.isUrgentBill ?? false;
 
     const createOne = async (
       labTestId: string | null,
@@ -1464,6 +1501,7 @@ export class LabReportService {
           // filters directly on the report (see LabReport.departmentId).
           departmentId,
           status: LabReportStatus.PENDING,
+          isUrgent: urgentBill,
           isOutsourced: orderItem.outsourceCenterId !== null,
           // An outsourced-out item counts as referral work from the moment its
           // report exists (same as isOutsourced). Transferred-in / forwarded
@@ -1773,15 +1811,20 @@ export class LabReportService {
     this.applyBranchScope(where, scope);
 
     if (filters.status) where.status = filters.status;
-    if (filters.urgent) where.isUrgent = true;
-    if (filters.source === 'IN_HOUSE') where.isOutsourced = false;
-    if (filters.source === 'OUTSOURCE') where.isOutsourced = true;
+    // Rules that are an "either / or" on the report, ANDed below.
+    const reportAnd: Prisma.LabReportWhereInput[] = [];
+    if (filters.urgent) reportAnd.push(urgentWhere());
+    if (filters.source === 'IN_HOUSE')
+      reportAnd.push({ NOT: outsourcedWhere() });
+    if (filters.source === 'OUTSOURCE') reportAnd.push(outsourcedWhere());
     // Standalone "Outsource" checkbox (distinct from the source pill above):
     // the superset `isReferral` signal — outsourced-out PLUS samples accepted
     // into this branch via an INTERNAL transfer (/accession/referral-orders) or
     // forwarded on an accepted EXTERNAL/OUTSOURCE transfer. A plain equality on
     // the denormalized flag; see LabReport.isReferral.
-    if (filters.outsource) where.isReferral = true;
+    if (filters.outsource) {
+      reportAnd.push({ OR: [{ isReferral: true }, outsourcedWhere()] });
+    }
     // Explicit "Department" dropdown filter: match the report's OWN denormalized
     // department directly (same column the visibility scope uses). Previously this
     // joined through orderItem.branchLabTest.departmentId, which is null for panel
@@ -1805,7 +1848,6 @@ export class LabReportService {
     // also matches it through its member entry; `reportAnd` collects those report-level alternatives (and the
     // sample-based rules: collection date, Outsource / Internal / External Ref. Center). The
     // Department filter (`where.departmentId`, above) is ANDed on the report itself, so it needs no handling here.
-    const reportAnd: Prisma.LabReportWhereInput[] = [];
     if (filters.branchLabTestId) {
       const branchLabTestWhere: Prisma.BranchLabTestWhereInput = {
         OR: [
@@ -2931,7 +2973,11 @@ export class LabReportService {
     }
 
     const notes = await this.prisma.labReportNote.findMany({
-      where: labReportNotesForOrdersWhere(tenantId, orderIds),
+      where: {
+        ...labReportNotesForOrdersWhere(tenantId, orderIds),
+        // Includes the row's "Technician Notes" (UPDATE_STATUS), counted as Tech.
+        category: { in: listedNoteCategories() },
+      },
       select: {
         category: true,
         labReport: {
@@ -2943,7 +2989,11 @@ export class LabReportService {
     for (const n of notes) {
       const key = `${n.labReport.orderItem.orderId}|${n.labReport.branchId ?? ''}`;
       const counts = countsByKey.get(key) ?? emptyNoteCounts();
-      if (n.category in counts) counts[n.category as keyof NoteCounts] += 1;
+      const shownAs =
+        n.category === LabReportNoteCategory.UPDATE_STATUS
+          ? LabReportNoteCategory.TECH
+          : n.category;
+      if (shownAs in counts) counts[shownAs as keyof NoteCounts] += 1;
       countsByKey.set(key, counts);
     }
     return rows.map((r) => ({
@@ -3379,10 +3429,10 @@ export class LabReportService {
     );
     const [inHouse, outsource] = await Promise.all([
       this.prisma.labReport.count({
-        where: { ...sourceBaseWhere, isOutsourced: false },
+        where: andAlso(sourceBaseWhere, { NOT: outsourcedWhere() }),
       }),
       this.prisma.labReport.count({
-        where: { ...sourceBaseWhere, isOutsourced: true },
+        where: andAlso(sourceBaseWhere, outsourcedWhere()),
       }),
     ]);
 
@@ -4951,22 +5001,80 @@ export class LabReportService {
     tenantId: string,
     id: string,
     changedReadingIds: readonly string[],
-  ): Promise<void> {
-    if (changedReadingIds.length === 0) return;
+    before: ReadonlyArray<{
+      resultParamId: string;
+      observed1: string | null;
+      observed2: string | null;
+    }>,
+    overriddenParamIds: ReadonlySet<string>,
+  ): Promise<Map<string, string>> {
+    const keep = new Map<string, string>();
+    if (changedReadingIds.length === 0) return keep;
     const state = await this.readGroupNames(db, tenantId, id, false);
-    if (!state) return;
+    if (!state) return keep;
     const changed = await db.labReportResultValue.findMany({
       where: { id: { in: [...changedReadingIds] }, tenantId },
-      select: { resultParamId: true },
+      select: {
+        id: true,
+        resultParamId: true,
+        observed1: true,
+        observed2: true,
+      },
     });
     const changedParams = new Set(changed.map((r) => r.resultParamId));
+    // A first value on an empty parameter of a renamed group has no frozen name of its own (D-06).
+    const adopted = adoptRenamedGroups(state.params);
     const renames = groupRenamesSinceFrozen(
       state.params
         .filter((p) => changedParams.has(p.paramId))
-        .map((p) => ({ paramId: p.paramId, frozen: p.frozen, live: p.live })),
+        .map((p) => ({
+          paramId: p.paramId,
+          frozen: p.frozen ?? adopted.get(p.paramId)?.from ?? null,
+          live: p.live,
+        })),
     );
-    if (renames.length > 0)
-      throw new LabReportGroupRenamedException(id, renames);
+    if (renames.length === 0) return keep;
+    const renamed = new Map(renames.map((r) => [r.paramId, r.from]));
+    const params = await db.labTestResultParam.findMany({
+      where: { id: { in: [...renamed.keys()] } },
+      select: { id: true, parameterType: true, calculationFormula: true },
+    });
+    const calculated = new Set(
+      params
+        .filter(
+          (p) =>
+            p.parameterType === 'CALCULATED' || !!p.calculationFormula?.trim(),
+        )
+        .map((p) => p.id),
+    );
+    const blank = (r?: {
+      observed1: string | null;
+      observed2: string | null;
+    }) => !r?.observed1?.trim() && !r?.observed2?.trim();
+    const wasByParam = new Map(before.map((r) => [r.resultParamId, r]));
+    const typed = new Set(
+      changed
+        .filter((r) => renamed.has(r.resultParamId))
+        .filter(
+          (r) =>
+            // Worked out by the system, or blank before and after: nothing the technician typed.
+            !(
+              calculated.has(r.resultParamId) &&
+              !overriddenParamIds.has(r.resultParamId)
+            ) && !(blank(r) && blank(wasByParam.get(r.resultParamId))),
+        )
+        .map((r) => r.resultParamId),
+    );
+    if (typed.size > 0)
+      throw new LabReportGroupRenamedException(
+        id,
+        renames.filter((r) => typed.has(r.paramId)),
+      );
+    for (const r of changed) {
+      const from = renamed.get(r.resultParamId);
+      if (from !== undefined) keep.set(r.id, from);
+    }
+    return keep;
   }
 
   /**
@@ -5191,6 +5299,26 @@ export class LabReportService {
         actorId,
         notes,
       ),
+    );
+  }
+
+  /** The "Re-Run requested" history line, written inside the reset's own transaction. */
+  async recordRerunRequestedInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    labReportId: string,
+    actorId: string,
+    notes?: string,
+  ): Promise<void> {
+    await this.recordHistory(
+      tx,
+      tenantId,
+      labReportId,
+      LabReportStatus.PENDING,
+      LabReportStatus.PENDING,
+      're_run_requested',
+      actorId,
+      notes,
     );
   }
 
@@ -5751,7 +5879,12 @@ export class LabReportService {
             tenantId,
             deletedAt: null,
           },
-          select: { resultParamId: true, observed1: true, observed2: true },
+          select: {
+            resultParamId: true,
+            observed1: true,
+            observed2: true,
+            printSnapshot: true,
+          },
         });
         const groups = await tx.labTestResultParam.findMany({
           where: {
@@ -5761,11 +5894,20 @@ export class LabReportService {
           select: { id: true, groupName: true },
         });
         const groupOf = new Map(groups.map((p) => [p.id, p.groupName]));
+        // A released reading counts under the group it was released in, as it prints (D-06).
+        const releasedGroupOf = new Map(
+          stored.map((r) => [
+            r.resultParamId,
+            parseResultPrintSnapshot(r.printSnapshot)?.group,
+          ]),
+        );
         const inPrinted = hasValueInPrintedGroup(
           stored
             .filter((r) => groupOf.has(r.resultParamId))
             .map((r) => ({
-              group: groupOf.get(r.resultParamId),
+              group:
+                releasedGroupOf.get(r.resultParamId) ??
+                groupOf.get(r.resultParamId),
               observed1: r.observed1,
               observed2: r.observed2,
             })),
@@ -5812,7 +5954,18 @@ export class LabReportService {
           // from the rules of today. A reading left alone keeps exactly the look it was validated with.
           const stale = readingsNeedingNewSnapshot(printBefore, printAfter);
           // A reading frozen again takes today's group name: refuse when that is not the name it was released under.
-          await this.assertNoGroupRenamedSinceReleased(tx, tenantId, id, stale);
+          const releasedNames = await this.assertNoGroupRenamedSinceReleased(
+            tx,
+            tenantId,
+            id,
+            stale,
+            printBefore,
+            new Set(
+              dto.values
+                .filter((v) => v.isManualOverride)
+                .map((v) => v.resultParamId),
+            ),
+          );
           if (stale.length > 0) {
             await tx.$executeRaw`UPDATE lab_report_result_values SET print_snapshot = NULL WHERE tenant_id = ${tenantId} AND id = ANY(${stale}::text[])`;
           }
@@ -5823,6 +5976,10 @@ export class LabReportService {
             LabReportFreezeSource.RELEASE_PROVISIONAL,
             'keep',
           );
+          // The fresh freeze took today's group name: put the released one back, so the reading stays where it printed.
+          for (const [readingId, group] of releasedNames) {
+            await tx.$executeRaw`UPDATE lab_report_result_values SET print_snapshot = jsonb_set(print_snapshot, '{group}', to_jsonb(${group}::text)) WHERE tenant_id = ${tenantId} AND id = ${readingId} AND print_snapshot IS NOT NULL`;
+          }
         }
         for (const line of lines) {
           await this.recordHistory(
@@ -6190,7 +6347,7 @@ export class LabReportService {
       const match = sortRangesByAgeSpecificity(candidates).find(
         (c) =>
           genderMatches(c.gender, patient.gender) &&
-          isExactAgeMatch(rangeAgeMatch(patient, c, exactAge)),
+          candidateAgeMatch(patient, c, exactAge) === 'match',
       );
       return match
         ? {
@@ -6211,7 +6368,7 @@ export class LabReportService {
     const match = sortRangesByAgeSpecificity(candidates).find(
       (c) =>
         genderMatches(c.gender, patient.gender) &&
-        isExactAgeMatch(rangeAgeMatch(patient, c, exactAge)),
+        candidateAgeMatch(patient, c, exactAge) === 'match',
     );
     return match
       ? {
@@ -6853,6 +7010,23 @@ export class LabReportService {
           `Report ${id} (${report.status}): ${unfrozen} reading(s) have no frozen print, printed with the live rules`,
         );
       }
+    }
+
+    // A reading with no frozen look in a group renamed since the release stays in the released group (D-06).
+    const frozenGroupByParamId = new Map(
+      report.resultValues.map((v) => [
+        v.resultParamId,
+        snapshotByValueId.get(v.id)?.group,
+      ]),
+    );
+    for (const [paramId, released] of adoptRenamedGroups(
+      resultParams.map((p) => ({
+        paramId: p.id,
+        frozen: frozenGroupByParamId.get(p.id),
+        live: p.groupName,
+      })),
+    )) {
+      if (released.certain) groupNameByParamId.set(paramId, released.from);
     }
 
     // `resultValues` (the include on `LAB_REPORT_DETAIL_INCLUDE`) carries no
@@ -7499,6 +7673,7 @@ export class LabReportService {
     orderItemIds?: string[],
     scope?: WorklistBranchScope,
     publishedOnly = false,
+    departmentIds: string[] = [],
   ): Promise<{
     latteContext: Record<string, unknown>;
     flatContext: GeneratePdfDto;
@@ -7532,7 +7707,10 @@ export class LabReportService {
     // B2B Referral Panel: only finished reports go into the document.
     applyB2bPrintableReportScope(reportWhere, getReferralPanelId());
     const reportRows = await this.prisma.labReport.findMany({
-      where: reportWhere,
+      where:
+        departmentIds.length > 0
+          ? { AND: [reportWhere, reportDepartmentWhere(departmentIds)] }
+          : reportWhere,
       select: {
         id: true,
         branchId: true,
@@ -8061,10 +8239,18 @@ export class LabReportService {
     orderItemIds?: string[],
     scope?: WorklistBranchScope,
     publishedOnly = false,
+    /** The staff member printing: reports of departments they are not assigned to are left out. */
+    viewerPersonId?: string,
   ): Promise<Buffer> {
     const activeBranchId = this.requireBranch(branchId);
     // B2B Referral Panel isolation: a panel prints only its own orders' reports.
     await this.assertOrderInActivePanel(tenantId, orderId);
+    const departmentIds = viewerPersonId
+      ? await this.userDepartmentScope.resolveDepartmentIds(
+          tenantId,
+          viewerPersonId,
+        )
+      : [];
     // Referral Panel Settings — Restrict Report Access (Credit Limit/Days).
     await this.referralCredit.assertReportAccessAllowedByOrderId(
       tenantId,
@@ -8090,6 +8276,7 @@ export class LabReportService {
           orderItemIds,
           scope,
           publishedOnly,
+          departmentIds,
         );
         // `generateLattePdf` picks the engine by the template body's syntax: a
         // Latte all-report template (`{foreach $report_tests->tests}`) uses
@@ -8132,7 +8319,10 @@ export class LabReportService {
     // B2B Referral Panel: only finished reports are printed; others are left out.
     applyB2bPrintableReportScope(reportWhere, getReferralPanelId());
     const reportRows = await this.prisma.labReport.findMany({
-      where: reportWhere,
+      where:
+        departmentIds.length > 0
+          ? { AND: [reportWhere, reportDepartmentWhere(departmentIds)] }
+          : reportWhere,
       select: { id: true, branchId: true },
       orderBy: { createdAt: 'asc' },
     });
@@ -8201,8 +8391,14 @@ export class LabReportService {
     branchId: string | null,
     dto: ShareOrderReportDto,
     actorId: string,
+    scope?: WorklistBranchScope,
   ) {
-    const ctx = await this.loadOrderForShare(orderId, tenantId);
+    const ctx = await this.loadOrderForShare(
+      orderId,
+      tenantId,
+      branchId,
+      scope,
+    );
     // Referral Panel Settings credit gate — sharing releases the report, so block
     // it over ANY channel (incl. IAM) when a linked Cash/Postpaid referral has
     // reached its Credit Limit / Credit Allowed Days, mirroring print/print-all.
@@ -8262,8 +8458,14 @@ export class LabReportService {
     branchId: string | null,
     dto: ShareAllOrderReportDto,
     actorId: string,
+    scope?: WorklistBranchScope,
   ): Promise<ShareAllResult> {
-    const ctx = await this.loadOrderForShare(orderId, tenantId);
+    const ctx = await this.loadOrderForShare(
+      orderId,
+      tenantId,
+      branchId,
+      scope,
+    );
     // Referral Panel Settings credit gate — sharing releases the report, so block
     // every channel when a linked Cash/Postpaid referral has reached its Credit
     // Limit / Credit Allowed Days, mirroring print/print-all and single-share.
@@ -8344,7 +8546,41 @@ export class LabReportService {
   }
 
   /** Order + patient contact for a share, or throws if the order isn't found. */
-  private async loadOrderForShare(orderId: string, tenantId: string) {
+  /**
+   * Order-level share routes: the caller's branch must own the order, or hold
+   * (or have sent out) one of its reports, the same reach print-all has.
+   * Refused as "not found", so another branch learns nothing about the order.
+   */
+  private async assertOrderReachableForShare(
+    tenantId: string,
+    order: { id: string; branchId: string | null },
+    branchId: string | null,
+    scope?: WorklistBranchScope,
+  ): Promise<void> {
+    const activeBranchId = this.requireBranch(branchId);
+    if (order.branchId === activeBranchId) return;
+    const where: Prisma.LabReportWhereInput = {
+      tenantId,
+      deletedAt: null,
+      orderItem: { orderId: order.id, deletedAt: null },
+    };
+    this.applyBranchScope(
+      where,
+      scope ?? { rules: [{ branchId: activeBranchId, statuses: 'ALL' }] },
+    );
+    const reachable = await this.prisma.labReport.findFirst({
+      where,
+      select: { id: true },
+    });
+    if (!reachable) throw new OrderReportsNotFoundException(order.id);
+  }
+
+  private async loadOrderForShare(
+    orderId: string,
+    tenantId: string,
+    branchId: string | null,
+    scope?: WorklistBranchScope,
+  ) {
     // B2B Referral Panel isolation: a panel shares only its own orders' reports.
     await this.assertOrderInActivePanel(tenantId, orderId);
     const order = await this.prisma.order.findFirst({
@@ -8352,6 +8588,7 @@ export class LabReportService {
       select: {
         id: true,
         orderCode: true,
+        branchId: true,
         createdBy: true,
         patient: {
           select: {
@@ -8368,6 +8605,7 @@ export class LabReportService {
     if (!order) {
       throw new OrderReportsNotFoundException(orderId);
     }
+    await this.assertOrderReachableForShare(tenantId, order, branchId, scope);
     const patient = order.patient;
     const patientName = [patient?.firstName, patient?.lastName]
       .filter(Boolean)
@@ -8512,12 +8750,14 @@ export class LabReportService {
     orderId: string,
     tenantId: string,
     branchId: string | null,
+    scope?: WorklistBranchScope,
   ): Promise<ShareInfo> {
     const order = await this.prisma.order.findFirst({
       where: { id: orderId, tenantId, deletedAt: null },
       select: {
         id: true,
         orderCode: true,
+        branchId: true,
         patient: {
           select: {
             id: true,
@@ -8533,6 +8773,7 @@ export class LabReportService {
     if (!order) {
       throw new OrderReportsNotFoundException(orderId);
     }
+    await this.assertOrderReachableForShare(tenantId, order, branchId, scope);
     const p = order.patient;
     const patientName = [p?.firstName, p?.lastName]
       .filter(Boolean)
@@ -8616,6 +8857,18 @@ export class LabReportService {
     return this.prisma.withTenant(tenantId, async (tx) => {
       await this.lockReportForWrite(tx, tenantId, id);
       await this.assertTransitionUnderLock(tx, id, 'save');
+      // A calculated value emptied by Clear Results comes back on this Save while
+      // its inputs are filled. A value typed over the formula is kept.
+      if (report.labTestId) {
+        await recomputeAfterMachineValues(tx, {
+          labReportId: id,
+          tenantId,
+          labTestId: report.labTestId,
+          adapterId: actorId,
+          sentParamIds: new Set<string>(),
+          now: new Date(),
+        });
+      }
       const updated = await tx.labReport.update({
         where: { id },
         data: {
@@ -9556,6 +9809,18 @@ export class LabReportService {
     await clearReportFreeze(tx, tenantId, reportIds);
   }
 
+  /**
+   * Take the approval and publish details off a report that has just been reopened (see {@link reopenedReportData}). The row
+   * passed in was written under the lock, so an Approve that won a race is cleared too.
+   */
+  private async clearApprovalStamps<
+    R extends Parameters<typeof reopenedReportData>[0] & { id: string },
+  >(tx: Prisma.TransactionClient, report: R) {
+    const data = reopenedReportData(report);
+    if (Object.keys(data).length === 0) return report;
+    return tx.labReport.update({ where: { id: report.id }, data });
+  }
+
   /** Validation Pending | Result Done | Approved -> Saved (send back for correction). */
   async editReport(
     id: string,
@@ -9575,6 +9840,7 @@ export class LabReportService {
         where: { id },
         data: { status: LabReportStatus.SAVED },
       });
+      const reopened = await this.clearApprovalStamps(tx, updated);
       await this.recordHistory(
         tx,
         tenantId,
@@ -9584,7 +9850,7 @@ export class LabReportService {
         'edit_report',
         actorId,
       );
-      return updated;
+      return reopened;
     });
   }
 
@@ -9679,6 +9945,7 @@ export class LabReportService {
         where: { id },
         data: { status: LabReportStatus.SAVED },
       });
+      const reopened = await this.clearApprovalStamps(tx, updated);
       await this.recordHistory(
         tx,
         tenantId,
@@ -9688,7 +9955,7 @@ export class LabReportService {
         'resubmit',
         actorId,
       );
-      return updated;
+      return reopened;
     });
   }
 
@@ -9776,10 +10043,14 @@ export class LabReportService {
     branchId: string | null,
     actorId: string,
     dto: ApproveReportDto = {},
+    assertProvisionalAccess?: () => Promise<void>,
   ) {
     const activeBranchId = this.requireBranch(branchId);
     const report = await this.requireReport(id, tenantId, activeBranchId);
     this.assertTransition('approve', report.status);
+    // Finalising a provisional report also needs "Access to provisional" (D-07).
+    const wasProvisional = report.status === LabReportStatus.PROVISIONAL;
+    if (wasProvisional) await assertProvisionalAccess?.();
 
     // SRS §5.4/§5.5: block approval while still deferred to a later Reporting
     // session (stamped by validate() when the result landed after cutoff).
@@ -9850,7 +10121,11 @@ export class LabReportService {
       // Look again now that the lock is held: an Edit Report / Error Reported from another tab or user may have
       // committed after the check above. Without this the report is marked Approved on top of it, with its frozen
       // content already cleared and without being validated again.
-      await this.assertTransitionUnderLock(tx, id, 'approve');
+      const statusNow = await this.assertTransitionUnderLock(tx, id, 'approve');
+      // Released as provisional between the check above and the lock.
+      if (!wasProvisional && statusNow === LabReportStatus.PROVISIONAL) {
+        await assertProvisionalAccess?.();
+      }
       // Approving the final report replaces any provisional copy: mark it, and Registration / B2B
       // print the final report from now on.
       await this.endLiveVersion(
@@ -10264,6 +10539,8 @@ export class LabReportService {
     tenantId: string,
     branchId: string,
     actorId: string,
+    /** Writes that must commit or fail together with the reset (the Re-run request). */
+    withinTx?: (tx: Prisma.TransactionClient) => Promise<void>,
   ) {
     const report = await this.prisma.labReport.findFirst({
       where: { id, tenantId, branchId, deletedAt: null },
@@ -10376,6 +10653,7 @@ export class LabReportService {
         actorId,
         clearedNote,
       );
+      await withinTx?.(tx);
       return updated;
     });
   }
@@ -10613,9 +10891,7 @@ export class LabReportService {
         tenantId,
         deletedAt: null,
         labReportId: { in: reportIds },
-        category: query.category
-          ? query.category
-          : { in: [...PLAIN_NOTE_CATEGORIES] },
+        category: { in: listedNoteCategories(query.category) },
       },
       orderBy: { createdAt: 'desc' },
     });

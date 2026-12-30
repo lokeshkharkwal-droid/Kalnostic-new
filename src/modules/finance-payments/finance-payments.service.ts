@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 import {
   InvoicePartyType,
   InvoicePaymentStatus,
+  OrderKind,
+  OrderSection,
   OrderStatus,
   PaymentEntryType,
   PaymentMode,
@@ -79,6 +81,64 @@ interface ModeBuckets {
   bankTransfer: number;
   debitCard: number;
   creditCard: number;
+}
+
+/**
+ * Order-relation filter that scopes a Direct payment to one service section,
+ * mirroring `OrderService.buildOrderWhere` exactly so the Payments ledger agrees
+ * with the Finance reports. A combined CHILD sub-order is matched by its `section`
+ * field ALONE (so the two children of a combined order are mutually exclusive even
+ * if a stray cross-section item lands on one, and a refund-pending child still
+ * counts); a non-CHILD (STANDALONE) order is matched by its ITEMS. RADIOLOGY =
+ * radiology test/panel items; DIAGNOSTICS = lab test/panel or free-text `direct`.
+ */
+function sectionOrderWhere(
+  section: 'DIAGNOSTICS' | 'RADIOLOGY',
+): Prisma.OrderWhereInput {
+  const itemTypes: Prisma.OrderItemWhereInput['OR'] =
+    section === 'RADIOLOGY'
+      ? [
+          { branchRadiologyTestId: { not: null } },
+          { branchRadiologyPanelId: { not: null } },
+        ]
+      : [
+          { branchLabTestId: { not: null } },
+          { branchLabPanelId: { not: null } },
+          { direct: { not: null } },
+        ];
+  return {
+    OR: [
+      {
+        orderKind: OrderKind.CHILD,
+        section:
+          section === 'RADIOLOGY'
+            ? OrderSection.RADIOLOGY
+            : OrderSection.DIAGNOSTICS,
+      },
+      {
+        orderKind: { not: OrderKind.CHILD },
+        items: { some: { deletedAt: null, OR: itemTypes } },
+      },
+    ],
+  };
+}
+
+/**
+ * Matches an invoice-allocation `PaymentDetails` row (one written by
+ * `InvoiceAllocationService` to carry a receipt's share onto one of the invoice's
+ * orders) that belongs to the given section AND holds money for it. Used to (a)
+ * select the invoice receipts that touched a section and (b) sum a receipt's
+ * section share. A row is "money for this section" when it is active with a positive
+ * `paidAmount`, or reverted but still carrying the preserved `revertedAmount`.
+ */
+function sectionAllocationWhere(
+  section: 'DIAGNOSTICS' | 'RADIOLOGY',
+): Prisma.PaymentDetailsWhereInput {
+  return {
+    deletedAt: null,
+    order: sectionOrderWhere(section),
+    OR: [{ paidAmount: { gt: 0 } }, { revertedAmount: { gt: 0 } }],
+  };
 }
 
 /**
@@ -199,6 +259,12 @@ export class FinancePaymentsService {
     );
     const pageItems = merged.slice((page - 1) * limit, take).map((m) => m.item);
     await this.resolveNamesInPlace(tenantId, pageItems);
+    // Under a section filter, an invoice receipt's displayed amount is narrowed to
+    // the money it actually placed on this section's orders (its allocation share),
+    // so the row shows the Radiology/Diagnostics part rather than the whole receipt.
+    if (query.section) {
+      await this.applyInvoiceSectionAmounts(tenantId, query.section, pageItems);
+    }
 
     return {
       data: pageItems,
@@ -206,6 +272,59 @@ export class FinancePaymentsService {
       page,
       limit,
     };
+  }
+
+  /**
+   * Narrow each INVOICE ledger item's `amount` to the share it placed on one
+   * section, read from its per-order allocation rows (`PaymentDetails` with
+   * `invoicePaymentId`): an active receipt shows Σ `paidAmount − tdsDeduction` (the
+   * cash part, so Radiology + Diagnostics reconcile to the whole receipt); a reverted
+   * receipt shows Σ `revertedAmount` (the preserved section share). Direct items are
+   * already section-scoped by the query and are left untouched. One grouped read.
+   * @param tenantId tenant scope
+   * @param section the selected service section
+   * @param items the page's ledger items (mutated in place)
+   */
+  private async applyInvoiceSectionAmounts(
+    tenantId: string,
+    section: 'DIAGNOSTICS' | 'RADIOLOGY',
+    items: PaymentLedgerItem[],
+  ): Promise<void> {
+    const receiptIds = items
+      .filter((i) => i.type === 'INVOICE')
+      .map((i) => i.paymentId);
+    if (receiptIds.length === 0) return;
+    const grouped = await this.prisma.paymentDetails.groupBy({
+      by: ['invoicePaymentId'],
+      where: {
+        tenantId,
+        invoicePaymentId: { in: receiptIds },
+        deletedAt: null,
+        order: sectionOrderWhere(section),
+      },
+      _sum: { paidAmount: true, tdsDeduction: true, revertedAmount: true },
+    });
+    const byReceipt = new Map<
+      string,
+      { active: number; reverted: number }
+    >();
+    for (const g of grouped) {
+      if (!g.invoicePaymentId) continue;
+      byReceipt.set(g.invoicePaymentId, {
+        active: toNum(g._sum.paidAmount) - toNum(g._sum.tdsDeduction),
+        reverted: toNum(g._sum.revertedAmount),
+      });
+    }
+    for (const it of items) {
+      if (it.type !== 'INVOICE') continue;
+      const share = byReceipt.get(it.paymentId);
+      const amount = share
+        ? it.status === 'REVERTED'
+          ? share.reverted
+          : share.active
+        : 0;
+      it.amount = roundToTwoDecimalPlaces(amount);
+    }
   }
 
   /**
@@ -315,7 +434,63 @@ export class FinancePaymentsService {
       revertedCount += reverted._count._all;
     }
 
-    if (useInvoice && iBase) {
+    if (useInvoice && iBase && query.section) {
+      // Section scope (combined branches): an invoice is split by its underlying
+      // allocation, not counted whole. Sum each receipt's section share from its
+      // per-order allocation rows (`PaymentDetails` with `invoicePaymentId`), keyed
+      // off the receipt (via the `invoicePayment` relation) so the same date/branch/
+      // party/user/search filters apply. Radiology + Diagnostics reconcile to "All".
+      const completed = await this.prisma.paymentDetails.groupBy({
+        by: ['paymentMode'],
+        where: {
+          tenantId,
+          invoicePaymentId: { not: null },
+          deletedAt: null,
+          revertedAt: null,
+          order: sectionOrderWhere(query.section),
+          invoicePayment: {
+            AND: [
+              iBase,
+              {
+                deletedAt: null,
+                revertedAt: null,
+                invoice: {
+                  paymentStatus: { not: InvoicePaymentStatus.CANCELLED },
+                },
+              },
+            ],
+          },
+        },
+        // The cash part of the share (paid − TDS); the receipt amount is net of TDS.
+        _sum: { paidAmount: true, tdsDeduction: true },
+      });
+      for (const g of completed) {
+        this.addToBucket(
+          buckets,
+          g.paymentMode,
+          toNum(g._sum.paidAmount) - toNum(g._sum.tdsDeduction),
+        );
+      }
+
+      // An invoice can only be cancelled with zero live receipts, so there is no
+      // live "cancelled invoice" money to attribute to a section — nothing to add.
+
+      // Reverted receipts: the section share from each row's preserved
+      // `revertedAmount`, counting DISTINCT receipts (group by the receipt).
+      const reverted = await this.prisma.paymentDetails.groupBy({
+        by: ['invoicePaymentId'],
+        where: {
+          tenantId,
+          invoicePaymentId: { not: null },
+          revertedAt: { not: null },
+          order: sectionOrderWhere(query.section),
+          invoicePayment: { AND: [iBase, { revertedAt: { not: null } }] },
+        },
+        _sum: { revertedAmount: true },
+      });
+      for (const g of reverted) revertedAmount += toNum(g._sum.revertedAmount);
+      revertedCount += reverted.length;
+    } else if (useInvoice && iBase) {
       const completed = await this.prisma.invoicePayment.groupBy({
         by: ['paymentMode'],
         where: {
@@ -411,7 +586,14 @@ export class FinancePaymentsService {
     };
     const and: Prisma.PaymentDetailsWhereInput[] = [];
 
-    if (q.branchId) where.branchId = q.branchId;
+    // Multi-branch selection wins; else a single branch; else all tenant branches
+    // (tenant-wide default). Every branch is ANDed with `tenantId`, so a foreign id
+    // matches nothing.
+    if (q.branchIds && q.branchIds.length > 0) {
+      where.branchId = { in: q.branchIds };
+    } else if (q.branchId) {
+      where.branchId = q.branchId;
+    }
 
     const range = this.dateRange(q.dateFrom, q.dateTo);
     if (range) {
@@ -431,6 +613,15 @@ export class FinancePaymentsService {
       orderWhere.externalReferralId = q.externalReferralId;
     if (q.userId) orderWhere.createdBy = q.userId;
     if (Object.keys(orderWhere).length) where.order = orderWhere;
+
+    // Section scope (combined branches). A Direct payment belongs to one order:
+    // its section is matched exactly as `OrderService.buildOrderWhere` matches it
+    // — a CHILD sub-order pinned to this section (catches a refund-pending child
+    // emptied of items), OR any order carrying this section's items (the common
+    // case, incl. single-section standalones). Added only when `section` is set,
+    // so the default ledger query is untouched. Invoice receipts are NOT
+    // section-scoped and are handled by `invoiceBaseWhere` (unchanged).
+    if (q.section) and.push({ order: sectionOrderWhere(q.section) });
 
     const s = q.search?.trim();
     if (s) {
@@ -474,7 +665,13 @@ export class FinancePaymentsService {
     };
     const and: Prisma.InvoicePaymentWhereInput[] = [];
 
-    if (q.branchId) where.branchId = q.branchId;
+    // Multi-branch selection wins; else a single branch; else all tenant branches.
+    // (Invoice receipts carry their own `branchId`, so they scope the same way.)
+    if (q.branchIds && q.branchIds.length > 0) {
+      where.branchId = { in: q.branchIds };
+    } else if (q.branchId) {
+      where.branchId = q.branchId;
+    }
 
     const range = this.dateRange(q.dateFrom, q.dateTo);
     if (range) where.paymentDate = range;
@@ -551,6 +748,16 @@ export class FinancePaymentsService {
     const clauses: Prisma.InvoicePaymentWhereInput[] = [base];
     if (q.mode) clauses.push({ paymentMode: q.mode });
     clauses.push(this.invoiceStatusClause(q.status) ?? { deletedAt: null });
+    // Section scope (combined branches). An invoice bundles orders of BOTH sections,
+    // so it is categorized by its underlying allocation, not as a whole: show a
+    // receipt only when it actually placed money on an order of this section (its
+    // per-order `PaymentDetails` allocation rows — the same Radiology-first split the
+    // invoice recorded). The displayed amount is then narrowed to that section's share
+    // in `applyInvoiceSectionAmounts`. Added only when a section is selected, so the
+    // default ("All") query is unchanged.
+    if (q.section) {
+      clauses.push({ orderPayments: { some: sectionAllocationWhere(q.section) } });
+    }
     return { AND: clauses };
   }
 

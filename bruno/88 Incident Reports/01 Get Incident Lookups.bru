@@ -1,0 +1,23 @@
+meta {
+  name: 01 Get Incident Lookups
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/incident-reports/lookups
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The incident form's lists, built from the tenant's own masters: branches,
+  departments, categories (each with its sub-categories), department-level
+  sub-categories, and active staff (for Reported by / Assign to). Business JWT
+  (global `JwtAuthGuard`). Optional `?branchId=` scopes the default branch. The
+  screens only ever call this endpoint; they never talk to the masters directly.
+}

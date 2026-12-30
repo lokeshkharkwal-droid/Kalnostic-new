@@ -1,3 +1,4 @@
+import { ToBoolean } from '../../../common/decorators/to-boolean.decorator';
 import { IsRealCalendarDate } from '../../../common/validators/is-real-calendar-date.validator';
 import { LabReportStatus, SampleStatus } from '@prisma/client';
 import { Type } from 'class-transformer';
@@ -178,17 +179,17 @@ export class ListLabReportsDto {
 
   @IsOptional()
   @IsBoolean()
-  @Type(() => Boolean)
+  @ToBoolean()
   outsource?: boolean;
 
   @IsOptional()
   @IsBoolean()
-  @Type(() => Boolean)
+  @ToBoolean()
   urgent?: boolean;
 
   @IsOptional()
   @IsBoolean()
-  @Type(() => Boolean)
+  @ToBoolean()
   homeCollection?: boolean;
 
   /**

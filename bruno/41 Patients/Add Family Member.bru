@@ -50,10 +50,12 @@ docs {
   ## Fields
 
   - `name` (required) — the member's name, stored as the new patient's `firstName`.
-  - `mobile` (required) — family members MAY share the anchor's (or another
+  - `mobile` (optional) — family members MAY share the anchor's (or another
     patient's) mobile: they're flagged `is_family_member` and excluded from the
     per-tenant active-mobile unique index, so a shared household number does NOT
-    conflict.
+    conflict. OMIT it (never send `""`) for a member with no number of her own —
+    she is stored with NULL mobile and her portal login falls back to a generated
+    `PTL-` username (see below). `MinLength 4` still applies when a value is sent.
   - `relationship` (required) — one of `SELF`, `SPOUSE`, `SON`, `DAUGHTER`,
     `FATHER`, `MOTHER`, `BROTHER`, `SISTER`, `SIBLING`, `GUARDIAN`, `FRIEND`,
     `OTHER`. Invalid values are rejected (400) before any write.

@@ -25,6 +25,7 @@ params:query {
   ~internalReferralId: {{internalReferralId}}
   ~externalReferralId: {{externalReferralId}}
   ~userId: {{personId}}
+  ~section: RADIOLOGY
   ~sortBy: dateTime
   ~sortOrder: asc
 }
@@ -90,6 +91,7 @@ docs {
   - `status` — `COMPLETED` | `CANCELLED` | `REFUNDED` | `REVERTED` (Invoices have no refund concept, so `REFUNDED` returns Direct rows only; `REVERTED` returns both sources).
   - `referralPanelId` / `referredByDoctorId` / `internalReferralId` / `externalReferralId` — for Direct, matched on the order's referral FK; for Invoice, mapped to the invoice `partyType`+`partyId`.
   - `userId` — the `Person.id` responsible (`Order.createdBy` for Direct; `InvoicePayment.createdBy` for Invoice).
+  - `section` — `RADIOLOGY` | `DIAGNOSTICS` (combined branches). Narrows the ledger to one service section **by the underlying order/allocation, not the whole record**. Direct rows are matched by their order's section (a combined CHILD by its `section`, a standalone by its items). An invoice receipt bundles both sections, so it is split by its actual per-order allocation (the Radiology-first shares it recorded): a receipt is shown only when it placed money on this section, and its `amount` is narrowed to that section's share — so Radiology + Diagnostics reconcile to the unscoped ("All") total. Omit for "All" (unchanged query — no section cost).
   - `orderCreatedById` / `orderCreatedByName` — the **original order creator** ("Order Created By" column). Direct rows map to one order (`Order.createdBy`); invoice receipts aggregate many orders, so both are `null` (the FE renders `—`).
   - `page` / `limit` — offset pagination (`limit` capped at 100). `meta` carries `total`/`page`/`limit`/`totalPages`.
 

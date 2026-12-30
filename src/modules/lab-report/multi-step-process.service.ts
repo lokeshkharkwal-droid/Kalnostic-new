@@ -12,6 +12,7 @@ import {
   LabReportNotFoundException,
   MultiStepProcessNotFoundException,
 } from './exceptions/lab-report.exceptions';
+import { LabReportLockedException } from './exceptions/lab-report.exceptions';
 
 /** The fixed forward sequence (LABORATORY.docx §5.7's own example: grossing →
  * sectioning → staining → reporting) — one stage at a time, no skipping, no
@@ -69,6 +70,8 @@ export class MultiStepProcessService {
       },
     });
     if (!report) throw new LabReportNotFoundException(labReportId);
+    // A locked test cannot be edited or progressed until it is unlocked.
+    if (report.isLocked) throw new LabReportLockedException(labReportId);
     await assertReportWritable(this.prisma, tenantId, labReportId);
 
     return this.prisma.withTenant(tenantId, async (tx) => {
@@ -157,6 +160,8 @@ export class MultiStepProcessService {
       },
     });
     if (!report) throw new LabReportNotFoundException(labReportId);
+    // A locked test cannot be edited or progressed until it is unlocked.
+    if (report.isLocked) throw new LabReportLockedException(labReportId);
     await assertReportWritable(this.prisma, tenantId, labReportId);
 
     const process = await this.prisma.multiStepTestProcess.findFirst({

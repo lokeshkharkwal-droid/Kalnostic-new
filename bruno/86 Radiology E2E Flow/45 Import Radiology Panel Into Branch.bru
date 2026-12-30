@@ -1,0 +1,45 @@
+meta {
+  name: 45 Import Radiology Panel Into Branch
+  type: http
+  seq: 45
+}
+
+post {
+  url: {{baseUrl}}/branch-radiology-panels/import
+  body: json
+  auth: bearer
+}
+
+headers {
+  Content-Type: application/json
+}
+
+auth:bearer {
+  token: {{operatorToken}}
+}
+
+body:json {
+  {
+    "radiologyPanelIds": ["{{radiologyPanelId}}"]
+  }
+}
+
+tests {
+  test("201 Created", function () {
+    expect(res.getStatus()).to.equal(201);
+  });
+  test("reports copied/updated/skipped", function () {
+    const data = res.getBody() && res.getBody().data;
+    expect(data).to.have.property("copied");
+    expect(data).to.have.property("updated");
+    expect(data).to.have.property("skipped");
+  });
+}
+
+docs {
+  Radiology panel live-sync setup 2 — materialize the master-data panel into the
+  ACTIVE branch's Radiology Panel List (default Walk-in list), creating a
+  `BranchRadiologyPanel` whose member join points at the branch's own
+  `BranchRadiologyTest` copy of the member test (imported in step 10). Branch-scoped
+  operator token so the service reads the right active branch. Idempotent per branch.
+}

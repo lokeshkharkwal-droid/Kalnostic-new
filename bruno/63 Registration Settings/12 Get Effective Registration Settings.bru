@@ -22,6 +22,7 @@ tests {
     const d = res.getBody().data;
     expect(d).to.have.property("branchId");
     expect(d).to.have.property("Patients_AllowB2bPatientWithoutMobile");
+    expect(d).to.have.property("Patients_IsMobileMandatory");
     expect(d).to.have.property("ChargesAndDeductions_AllowDiscounts");
     expect(d).to.have.property("Quotation_AutoIncrementExternalQuoteIdFormat");
     expect(d).to.have.property("EmergencyPricing_OverrideEmergencyPrices");

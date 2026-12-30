@@ -275,6 +275,27 @@ export class ListOrdersDto extends PaginationQueryDto {
   @IsUUID()
   branchId?: string;
 
+  /**
+   * Multi-branch filter (comma-separated branch ids, e.g. `id1,id2`). When
+   * present it scopes the list to exactly these branches (combined) and takes
+   * precedence over the single `branchId` and the active-branch default. Each id
+   * is still AND-scoped to the caller's tenant (+ RLS), so a foreign/invalid
+   * branch simply matches no rows — it can only ever narrow within the tenant.
+   * Powers the Finance reports' branch multi-select.
+   */
+  @IsOptional()
+  @Transform(({ value }: TransformFnParams): string[] | undefined => {
+    if (typeof value === 'string') {
+      return value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    return value as string[] | undefined;
+  })
+  @IsUUID('all', { each: true })
+  branchIds?: string[];
+
   /** `isBillGenerated` filter (query strings `'true'`/`'false'` are coerced). */
   @IsOptional()
   @ToBoolean()
@@ -460,4 +481,17 @@ export class ListOrdersDto extends PaginationQueryDto {
   @IsOptional()
   @IsIn(['asc', 'desc'])
   sortOrder?: 'asc' | 'desc';
+
+  /**
+   * `true` groups combined orders in the UNSCOPED list: a combined order is shown
+   * as a SINGLE aggregated PARENT row (its CHILD sub-orders are hidden) instead of
+   * two separate sub-order rows. The Billings "All" tab sets this. Ignored when a
+   * `section` filter is active (the department tabs keep showing the individual
+   * sub-orders) and never applied to the summary cards / Finance reports (which
+   * aggregate over the real ledger rows).
+   */
+  @IsOptional()
+  @ToBoolean()
+  @IsBoolean()
+  groupCombined?: boolean;
 }

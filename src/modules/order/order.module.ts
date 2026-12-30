@@ -1,8 +1,9 @@
-import { Module } from '@nestjs/common';
+import { forwardRef, Module } from '@nestjs/common';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { PdfReportTemplateModule } from '../pdf-report-template/pdf-report-template.module';
 import { AppointmentModule } from '../appointment/appointment.module';
 import { AccessionModule } from '../accession/accession.module';
+import { RadiologyModule } from '../radiology/radiology.module';
 import { PhlebotomistScheduleModule } from '../phlebotomist-schedule/phlebotomist-schedule.module';
 import { PhlebotomistCollectionModule } from '../phlebotomist-collection/phlebotomist-collection.module';
 import { RegistrationSettingsModule } from '../registration-settings/registration-settings.module';
@@ -40,6 +41,10 @@ import { OrderPriceSyncService } from './order-price-sync.service';
     PhlebotomistScheduleModule,
     PhlebotomistCollectionModule,
     AccessionModule,
+    // forwardRef: RadiologyModule now also imports OrderModule (its print
+    // services reuse OrderService.getBillVariables for billing tags), so the two
+    // modules reference each other — NestJS needs forwardRef on both sides.
+    forwardRef(() => RadiologyModule),
     RegistrationSettingsModule,
     ReferralCreditModule,
     CommunicationModule,

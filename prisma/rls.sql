@@ -1331,6 +1331,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS orders_tenant_code_active_unique
 CREATE UNIQUE INDEX IF NOT EXISTS orders_tenant_order_barcode_active_unique
   ON orders (tenant_id, order_id_barcode) WHERE deleted_at IS NULL;
 
+-- A combined order's parent has at most one ACTIVE child per section
+-- (one DIAGNOSTICS + one RADIOLOGY). Partial so soft-deleted children and
+-- non-child rows (parent_order_id IS NULL) are unconstrained.
+CREATE UNIQUE INDEX IF NOT EXISTS orders_parent_section_active_unique
+  ON orders (parent_order_id, section)
+  WHERE deleted_at IS NULL AND parent_order_id IS NOT NULL;
+
 -- ── order_notes ───────────────────────────────────────────────────────────────
 -- Append-only Order Overview notes (Order / Sample / Tech tabs).
 ALTER TABLE order_notes ENABLE ROW LEVEL SECURITY;
@@ -1348,7 +1355,8 @@ CREATE POLICY order_items_tenant_isolation ON order_items
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());
 
--- Exactly one of branch_lab_test_id / branch_lab_panel_id / direct must be set
+-- Exactly one of branch_lab_test_id / branch_lab_panel_id / branch_radiology_test_id /
+-- branch_radiology_panel_id / direct must be set
 -- per row (an order item is a catalogue test, a catalogue panel, or a free-text
 -- direct entry). Prisma can't express this, so it lives here. Defence in front
 -- of the same check in OrderService.
@@ -1358,6 +1366,8 @@ ALTER TABLE order_items ADD CONSTRAINT order_items_source_exactly_one
   CHECK (
       (CASE WHEN branch_lab_test_id  IS NOT NULL THEN 1 ELSE 0 END)
     + (CASE WHEN branch_lab_panel_id IS NOT NULL THEN 1 ELSE 0 END)
+    + (CASE WHEN branch_radiology_test_id  IS NOT NULL THEN 1 ELSE 0 END)
+    + (CASE WHEN branch_radiology_panel_id IS NOT NULL THEN 1 ELSE 0 END)
     + (CASE WHEN direct              IS NOT NULL THEN 1 ELSE 0 END) = 1
   );
 
@@ -2381,6 +2391,217 @@ CREATE POLICY lab_report_frozen_contents_tenant_isolation ON lab_report_frozen_c
   USING (tenant_id = current_tenant_id())
   WITH CHECK (tenant_id = current_tenant_id());
 
+-- ═══════════════════════════════════════════════════════════════════════════════
+-- RADIOLOGY (New Radiology Flow) — parallel catalogue + processing tree.
+-- Mirrors lab_test / branch_lab_* / order_samples / accession_settings.
+-- ═══════════════════════════════════════════════════════════════════════════════
+
+-- ── radiology_tests ───────────────────────────────────────────────────────────
+-- Tenant rows isolate by tenant_id; SITE_ADMIN templates (tenant_id NULL) readable
+-- under the seed/site-admin NULL context, mirroring lab_test.
+ALTER TABLE radiology_tests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_tests FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_tests_tenant_isolation ON radiology_tests;
+CREATE POLICY radiology_tests_tenant_isolation ON radiology_tests
+  USING (tenant_id = current_tenant_id() OR tenant_id IS NULL)
+  WITH CHECK (
+    tenant_id = current_tenant_id()
+    OR (tenant_id IS NULL AND current_tenant_id() IS NULL)
+  );
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_test_md_name_active_unique
+  ON radiology_tests (tenant_id, master_data_id, test_name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_test_md_code_active_unique
+  ON radiology_tests (tenant_id, master_data_id, test_code) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_test_siteadmin_name_active_unique
+  ON radiology_tests (test_name) WHERE deleted_at IS NULL AND source = 'SITE_ADMIN';
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_test_siteadmin_code_active_unique
+  ON radiology_tests (test_code) WHERE deleted_at IS NULL AND source = 'SITE_ADMIN';
+ALTER TABLE radiology_tests DROP CONSTRAINT IF EXISTS chk_radiology_test_price_max_lte_msrp;
+ALTER TABLE radiology_tests ADD CONSTRAINT chk_radiology_test_price_max_lte_msrp
+  CHECK (price_maximum <= price_msrp);
+ALTER TABLE radiology_tests DROP CONSTRAINT IF EXISTS chk_radiology_test_price_min_lte_max;
+ALTER TABLE radiology_tests ADD CONSTRAINT chk_radiology_test_price_min_lte_max
+  CHECK (price_minimum <= price_maximum);
+ALTER TABLE radiology_tests DROP CONSTRAINT IF EXISTS chk_radiology_test_discount_cap_range;
+ALTER TABLE radiology_tests ADD CONSTRAINT chk_radiology_test_discount_cap_range
+  CHECK (discount_cap_pct BETWEEN 0 AND 100);
+
+-- ── radiology_panels ──────────────────────────────────────────────────────────
+ALTER TABLE radiology_panels ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_panels FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_panels_tenant_isolation ON radiology_panels;
+CREATE POLICY radiology_panels_tenant_isolation ON radiology_panels
+  USING (tenant_id = current_tenant_id() OR tenant_id IS NULL)
+  WITH CHECK (
+    tenant_id = current_tenant_id()
+    OR (tenant_id IS NULL AND current_tenant_id() IS NULL)
+  );
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_panel_md_name_active_unique
+  ON radiology_panels (tenant_id, master_data_id, panel_name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_panel_md_code_active_unique
+  ON radiology_panels (tenant_id, master_data_id, panel_code) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_panel_siteadmin_name_active_unique
+  ON radiology_panels (panel_name) WHERE deleted_at IS NULL AND source = 'SITE_ADMIN';
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_panel_siteadmin_code_active_unique
+  ON radiology_panels (panel_code) WHERE deleted_at IS NULL AND source = 'SITE_ADMIN';
+ALTER TABLE radiology_panels DROP CONSTRAINT IF EXISTS chk_radiology_panel_price_max_lte_msrp;
+ALTER TABLE radiology_panels ADD CONSTRAINT chk_radiology_panel_price_max_lte_msrp
+  CHECK (price_maximum <= price_msrp);
+ALTER TABLE radiology_panels DROP CONSTRAINT IF EXISTS chk_radiology_panel_price_min_lte_max;
+ALTER TABLE radiology_panels ADD CONSTRAINT chk_radiology_panel_price_min_lte_max
+  CHECK (price_minimum <= price_maximum);
+
+-- ── radiology_panel_tests ─────────────────────────────────────────────────────
+ALTER TABLE radiology_panel_tests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_panel_tests FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_panel_tests_tenant_isolation ON radiology_panel_tests;
+CREATE POLICY radiology_panel_tests_tenant_isolation ON radiology_panel_tests
+  USING (tenant_id = current_tenant_id() OR tenant_id IS NULL)
+  WITH CHECK (
+    tenant_id = current_tenant_id()
+    OR (tenant_id IS NULL AND current_tenant_id() IS NULL)
+  );
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_panel_test_active_unique
+  ON radiology_panel_tests (radiology_panel_id, radiology_test_id) WHERE deleted_at IS NULL;
+
+-- ── branch_radiology_tests ────────────────────────────────────────────────────
+ALTER TABLE branch_radiology_tests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE branch_radiology_tests FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS branch_radiology_tests_tenant_isolation ON branch_radiology_tests;
+CREATE POLICY branch_radiology_tests_tenant_isolation ON branch_radiology_tests
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS branch_radiology_test_default_per_source_unique
+  ON branch_radiology_tests (tenant_id, branch_id, list_id, source_radiology_test_id)
+  WHERE is_default AND deleted_at IS NULL;
+ALTER TABLE branch_radiology_tests DROP CONSTRAINT IF EXISTS chk_branch_radiology_test_price_max_lte_msrp;
+ALTER TABLE branch_radiology_tests ADD CONSTRAINT chk_branch_radiology_test_price_max_lte_msrp
+  CHECK (price_maximum <= price_msrp);
+ALTER TABLE branch_radiology_tests DROP CONSTRAINT IF EXISTS chk_branch_radiology_test_price_min_lte_max;
+ALTER TABLE branch_radiology_tests ADD CONSTRAINT chk_branch_radiology_test_price_min_lte_max
+  CHECK (price_minimum <= price_maximum);
+ALTER TABLE branch_radiology_tests DROP CONSTRAINT IF EXISTS chk_branch_radiology_test_discount_cap_range;
+ALTER TABLE branch_radiology_tests ADD CONSTRAINT chk_branch_radiology_test_discount_cap_range
+  CHECK (discount_cap_pct BETWEEN 0 AND 100);
+
+-- ── branch_radiology_test_lists ───────────────────────────────────────────────
+ALTER TABLE branch_radiology_test_lists ENABLE ROW LEVEL SECURITY;
+ALTER TABLE branch_radiology_test_lists FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS branch_radiology_test_lists_tenant_isolation ON branch_radiology_test_lists;
+CREATE POLICY branch_radiology_test_lists_tenant_isolation ON branch_radiology_test_lists
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS branch_radiology_test_list_name_active_unique
+  ON branch_radiology_test_lists (tenant_id, branch_id, name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS branch_radiology_test_list_default_active_unique
+  ON branch_radiology_test_lists (tenant_id, branch_id) WHERE is_default AND deleted_at IS NULL;
+
+-- ── branch_radiology_panels ───────────────────────────────────────────────────
+ALTER TABLE branch_radiology_panels ENABLE ROW LEVEL SECURITY;
+ALTER TABLE branch_radiology_panels FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS branch_radiology_panels_tenant_isolation ON branch_radiology_panels;
+CREATE POLICY branch_radiology_panels_tenant_isolation ON branch_radiology_panels
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS branch_radiology_panel_default_per_source_unique
+  ON branch_radiology_panels (tenant_id, branch_id, list_id, source_radiology_panel_id)
+  WHERE is_default AND deleted_at IS NULL;
+ALTER TABLE branch_radiology_panels DROP CONSTRAINT IF EXISTS chk_branch_radiology_panel_price_max_lte_msrp;
+ALTER TABLE branch_radiology_panels ADD CONSTRAINT chk_branch_radiology_panel_price_max_lte_msrp
+  CHECK (price_maximum <= price_msrp);
+ALTER TABLE branch_radiology_panels DROP CONSTRAINT IF EXISTS chk_branch_radiology_panel_price_min_lte_max;
+ALTER TABLE branch_radiology_panels ADD CONSTRAINT chk_branch_radiology_panel_price_min_lte_max
+  CHECK (price_minimum <= price_maximum);
+
+-- ── branch_radiology_panel_tests ──────────────────────────────────────────────
+ALTER TABLE branch_radiology_panel_tests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE branch_radiology_panel_tests FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS branch_radiology_panel_tests_tenant_isolation ON branch_radiology_panel_tests;
+CREATE POLICY branch_radiology_panel_tests_tenant_isolation ON branch_radiology_panel_tests
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS branch_radiology_panel_test_active_unique
+  ON branch_radiology_panel_tests (tenant_id, branch_radiology_panel_id, branch_radiology_test_id)
+  WHERE deleted_at IS NULL;
+
+-- ── branch_radiology_panel_lists ──────────────────────────────────────────────
+ALTER TABLE branch_radiology_panel_lists ENABLE ROW LEVEL SECURITY;
+ALTER TABLE branch_radiology_panel_lists FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS branch_radiology_panel_lists_tenant_isolation ON branch_radiology_panel_lists;
+CREATE POLICY branch_radiology_panel_lists_tenant_isolation ON branch_radiology_panel_lists
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS branch_radiology_panel_list_name_active_unique
+  ON branch_radiology_panel_lists (tenant_id, branch_id, name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS branch_radiology_panel_list_default_active_unique
+  ON branch_radiology_panel_lists (tenant_id, branch_id) WHERE is_default AND deleted_at IS NULL;
+
+-- ── radiology_reporting_doctors ───────────────────────────────────────────────
+ALTER TABLE radiology_reporting_doctors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_reporting_doctors FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_reporting_doctors_tenant_isolation ON radiology_reporting_doctors;
+CREATE POLICY radiology_reporting_doctors_tenant_isolation ON radiology_reporting_doctors
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_reporting_doctor_regno_active_unique
+  ON radiology_reporting_doctors (tenant_id, registration_no) WHERE deleted_at IS NULL;
+
+-- ── radiology_outsource_centers ───────────────────────────────────────────────
+ALTER TABLE radiology_outsource_centers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_outsource_centers FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_outsource_centers_tenant_isolation ON radiology_outsource_centers;
+CREATE POLICY radiology_outsource_centers_tenant_isolation ON radiology_outsource_centers
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_outsource_center_name_active_unique
+  ON radiology_outsource_centers (tenant_id, center_name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_outsource_center_code_active_unique
+  ON radiology_outsource_centers (tenant_id, code) WHERE deleted_at IS NULL;
+
+-- ── radiology_studies ─────────────────────────────────────────────────────────
+ALTER TABLE radiology_studies ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_studies FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_studies_tenant_isolation ON radiology_studies;
+CREATE POLICY radiology_studies_tenant_isolation ON radiology_studies
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_studies_tenant_study_no_active_unique
+  ON radiology_studies (tenant_id, study_no) WHERE deleted_at IS NULL;
+
+-- ── radiology_study_status_history ────────────────────────────────────────────
+ALTER TABLE radiology_study_status_history ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_study_status_history FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_study_status_history_tenant_isolation ON radiology_study_status_history;
+CREATE POLICY radiology_study_status_history_tenant_isolation ON radiology_study_status_history
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── radiology_settings ────────────────────────────────────────────────────────
+ALTER TABLE radiology_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_settings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_settings_tenant_isolation ON radiology_settings;
+CREATE POLICY radiology_settings_tenant_isolation ON radiology_settings
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── radiology_certificates ────────────────────────────────────────────────────
+ALTER TABLE radiology_certificates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_certificates FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_certificates_tenant_isolation ON radiology_certificates;
+CREATE POLICY radiology_certificates_tenant_isolation ON radiology_certificates
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+CREATE UNIQUE INDEX IF NOT EXISTS radiology_certificate_md_name_active_unique
+  ON radiology_certificates (tenant_id, master_data_id, name) WHERE deleted_at IS NULL;
+
+-- ── radiology_certificates_issued ─────────────────────────────────────────────
+ALTER TABLE radiology_certificates_issued ENABLE ROW LEVEL SECURITY;
+ALTER TABLE radiology_certificates_issued FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS radiology_certificates_issued_tenant_isolation ON radiology_certificates_issued;
+CREATE POLICY radiology_certificates_issued_tenant_isolation ON radiology_certificates_issued
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
 -- ── sample_master_entries ─────────────────────────────────────────────────────
 -- Sample Names / Sample Types managed in Accession Settings. Tenant-scoped, never global. The partial unique index is what
 -- stops duplicates: the key ignores capitals, spacing and punctuation (see src/modules/sample-master/sample-key.util.ts).
@@ -2392,3 +2613,30 @@ CREATE POLICY sample_master_entries_tenant_isolation ON sample_master_entries
   WITH CHECK (tenant_id = current_tenant_id());
 CREATE UNIQUE INDEX IF NOT EXISTS sample_master_entries_key_active_unique
   ON sample_master_entries (tenant_id, kind, normalized_key) WHERE deleted_at IS NULL;
+
+-- ── incidents ─────────────────────────────────────────────────────────────────
+-- Incident Reporting & CAPA. Tenant-scoped; branch_id (nullable) narrows to the
+-- branch an incident occurred at. The ref "INC-YYYY-NNNN" is unique per tenant
+-- (plain unique index below spans soft-deleted rows too, so a ref is never reused).
+ALTER TABLE incidents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE incidents FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS incidents_tenant_isolation ON incidents;
+CREATE POLICY incidents_tenant_isolation ON incidents
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── incident_history ──────────────────────────────────────────────────────────
+ALTER TABLE incident_history ENABLE ROW LEVEL SECURITY;
+ALTER TABLE incident_history FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS incident_history_tenant_isolation ON incident_history;
+CREATE POLICY incident_history_tenant_isolation ON incident_history
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());
+
+-- ── incident_attachments ──────────────────────────────────────────────────────
+ALTER TABLE incident_attachments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE incident_attachments FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS incident_attachments_tenant_isolation ON incident_attachments;
+CREATE POLICY incident_attachments_tenant_isolation ON incident_attachments
+  USING (tenant_id = current_tenant_id())
+  WITH CHECK (tenant_id = current_tenant_id());

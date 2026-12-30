@@ -1,0 +1,31 @@
+meta {
+  name: 02 List Incidents
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/incident-reports?page=1&limit=1000&group=all
+  body: none
+  auth: bearer
+}
+
+params:query {
+  page: 1
+  limit: 1000
+  group: all
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  The tenant's incident register, newest first (paginated; `data` + `meta`
+  pagination envelope). The screens load the whole register once (`group=all`,
+  large `limit`) and filter on-screen. Server-side filters are also supported:
+  `query`, `group` (all|open|active|done), `status`, `priority`, `branch`,
+  `branchId`, `department`, `category`, `subcategory`, `assignedToUserId`,
+  `reportedBy`, `resolvedBy`, and the `from`/`to`/`resolvedFrom`/`resolvedTo`
+  (YYYY-MM-DD) date ranges. Soft-deleted incidents are excluded. Tenant-scoped.
+}

@@ -1,0 +1,44 @@
+meta {
+  name: 48 Sync Radiology Panel To Branches
+  type: http
+  seq: 48
+}
+
+post {
+  url: {{baseUrl}}/master-data/{{masterDataId}}/radiology-panels/{{radiologyPanelId}}/sync-to-branches
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{businessAdminToken}}
+}
+
+tests {
+  test("2xx sync", function () {
+    expect([200, 201]).to.include(res.getStatus());
+  });
+  test("returns branch + list copy counts", function () {
+    const data = res.getBody() && res.getBody().data;
+    expect(data).to.be.an("object");
+    expect(data.branchesUpdated).to.be.a("number");
+    expect(data.branchesDeleted).to.be.a("number");
+    expect(data.listCopiesUpdated).to.be.a("number");
+    expect(data.listRefreshFailures).to.be.a("number");
+  });
+  test("refreshed at least one branch Radiology Panel List copy", function () {
+    const data = res.getBody() && res.getBody().data;
+    expect(data.listCopiesUpdated).to.be.at.least(1);
+  });
+}
+
+docs {
+  Radiology panel live-sync verify 2 — the NEW endpoint and the fix for this
+  feature. After editing a Master Data panel (step 47), the frontend auto-calls this
+  (no manual "Import Master Data"), mirroring the lab + radiology-test
+  `sync-to-branches`. For every branch holding a copy: the Branch Master Data panel
+  is fully overwritten + its membership rebuilt onto the branch's test copies, and
+  the operational `BranchRadiologyPanel` list copies are refreshed (members rebuilt,
+  branch-customised list price kept). Response: { branchesUpdated, branchesDeleted,
+  listCopiesUpdated, listRefreshFailures }.
+}

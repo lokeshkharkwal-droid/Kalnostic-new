@@ -337,16 +337,27 @@ describe('ReRunService.raise — nothing is recorded for a refused Re-run', () =
           .mockRejectedValue(
             new LabReportRerunNotAllowedException('r1', 'APPROVED', ALLOWED),
           )
-      : jest.fn().mockResolvedValue(undefined);
+      : // The real reset runs the request's writes inside its own transaction.
+        jest.fn(
+          async (
+            _id: string,
+            _tenant: string,
+            _branch: string,
+            _actor: string,
+            withinTx?: (tx: unknown) => Promise<void>,
+          ) => withinTx?.({ reRunRequest: { create } }),
+        );
     const recordWorklistHistory = jest.fn().mockResolvedValue(undefined);
     const svc = new ReRunService(
       {
         labReport: {
           findFirst: jest.fn().mockResolvedValue({ id: 'r1' }),
         },
-        reRunRequest: { create },
       } as never,
-      { resetForRerun, recordWorklistHistory } as never,
+      {
+        resetForRerun,
+        recordRerunRequestedInTx: recordWorklistHistory,
+      } as never,
     );
     return { svc, create, resetForRerun, recordWorklistHistory };
   }

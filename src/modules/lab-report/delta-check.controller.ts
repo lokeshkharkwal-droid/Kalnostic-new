@@ -24,6 +24,8 @@ import type { ActiveProfile } from '../auth/decorators/current-profile.decorator
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
+import { ReportDepartmentGuard } from './access/report-department.guard';
+import { UserDepartmentScopeService } from '../department/user-department-scope.service';
 
 /**
  * Delta Check worklist endpoints (LABORATORY.docx §8.4). Raising a check lives
@@ -34,12 +36,13 @@ import { Audit } from '../../common/decorators/audit.decorator';
  * Resolved).
  */
 @Controller('delta-checks')
-@UseGuards(ReportBranchScopeGuard, PermissionGuard)
+@UseGuards(ReportBranchScopeGuard, ReportDepartmentGuard, PermissionGuard)
 @ReportBranchScope({ entity: 'deltaCheck' })
 export class DeltaCheckController {
   constructor(
     private readonly deltaCheckService: DeltaCheckService,
     private readonly branchAccess: TechnicianBranchAccessService,
+    private readonly departments: UserDepartmentScopeService,
   ) {}
 
   @Get()
@@ -56,6 +59,10 @@ export class DeltaCheckController {
       profile,
       query.branchId,
       PERMISSION_KEYS.LAB_ACCESS_DELTA_LIST,
+    );
+    scope.departmentIds = await this.departments.resolveDepartmentIds(
+      tenantId,
+      personId,
     );
     return this.deltaCheckService.findAll(tenantId, scope, {
       dateFrom: query.dateFrom,

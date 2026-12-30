@@ -182,6 +182,18 @@ export class InvalidPanelMemberSelectionException extends KaltrosException {
   }
 }
 
+/** 422 — one or more branch radiology tests do not exist in the caller's tenant. */
+export class OrderBranchRadiologyTestNotFoundException extends KaltrosException {
+  constructor(ids: string[]) {
+    super(
+      'ORDER_BRANCH_RADIOLOGY_TEST_NOT_FOUND',
+      'One or more branch radiology tests do not exist in this tenant',
+      { ids },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
 /**
  * 422 — a lab panel on the order has NO active member tests (every member's
  * `BranchLabTest` is disabled, `isActive = false`), so there is nothing that can
@@ -194,6 +206,18 @@ export class OrderPanelAllTestsDisabledException extends KaltrosException {
       'ORDER_PANEL_ALL_TESTS_DISABLED',
       `All tests in this lab panel are disabled. Please remove this lab panel ${panelName} from the order.`,
       { panelId, panelName },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/** 422 — one or more branch radiology panels do not exist in the caller's tenant. */
+export class OrderBranchRadiologyPanelNotFoundException extends KaltrosException {
+  constructor(ids: string[]) {
+    super(
+      'ORDER_BRANCH_RADIOLOGY_PANEL_NOT_FOUND',
+      'One or more branch radiology panels do not exist in this tenant',
+      { ids },
       HttpStatus.UNPROCESSABLE_ENTITY,
     );
   }
@@ -561,6 +585,91 @@ export class PartialRefundNotAllowedException extends KaltrosException {
       'PARTIAL_REFUND_NOT_ALLOWED',
       'Partial refunds are disabled for this branch — refund the full refundable amount',
       { requiredAmount, attempted },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — a combined pay-all / refund-all was requested for an order that is not a
+ * combined order (it has no CHILD sub-orders). Only a PARENT order (or one of its
+ * children) can be settled/refunded across sub-orders in one call.
+ */
+export class NotACombinedOrderException extends KaltrosException {
+  constructor(id: string) {
+    super(
+      'NOT_A_COMBINED_ORDER',
+      'This order has no sub-orders to settle together',
+      { id },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — a combined pay-all / refund-all body is malformed: a pay-all must supply
+ * exactly one of `totalAmount` or `allocations` and a positive amount to collect;
+ * a refund-all must supply at least one positive refund amount.
+ */
+export class CombinedPaymentInvalidException extends KaltrosException {
+  constructor(reason: string) {
+    super(
+      'COMBINED_PAYMENT_INVALID',
+      reason,
+      { reason },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — an allocation in a combined pay-all / refund-all references an `orderId`
+ * that is not an eligible CHILD sub-order of the target parent (wrong order, a
+ * cancelled sub-order, or not under this parent).
+ */
+export class SubOrderNotInParentException extends KaltrosException {
+  constructor(parentId: string, orderId: string) {
+    super(
+      'SUB_ORDER_NOT_IN_PARENT',
+      'One of the selected sub-orders does not belong to this order',
+      { parentId, orderId },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — a sub-order's allocated payment in a combined pay-all exceeds that
+ * sub-order's pending balance (no sub-order may be overpaid).
+ */
+export class SubOrderOverpaymentException extends KaltrosException {
+  constructor(orderId: string, pending: number, attempted: number) {
+    super(
+      'SUB_ORDER_OVERPAYMENT',
+      'A sub-order payment exceeds its pending balance',
+      { orderId, pending, attempted },
+      HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+}
+
+/**
+ * 422 — an edit tried to add tests from the OTHER service section (e.g. a
+ * diagnostic test onto a radiology order) to an order whose bill can no longer be
+ * safely re-partitioned across its diagnostic + radiology sub-orders. This is only
+ * allowed while the order is still unbilled: no payment has been collected, no
+ * refund has been issued, and no order-level discount is in play (the bill would
+ * otherwise have to be re-split from an edit form that only loaded one section).
+ * The operator should finalize the current order and raise the other section as a
+ * separate order instead. Mirrors the "drafts & unpaid only" scope.
+ */
+export class CrossSectionEditNotAllowedException extends KaltrosException {
+  constructor(reason: string) {
+    super(
+      'CROSS_SECTION_EDIT_NOT_ALLOWED',
+      `Can't add tests from the other section to this order: ${reason}. ` +
+        'Finalize this order and create a separate order for the other section.',
+      { reason },
       HttpStatus.UNPROCESSABLE_ENTITY,
     );
   }

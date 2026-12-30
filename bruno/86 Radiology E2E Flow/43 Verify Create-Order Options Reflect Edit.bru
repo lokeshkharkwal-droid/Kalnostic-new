@@ -1,0 +1,46 @@
+meta {
+  name: 43 Verify Create-Order Options Reflect Edit
+  type: http
+  seq: 43
+}
+
+get {
+  url: {{baseUrl}}/branch-radiology-tests/options?search={{syncName}}&page=1&limit=20
+  body: none
+  auth: bearer
+}
+
+params:query {
+  search: {{syncName}}
+  page: 1
+  limit: 20
+}
+
+auth:bearer {
+  token: {{operatorToken}}
+}
+
+tests {
+  test("200 OK", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("Create-Order radiology selector reflects the edited test", function () {
+    const body = res.getBody() && res.getBody().data;
+    const list = Array.isArray(body) ? body : (body && body.data) || [];
+    const match = list.find(function (o) { return o.id === bru.getVar("branchRadiologyTestId"); });
+    expect(match, "edited test is selectable in Create Order").to.be.an("object");
+    // Options are a lightweight picker: `name` = testName, plus modality (no code,
+    // mirroring the lab create-order selector). Searching is by name.
+    expect(match.name).to.equal(bru.getVar("syncName"));
+    expect(match.modality).to.equal(bru.getVar("syncModality"));
+  });
+}
+
+docs {
+  Radiology live-sync verify 4 — the Create-Order radiology picker
+  (`GET /branch-radiology-tests/options`, the same endpoint the Registration /
+  Create-Order screen calls) returns the edited test with its new name + modality,
+  proving the master-data change flows through to the order-creation workflow. The
+  picker searches by `testName` and returns `{ id, name, price, modality, ... }`
+  (no `testCode`) — identical to the lab-test create-order selector.
+}

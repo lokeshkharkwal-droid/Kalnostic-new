@@ -148,6 +148,15 @@ export function allocateInvoiceReceipts(
   return rows;
 }
 
+// The sequencing helper that lays an invoice's source orders Radiology-first,
+// order by order, is shared with the settlement settle allocation — see
+// `common/utils/section-allocation-order.util`. Re-exported here so this module's
+// callers and its spec keep importing it from one place.
+export {
+  sortSourceOrdersForAllocation,
+  type AllocationOrderSort,
+} from '../../../common/utils/section-allocation-order.util';
+
 /** Why a part of an invoice's received money could not be put on an order. */
 export type UnplacedKind =
   /** The order was cancelled or deleted: the money received for its slot has no order to settle. */

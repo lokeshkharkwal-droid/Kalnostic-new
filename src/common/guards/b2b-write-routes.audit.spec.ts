@@ -116,6 +116,7 @@ describe('B2B-reachable write routes — audit', () => {
     'POST /invoices/:id/print',
     'POST /orders/', // permission asserted inside the handler per order type
     'POST /orders/:id/notes',
+    'POST /orders/:id/payments-all', // combined-order pay-all — ungated like the other order writes
     'POST /orders/:id/print',
     'POST /orders/:id/share-bill',
     'POST /orders/:id/share-bill-all',

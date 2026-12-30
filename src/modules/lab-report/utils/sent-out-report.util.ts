@@ -8,6 +8,7 @@ import {
 } from '@prisma/client';
 import {
   LabReportItemRemovedException,
+  LabReportLockedException,
   LabReportNotFoundException,
   LabReportOrderCancelledException,
   LabReportSampleAwaitingException,
@@ -301,7 +302,7 @@ export async function assertReportWritable(
   db: SentOutDb,
   tenantId: string,
   reportId: string,
-  opts: { allowAwaitingSample?: boolean } = {},
+  opts: { allowAwaitingSample?: boolean; refuseLocked?: boolean } = {},
 ): Promise<void> {
   const cancelled = await db.labReport.findFirst({
     where: {
@@ -317,6 +318,7 @@ export async function assertReportWritable(
     where: { id: reportId, tenantId, deletedAt: null },
     select: {
       status: true,
+      isLocked: true,
       branchId: true,
       orderItemId: true,
       memberBranchLabTestId: true,
@@ -325,6 +327,10 @@ export async function assertReportWritable(
     },
   });
   if (!report) throw new LabReportNotFoundException(reportId);
+  // A locked test cannot be edited or progressed until it is unlocked.
+  if (opts.refuseLocked && report.isLocked) {
+    throw new LabReportLockedException(reportId);
+  }
   // The test was removed from the order: the report is kept but frozen.
   if (report.orderItem?.deletedAt) {
     throw new LabReportItemRemovedException(reportId);

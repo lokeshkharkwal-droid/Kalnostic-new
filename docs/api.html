@@ -186,6 +186,25 @@
   <a href="#blp-update">PUT /branch-lab-panels/:id</a>
   <a href="#blp-active">PATCH /branch-lab-panels/:id/active</a>
   <a href="#blp-delete">DELETE /branch-lab-panels/:id</a>
+  <h3>Radiology Catalogue <span style="text-transform:none;letter-spacing:0">(flat; no samples/params)</span></h3>
+  <a href="#rt-create">POST .../radiology-tests</a>
+  <a href="#rt-list">GET .../radiology-tests</a>
+  <a href="#rt-listing">GET .../radiology-tests/listing</a>
+  <a href="#rt-clone">POST .../radiology-tests/clone</a>
+  <a href="#rt-get">GET .../radiology-tests/:id</a>
+  <a href="#rt-update">PATCH .../radiology-tests/:id</a>
+  <a href="#rt-delete">DELETE .../radiology-tests/:id</a>
+  <a href="#rt-sync-branches">POST .../radiology-tests/:id/sync-to-branches</a>
+  <a href="#rt-options">GET /radiology-tests/options</a>
+  <a href="#rt-templates">GET /radiology-tests/templates</a>
+  <a href="#rt-template-clone">POST /radiology-tests/:id/clone</a>
+  <a href="#rt-import">POST /radiology-tests/import</a>
+  <a href="#rt-sync">POST /radiology-tests/sync</a>
+  <a href="#brt-import">POST /branch-radiology-tests/import</a>
+  <a href="#brt-sync">POST /branch-radiology-tests/sync</a>
+  <a href="#brt-list">GET /branch-radiology-tests</a>
+  <a href="#brt-options">GET /branch-radiology-tests/options</a>
+  <a href="#brtl-list">GET /branch-radiology-test-lists</a>
   <h3>Documents</h3>
   <a href="#doc-create">POST /documents</a>
   <a href="#doc-list">GET /documents</a>
@@ -222,6 +241,14 @@
   <a href="#messaging-report-list">GET /messaging-reports/whatsapp|sms</a>
   <a href="#messaging-report-detail">GET /messaging-reports/whatsapp|sms/:id</a>
   <a href="#communication-log-delivery">GET /communications/delivery</a>
+  <h3>Incident Reports <span style="text-transform:none;letter-spacing:0">(Registration › Incident Report)</span></h3>
+  <a href="#incident-list">GET /incident-reports</a>
+  <a href="#incident-lookups">GET /incident-reports/lookups</a>
+  <a href="#incident-create">POST /incident-reports</a>
+  <a href="#incident-get">GET /incident-reports/:id</a>
+  <a href="#incident-update">PATCH /incident-reports/:id</a>
+  <a href="#incident-status">POST /incident-reports/:id/status</a>
+  <a href="#incident-delete">DELETE /incident-reports/:id</a>
 </nav>
 <main>
 
@@ -629,6 +656,45 @@ additionally enforces an <b>ownership rule</b> in the service.</div>
   <tr><td>GET /referral-doctors/:id/edit-history</td><td>Business JWT</td><td><code>branch_admin:referrals__update_referral_doctor</code> (same as the update) — the referral doctor's Edit History Log, newest version first (<code>page</code>, <code>limit</code> default 10 / max 50): <code>{id, versionNo, changedAt, changedBy:{id,name}|null, changedFields[]}</code>. One append-only entry per <code>PATCH /referral-doctors/:id</code> that changed at least one stored field (field keys, e.g. <code>mobileNumber</code>, <code>attachment</code>, <code>labTestList</code>); a no-op save records nothing. Stored in <code>referral_edit_logs</code> + junction <code>referral_doctor_edit_logs</code>. 404 if missing / deleted / another tenant's</td></tr>
   <tr><td>GET /external-referrals/:id/edit-history</td><td>Business JWT</td><td><code>branch_admin:referrals__update_external_referral_user</code> (same as the update) — the external referral's Edit History Log, newest version first (<code>page</code>, <code>limit</code> default 10 / max 50): <code>{id, versionNo, changedAt, changedBy:{id,name}|null, changedFields[]}</code>. One append-only entry per <code>PATCH /external-referrals/:id</code> that changed at least one stored field (field keys, e.g. <code>mobileNumber</code>, <code>attachment</code>, <code>labTestList</code>); a no-op save records nothing. Stored in <code>referral_edit_logs</code> + junction <code>external_referral_edit_logs</code>. 404 if missing / deleted / another tenant's</td></tr>
   <tr><td>GET /internal-referrals/:id/edit-history</td><td>Business JWT</td><td><code>branch_admin:referrals__update_internal_referral_user</code> (same as the update) — the internal referral's Edit History Log, newest version first (<code>page</code>, <code>limit</code> default 10 / max 50): <code>{id, versionNo, changedAt, changedBy:{id,name}|null, changedFields[]}</code>. One append-only entry per <code>PATCH /internal-referrals/:id</code> that changed at least one stored field (field keys, e.g. <code>mobileNumber</code>, <code>attachment</code>, <code>labTestList</code>); a no-op save records nothing. Stored in <code>referral_edit_logs</code> + junction <code>internal_referral_edit_logs</code>. 404 if missing / deleted / another tenant's</td></tr>
+  <tr><td>POST /siteadmin/radiology-tests</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ (global radiology template, flat)</td></tr>
+  <tr><td>GET /siteadmin/radiology-tests</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ (global radiology templates)</td></tr>
+  <tr><td>GET /siteadmin/radiology-tests/options</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ ({id,name}[] template options)</td></tr>
+  <tr><td>GET /siteadmin/radiology-tests/:id</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ (global radiology template)</td></tr>
+  <tr><td>PATCH /siteadmin/radiology-tests/:id</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ (global radiology template)</td></tr>
+  <tr><td>DELETE /siteadmin/radiology-tests/:id</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ (global radiology template)</td></tr>
+  <tr><td>POST /master-data/:masterDataId/radiology-tests</td><td>Business JWT</td><td><b>required</b> <code>business_admin:master_data__add_test</code> (reuses the master-data test keys; admins bypass)</td></tr>
+  <tr><td>GET /master-data/:masterDataId/radiology-tests</td><td>Business JWT</td><td>master-data management (no per-route guard)</td></tr>
+  <tr><td>GET /master-data/:masterDataId/radiology-tests/listing</td><td>Business JWT</td><td>master-data management (no per-route guard)</td></tr>
+  <tr><td>POST /master-data/:masterDataId/radiology-tests/clone</td><td>Business JWT</td><td><b>required</b> <code>business_admin:master_data__duplicate_test</code> (clone all into a target master data → {copied,skipped})</td></tr>
+  <tr><td>GET /master-data/:masterDataId/radiology-tests/:radiologyTestId</td><td>Business JWT</td><td>master-data management (no per-route guard)</td></tr>
+  <tr><td>PATCH /master-data/:masterDataId/radiology-tests/:radiologyTestId</td><td>Business JWT</td><td><b>required</b> <code>business_admin:master_data__update_test</code></td></tr>
+  <tr><td>DELETE /master-data/:masterDataId/radiology-tests/:radiologyTestId</td><td>Business JWT</td><td><b>required</b> <code>business_admin:master_data__delete_test</code></td></tr>
+  <tr><td>POST /master-data/:masterDataId/radiology-tests/:radiologyTestId/sync-to-branches</td><td>Business JWT</td><td><b>required</b> <code>master_data__update_test</code> · "second API" of the edit→sync flow: propagate this tenant radiology test to every branch that holds a copy — Branch Master Data copy + its Radiology Test List rows (business-owned fields overwrite, branch-editable preserved; a deleted test is removed). New tests aren't pushed → {branchesUpdated, branchesDeleted, listCopiesUpdated, listRefreshFailures}</td></tr>
+  <tr><td>GET /radiology-tests/options</td><td>Business JWT</td><td>{id,name}[] selector across a branch (optional branchId, search; opt-in pagination)</td></tr>
+  <tr><td>GET /radiology-tests/templates</td><td>Business JWT</td><td>browse Site Admin radiology templates (read-only; optional masterDataId annotates isImported)</td></tr>
+  <tr><td>GET /radiology-tests/templates/:id</td><td>Business JWT</td><td>browse one Site Admin radiology template (read-only)</td></tr>
+  <tr><td>POST /radiology-tests/:id/clone</td><td>Business JWT</td><td>clone a Site Admin radiology template into the tenant (body: masterDataId)</td></tr>
+  <tr><td>POST /radiology-tests/import</td><td>Business JWT</td><td>bulk-import Site Admin radiology templates into a master data (body: masterDataId, templateIds[] → {imported,skipped,failed})</td></tr>
+  <tr><td>POST /radiology-tests/sync</td><td>Business JWT</td><td>re-pull previously-imported radiology tests from Site Admin (full overwrite; body: masterDataId, radiologyTestIds?)</td></tr>
+  <tr><td>POST /branch-radiology-tests/import</td><td>Business JWT</td><td>materialize selected master-data radiology tests into a branch Radiology Test List (default Walk-in; body: radiologyTestIds[], listId? → {copied,updated,skipped})</td></tr>
+  <tr><td>POST /branch-radiology-tests/import-by-filter</td><td>Business JWT</td><td>"select all" import of every matching master-data radiology test (body: search/department/category/subCategory/listId)</td></tr>
+  <tr><td>POST /branch-radiology-tests/sync</td><td>Business JWT</td><td>re-snapshot branch radiology tests from master data (all or selected ids; body: branchRadiologyTestIds?, listId? → {synced,deleted,skipped})</td></tr>
+  <tr><td>POST /branch-radiology-tests/:id/duplicate</td><td>Business JWT</td><td>create an independent variant in the same group (non-default duplicate)</td></tr>
+  <tr><td>PATCH /branch-radiology-tests/:id/default</td><td>Business JWT</td><td>mark this row the variant group's default (used for order creation)</td></tr>
+  <tr><td>GET /branch-radiology-tests</td><td>Business JWT</td><td>list a pricing-list tab's rows (search + modality + status + <code>listId</code>; each row carries <code>listPrice</code>; omitted listId = Walk-in)</td></tr>
+  <tr><td>GET /branch-radiology-tests/by-branch</td><td>Business JWT</td><td>list a specific branch's rows for a caller with no active branch (required <code>branchId</code>, verified against tenant)</td></tr>
+  <tr><td>GET /branch-radiology-tests/options</td><td>Business JWT</td><td>Create-Order picker options (active default-variant rows; search/listId/preferredOnly)</td></tr>
+  <tr><td>GET /branch-radiology-tests/:id</td><td>Business JWT</td><td>get one branch radiology test</td></tr>
+  <tr><td>PUT /branch-radiology-tests/:id</td><td>Business JWT</td><td>edit branch-tunable fields (pricing/flags/TAT/schedule/notes/active)</td></tr>
+  <tr><td>PATCH /branch-radiology-tests/:id/active</td><td>Business JWT</td><td>enable/disable a branch radiology test</td></tr>
+  <tr><td>DELETE /branch-radiology-tests/:id</td><td>Business JWT</td><td>soft-delete a branch radiology test</td></tr>
+  <tr><td>GET /branch-radiology-test-lists</td><td>Business JWT</td><td>list the branch's Radiology Test Lists (pricing-list tabs; default Walk-in first)</td></tr>
+  <tr><td>GET /branch-radiology-test-lists/by-branch</td><td>Business JWT</td><td>list a specific branch's Radiology Test Lists (required <code>branchId</code>, verified against tenant)</td></tr>
+  <tr><td>GET /branch-radiology-test-lists/options</td><td>Business JWT</td><td>{id,name,isDefault}[] for the list selectors</td></tr>
+  <tr><td>POST /branch-radiology-test-lists</td><td>Business JWT</td><td><b>required</b> <code>branch_admin:lab_test_list__add_lab_test_list</code> (reuses the lab test-list keys; seeded from Walk-in: copyPriceFrom + priceType + copyPercentage)</td></tr>
+  <tr><td>POST /branch-radiology-test-lists/:id/clone</td><td>Business JWT</td><td><b>required</b> <code>branch_admin:lab_test_list__clone_list</code> (deep-copy a list + rows/prices)</td></tr>
+  <tr><td>PATCH /branch-radiology-test-lists/:id</td><td>Business JWT</td><td><b>required</b> <code>branch_admin:lab_test_list__rename_list</code> (rename; unique per branch)</td></tr>
+  <tr><td>DELETE /branch-radiology-test-lists/:id</td><td>Business JWT</td><td><b>required</b> <code>branch_admin:lab_test_list__delete_test_list</code> (soft-delete a list + rows; blocked for default Walk-in)</td></tr>
   <tr><td>POST /siteadmin/departments</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:write</code> · CONTENT_ADMIN+ (global template, code SA-Dep-{n})</td></tr>
   <tr><td>GET /siteadmin/departments</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ (global templates)</td></tr>
   <tr><td>GET /siteadmin/departments/:id</td><td>SiteAdmin JWT</td><td><b>required</b> <code>master-data:read</code> · CONTENT_ADMIN+ (global template)</td></tr>
@@ -1016,8 +1082,8 @@ Credentials are enabled by staff (below); patients never self-register here.</p>
   <p><strong>Portal login shown to staff.</strong> <code>GET /api/v1/patients/:id</code> also returns <code>portalLogin: { identifier, type }</code> (<code>type</code> is <code>MOBILE</code>, <code>EMAIL</code> or <code>USERNAME</code>: her login mobile, else email, else generated <code>PTL-</code> username) or <code>null</code> when she has no account or no login yet (for example a draft) or her account is a staff member's. Never the password. The staff overview shows it as "Portal Login".</p>
   <p><strong>Draft patients get no login yet.</strong> A patient saved with <code>status: "DRAFT"</code> still gets her account (identity) but no portal login and no lab enrolment, and <code>patient.created</code> is not raised. She is completed by an edit that sets <code>status: "CREATED"</code> (Register Patient) or by her first real order (<code>status: "ORDER"</code>, created or finalized from a draft order); then the login is created on her existing account, never a second one. Portal reads never list a draft patient. A draft on a staff member's mobile still returns <code>loginNumber: { status: 'blocked', reason: 'STAFF_ACCOUNT' }</code>, and so does the completing edit.</p>
   <p><strong>Refused for a patient linked to a staff member's account.</strong> If the patient's own platform account is a staff member's, this (and <code>POST /patients/:id/login-credentials/reset</code>) answers 409 <code>PATIENT_LINKED_TO_STAFF_ACCOUNT</code> and writes nothing: the staff account is not marked "patient", not enrolled, and its password is never overwritten. The <code>enable-patient-login</code> backfill skips and reports these patients the same way.</p>
-  <p><strong>Also runs automatically on patient registration.</strong> Every <code>POST /api/v1/patients</code> (and the quotation + Create-Order inline patient, which share the same creation path) now auto-provisions this login after the patient commits — fire-and-forget, so it never blocks or rolls back registration. When a <strong>new</strong> login is generated and the patient has an <code>email</code>, a credentials email (login URL <code>FRONTEND_URL/patient/login</code>, login id, temp password, change-password reminder) is queued via the Exchange gateway. An already-existing login is only enrolled in the tenant — no email. No email on record → login created, email skipped. Existing patients/logins are unaffected.</p>
-  <p><strong>Family members.</strong> <code>POST /api/v1/patients/:id/family-members</code> also gives the new member her own login (separate path: new identity, never the head's, no email; if the <code>mobile</code> sent is her own number, meaning a valid mobile that differs from the head's and that no other identity or login holds, it is stored on her identity and she signs in with it, otherwise she gets a generated <code>PTL-XXXXXX</code> username). Its response adds <code>portalLogin: { "username": "PTL-K7H4M2" }</code> where <code>username</code> is the identifier she signs in with (the <code>PTL-</code> username or her own mobile number), or <code>null</code> if it could not be created; <code>GET …/family-members</code> returns <code>member.portalUsername</code> (generated usernames only). Patients with no identity (no <code>personId</code>, no phone/email) are skipped by the automatic step. The same Add Family Member request repeated within 30 seconds (same head, name, relationship and mobile) returns the member it already created instead of adding a second one.</p>
+  <p><strong>Also runs automatically on patient registration.</strong> Every <code>POST /api/v1/patients</code> (and the quotation + Create-Order inline patient, which share the same creation path) now auto-provisions this login after the patient commits — fire-and-forget, so it never blocks or rolls back registration. When a <strong>new</strong> login is generated and the patient has an <code>email</code>, a credentials email (login URL <code>FRONTEND_URL/patient/login</code>, login id, temp password, change-password reminder) is queued via the Exchange gateway. An already-existing login is only enrolled in the tenant — no email. No email on record → login created, email skipped. A patient with neither a phone nor an email (e.g. a B2B or walk-in patient registered with no mobile) STILL gets a login (decided 2026-12-29), keyed on a generated <code>PTL-XXXXXX</code> username; with no delivery channel the credentials are not emailed — staff read the username from the patient's login-management view (temp password <code>Password@123</code>). Existing patients/logins are unaffected.</p>
+  <p><strong>Family members.</strong> <code>POST /api/v1/patients/:id/family-members</code> also gives the new member her own login (separate path: new identity, never the head's, no email; if the <code>mobile</code> sent is her own number, meaning a valid mobile that differs from the head's and that no other identity or login holds, it is stored on her identity and she signs in with it, otherwise she gets a generated <code>PTL-XXXXXX</code> username). Its response adds <code>portalLogin: { "username": "PTL-K7H4M2" }</code> where <code>username</code> is the identifier she signs in with (the <code>PTL-</code> username or her own mobile number), or <code>null</code> if it could not be created; <code>GET …/family-members</code> returns <code>member.portalUsername</code> (generated usernames only). The automatic step on <code>POST /patients</code> now provisions a login for <strong>every</strong> new patient, including one with neither phone nor email (she gets a generated <code>PTL-XXXXXX</code> username); family members and migrated rows are created outside that path and keep their own login handling. The same Add Family Member request repeated within 30 seconds (same head, name, relationship and mobile) returns the member it already created instead of adding a second one.</p>
   <p><strong>No way back to a draft.</strong> <code>PATCH /api/v1/patients/:id</code> with <code>status: "DRAFT"</code> for a patient who is already <code>CREATED</code> is <strong>refused with 409 <code>PATIENT_CANNOT_BECOME_DRAFT</code> and nothing is saved</strong>: a draft is hidden from the patient portal, so the change would lock her out of her login. A patient who is still a draft can be saved as a draft again; <code>DRAFT</code> to <code>CREATED</code> (completing her) is unchanged.</p>
   <p><strong>Mobile edits.</strong> <code>PATCH /api/v1/patients/:id</code> with a changed <code>mobile</code> is <strong>refused with 409 <code>PATIENT_MOBILE_HELD_BY_ANOTHER_ACCOUNT</code> and nothing is saved</strong> when another person's account (a patient of another lab, a staff member, or a deleted account; identity phone and login phone are both checked) already holds the new number; a number her own account holds is fine, and family members and patients with no account are not checked. Otherwise it also moves the patient's login number when: she has a platform account that is not a staff member's and still holds her old number; and no other record of this lab shares the account. Being registered in several labs does not block it, and neither does a different first name on her other records (two people sharing one account both sign in with the new number). The record, account and login are written in one transaction while her account is locked, so two edits at the same moment cannot split them. Otherwise only the patient record changes. The response is the saved patient plus <code>loginNumber: { status, reason? }</code>: <code>moved</code>, <code>not_applicable</code> (mobile unchanged or invalid, or no account) or <code>blocked</code> with a <code>reason</code> (<code>STAFF_ACCOUNT</code>, <code>ACCOUNT_NOT_IN_SYNC</code>, <code>ANOTHER_RECORD_IN_THIS_LAB</code>, <code>NUMBER_IN_USE</code> only for a family member whose number another account holds, <code>SYNC_FAILED</code>); <code>not_applicable</code> also means her own account already holds the new number. A blocked login move never fails the edit; if another account takes the number in the very same instant the whole edit is refused (409, nothing saved). On registration (<code>POST /api/v1/patients</code>) <code>loginNumber: { status: 'blocked', reason: 'STAFF_ACCOUNT' }</code> is returned only when her typed mobile belongs to a staff member (a deleted staff identity or a staff login with no identity phone count too); she then gets her own account without that phone. A mobile edit to a number another active patient of the lab already has is refused with 409 <code>PATIENT_MOBILE_CONFLICT</code> even when it is written differently (<code>98765 43210</code>, <code>+9198765…</code>); family members are exempt. An <code>email</code> that belongs to another person (any lab, any letter case) is refused with 409 <code>PATIENT_EMAIL_CONFLICT</code>, like registration. A changed email also moves her login email, under the same safety rules as the mobile number; otherwise only the patient record changes.</p>
   <p class="lbl">201 response</p>
@@ -2256,6 +2322,206 @@ independently). Exactly one row per group is the <code>isDefault</code> (used fo
   <p>Soft-delete a branch lab panel and its member join rows (frees its panelName/panelCode for re-import).</p>
 </div>
 
+<h2 id="radiology-catalogue">Radiology Catalogue <span style="font-size:13px;color:var(--muted)">(flat imaging tests — mirrors the lab catalogue)</span></h2>
+<div class="note">The radiology catalogue mirrors the lab catalogue one-for-one, but the model is
+<b>FLAT</b>: a radiology test carries <b>no nested samples or result parameters</b> (imaging has no
+specimens/analytes) — the whole payload is a single scalar object. It adds imaging-specific fields
+<code>modality</code> (XRAY·CT·MRI·ULTRASOUND·MAMMOGRAPHY·PET·FLUOROSCOPY·DEXA·OTHER), <code>bodyPart</code>,
+<code>view</code> and <code>isContrast</code>. Tenant radiology tests live inside a <b>master data</b>
+(<code>/master-data/:masterDataId/radiology-tests</code>, tenant/branch from the JWT + parent master data);
+a branch's operational list is <code>/branch-radiology-tests</code> with pricing-list tabs under
+<code>/branch-radiology-test-lists</code>. SiteAdmin keeps global templates at
+<code>/siteadmin/radiology-tests</code> that tenants adopt by clone/import/sync. Because there are no
+radiology-specific RBAC keys, tenant CRUD reuses the master-data test permission keys and branch lists
+reuse the lab test-list keys; audit rows use <code>AuditModule.LAB_TEST</code>.
+<code>testName</code>/<code>testCode</code> are unique <b>per master data</b> among active rows; <code>isActive</code>
+is separate from soft delete (<code>deletedAt</code>).</div>
+
+<div class="ep" id="rt-create">
+  <div><span class="m post">POST</span><span class="path">/api/v1/master-data/:masterDataId/radiology-tests</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Create a flat radiology test; seeds <code>versionHistory</code> v1. RBAC
+  <code>business_admin:master_data__add_test</code> (admins bypass). Conflicts:
+  <span class="pill">409 RADIOLOGY_TEST_NAME_CONFLICT</span> / <span class="pill">409 RADIOLOGY_TEST_CODE_CONFLICT</span>.
+  Price ordering (<code>priceMinimum ≤ priceMaximum ≤ priceMsrp</code>) → <span class="pill">422 VALIDATION_ERROR</span>.
+  <span class="pill">404 MASTER_DATA_NOT_FOUND</span> if the parent master data is missing/other tenant.
+  <code>code</code> is system-set — never send it.</p>
+  <pre>{ "testName":"CT Chest Plain", "testCode":"CT-CHEST-01",
+  "modality":"CT", "bodyPart":"Chest", "view":"Axial", "isContrast":false,
+  "priceMsrp":4500, "priceMaximum":4200, "priceMinimum":3000,
+  "tatMaxValue":24, "tatMaxUnit":"HOURS",
+  "scheduleDays":["MONDAY","TUESDAY"], "scheduleFrom":"08:00", "scheduleTo":"18:00",
+  "isActive":true }</pre>
+</div>
+
+<div class="ep" id="rt-list">
+  <div><span class="m get">GET</span><span class="path">/api/v1/master-data/:masterDataId/radiology-tests?page=1&amp;limit=20</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Paginated list of the master data's radiology tests (full rows). Optional <code>search</code>
+  (testName/testCode), <code>modality</code>, <code>departmentId</code>/<code>categoryId</code>/<code>subCategoryId</code>,
+  <code>status</code> (<code>ACTIVE</code>|<code>INACTIVE</code>). <span class="pill">404 MASTER_DATA_NOT_FOUND</span>.</p>
+</div>
+
+<div class="ep" id="rt-listing">
+  <div><span class="m get">GET</span><span class="path">/api/v1/master-data/:masterDataId/radiology-tests/listing?view=DEFAULT&amp;page=1&amp;limit=20</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Configurable listing screen. <code>view</code> ∈ <code>DEFAULT</code> · <code>BASIC_DETAILS</code> ·
+  <code>PRICING</code> · <code>TAT</code> · <code>FLAGS</code> · <code>NOTES</code> · <code>OVERVIEW</code> (no
+  child-centric views — the flat model has no samples/params). Same <code>search</code>/<code>modality</code>/
+  classification/<code>status</code> filters as the list, plus <code>sortBy</code> (allowlisted) + <code>sortOrder</code>
+  (<code>1</code>|<code>-1</code>). <code>departmentName</code> is resolved in-memory and is not sortable.
+  Invalid <code>view</code>/<code>status</code> → <span class="pill">400 VALIDATION_ERROR</span>.</p>
+</div>
+
+<div class="ep" id="rt-clone">
+  <div><span class="m post">POST</span><span class="path">/api/v1/master-data/:masterDataId/radiology-tests/clone</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Deep-clone all active radiology tests from this master data (the <i>source</i>) into a target master data.
+  RBAC <code>business_admin:master_data__duplicate_test</code>. A source is <b>skipped</b> if its name/code already
+  exists (active) in the target → <code>{ copied, skipped }</code>. Both master data must belong to the caller's
+  tenant (<span class="pill">404 MASTER_DATA_NOT_FOUND</span>).</p>
+  <pre>{ "targetMasterDataId":"md-uuid" }</pre>
+</div>
+
+<div class="ep" id="rt-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/master-data/:masterDataId/radiology-tests/:radiologyTestId</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>One radiology test (flat row + <code>versionHistory</code>). <span class="pill">404 RADIOLOGY_TEST_NOT_FOUND</span>.</p>
+</div>
+
+<div class="ep" id="rt-update">
+  <div><span class="m patch">PATCH</span><span class="path">/api/v1/master-data/:masterDataId/radiology-tests/:radiologyTestId</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Partial update of scalar fields (all optional; omitted left unchanged). RBAC
+  <code>business_admin:master_data__update_test</code>. Price ordering is validated against the merged values
+  → <span class="pill">422 VALIDATION_ERROR</span>; name/code stay unique per master data
+  (<span class="pill">409</span>). <span class="pill">404 RADIOLOGY_TEST_NOT_FOUND</span>.</p>
+</div>
+
+<div class="ep" id="rt-delete">
+  <div><span class="m delete">DELETE</span><span class="path">/api/v1/master-data/:masterDataId/radiology-tests/:radiologyTestId</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Soft-delete a radiology test (sets <code>deletedAt</code>). RBAC
+  <code>business_admin:master_data__delete_test</code>. A soft-deleted name/code is freed for re-use.
+  <span class="pill">404 RADIOLOGY_TEST_NOT_FOUND</span>.</p>
+</div>
+
+<div class="ep" id="rt-sync-branches">
+  <div><span class="m post">POST</span><span class="path">/api/v1/master-data/:masterDataId/radiology-tests/:radiologyTestId/sync-to-branches</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>"Second API" of the Business Admin edit→sync flow — the frontend auto-calls it after every Master
+  Data edit/delete, so no manual "Import Master Data" is needed; mirrors the lab
+  <code>sync-to-branches</code>. RBAC <code>business_admin:master_data__update_test</code>. For every branch
+  that already holds a copy of this tenant test it: (1) overwrites the <b>Branch Master Data</b> copy's
+  business-owned fields (name, display name, code, aka, modality, body part, view, contrast, department,
+  hide-in-order, preference, active, notes) while <b>preserving</b> the branch-editable ones (pricing
+  overrides, TAT, schedule, report template, CMS/outsource/bill-only), bumping its version; and (2)
+  refreshes the branch's operational <b>Radiology Test List</b> (<code>BranchRadiologyTest</code>) copies
+  the same way — TAT inherited only when not customised, a branch-customised list price kept, and
+  <code>isActive</code> followed only when it actually changed. A soft-deleted source removes the copies
+  instead; brand-new tests are not pushed (branches pull those via Import). Each branch runs in its own
+  transaction → <code>{ branchesUpdated, branchesDeleted, listCopiesUpdated, listRefreshFailures }</code>.
+  <span class="pill">404 RADIOLOGY_TEST_NOT_FOUND</span>.</p>
+</div>
+
+<div class="ep" id="rt-options">
+  <div><span class="m get">GET</span><span class="path">/api/v1/radiology-tests/options?page=1&amp;limit=20</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Lightweight <code>{ id, name }</code> selector across the tenant's active radiology tests. Flat route (not
+  nested under a master data). Optional <code>branchId</code>, <code>search</code>; <b>opt-in</b> pagination — omit
+  <code>page</code> for the full array, supply it for a <code>{ data, total, page, limit }</code> envelope.</p>
+</div>
+
+<div class="ep" id="rt-templates">
+  <div><span class="m get">GET</span><span class="path">/api/v1/radiology-tests/templates?page=1&amp;limit=20</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Browse SITE_ADMIN global radiology templates (read-only; <code>source = SITE_ADMIN</code> only). Optional
+  <code>search</code>, <code>modality</code>, <code>status</code>, <code>sortBy</code>/<code>sortOrder</code>, and
+  <code>masterDataId</code> (annotates each row with <code>isImported</code>; with <code>notImportedOnly=true</code>
+  hides already-imported templates). <code>GET /radiology-tests/templates/:id</code> fetches one.</p>
+</div>
+
+<div class="ep" id="rt-template-clone">
+  <div><span class="m post">POST</span><span class="path">/api/v1/radiology-tests/:id/clone</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Clone a SITE_ADMIN radiology template into the tenant. <b>Only <code>masterDataId</code> is in the body</b> —
+  tenant/branch come from the JWT + target master data. Sets <code>source="TENANT"</code>,
+  <code>clonedFromId</code>, fresh <code>versionHistory</code> v1. Conflicts <span class="pill">409</span>;
+  <span class="pill">404 RADIOLOGY_TEST_NOT_FOUND</span> / <span class="pill">404 MASTER_DATA_NOT_FOUND</span>.</p>
+  <pre>{ "masterDataId":"md-uuid" }</pre>
+</div>
+
+<div class="ep" id="rt-import">
+  <div><span class="m post">POST</span><span class="path">/api/v1/radiology-tests/import</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Bulk-import SITE_ADMIN radiology templates into a master data. Body: <code>masterDataId</code> +
+  <code>templateIds</code> (1..500, unique). Each imports in its own transaction (already-imported skipped) →
+  <code>{ imported, skipped, failed }</code>.</p>
+  <pre>{ "masterDataId":"md-uuid", "templateIds":["tpl-uuid"] }</pre>
+</div>
+
+<div class="ep" id="rt-sync">
+  <div><span class="m post">POST</span><span class="path">/api/v1/radiology-tests/sync</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Re-pull previously-imported radiology tests from their SITE_ADMIN templates (full overwrite of the tenant
+  copy; hand-created tests untouched). Body: <code>masterDataId</code> + optional <code>radiologyTestIds</code>
+  (subset) → <code>{ synced, skipped, failed }</code>.</p>
+</div>
+
+<div class="ep" id="brt-import">
+  <div><span class="m post">POST</span><span class="path">/api/v1/branch-radiology-tests/import</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Materialize selected Master Data radiology tests into a branch pricing list (independent snapshots with
+  <code>sourceRadiologyTestId</code> provenance, <code>listPrice</code> = MSRP). <code>listId</code> optional
+  (omit = default <b>Walk-in</b> list, auto-created). Re-import updates existing / adds new →
+  <code>{ copied, updated, skipped }</code>. <span class="pill">400 ACTIVE_BRANCH_REQUIRED</span> /
+  <span class="pill">404 MASTER_DATA_NOT_MAPPED_TO_BRANCH</span> /
+  <span class="pill">404 BRANCH_RADIOLOGY_TEST_LIST_NOT_FOUND</span>. A sibling
+  <code>POST /branch-radiology-tests/import-by-filter</code> imports every match by filter ("select all").</p>
+  <pre>{ "radiologyTestIds":["rt-uuid"], "listId":"list-uuid" }</pre>
+</div>
+
+<div class="ep" id="brt-sync">
+  <div><span class="m post">POST</span><span class="path">/api/v1/branch-radiology-tests/sync</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Re-snapshot branch radiology tests from their source Master Data tests, scoped to one list. Send
+  <code>{}</code> for all, or <code>{ "branchRadiologyTestIds":[…] }</code> for a subset. <b>Overwrite</b>: fields
+  are replaced with current Master Data values (branch edits discarded). Rows whose source is missing are left
+  untouched and counted → <code>{ synced, deleted, skipped }</code>. <code>/branch-radiology-tests/:id/duplicate</code>
+  and <code>/:id/default</code> manage the variant group exactly like branch lab tests.</p>
+</div>
+
+<div class="ep" id="brt-list">
+  <div><span class="m get">GET</span><span class="path">/api/v1/branch-radiology-tests?page=1&amp;limit=20</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Paginated Radiology Test List for the active branch. Optional <code>search</code>, <code>modality</code>,
+  <code>status</code>, <code>listId</code> (tab; omitted = Walk-in); each row carries <code>listPrice</code>.
+  <code>GET /branch-radiology-tests/:id</code> fetches one; <code>PUT /:id</code> edits branch-tunable fields;
+  <code>PATCH /:id/active</code> toggles enable; <code>DELETE /:id</code> soft-deletes.
+  <code>GET /branch-radiology-tests/by-branch?branchId=…</code> serves a Business Admin with no active branch.</p>
+</div>
+
+<div class="ep" id="brt-options">
+  <div><span class="m get">GET</span><span class="path">/api/v1/branch-radiology-tests/options?page=1&amp;limit=10</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Create-Order picker options — the active branch's active default-variant radiology tests only (one orderable
+  row per group). Optional <code>search</code>, <code>listId</code>, <code>preferredOnly</code> (preference tests
+  only when search is empty). <span class="pill">400 ACTIVE_BRANCH_REQUIRED</span>.</p>
+</div>
+
+<div class="ep" id="brtl-list">
+  <div><span class="m get">GET</span><span class="path">/api/v1/branch-radiology-test-lists</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The branch's Radiology Test Lists (pricing-list tabs; default Walk-in first). Mirror of Lab Test Lists,
+  reusing the <code>branch_admin:lab_test_list__*</code> keys: <code>POST</code> creates (seeded from Walk-in with
+  <code>copyPriceFrom</code> + <code>priceType</code> PERCENTAGE/CUSTOMIZED + <code>copyPercentage</code>),
+  <code>POST /:id/clone</code> deep-copies, <code>PATCH /:id</code> renames, <code>DELETE /:id</code> soft-deletes
+  (blocked for the default Walk-in → <span class="pill">400 DEFAULT_RADIOLOGY_TEST_LIST_NOT_DELETABLE</span>).
+  <code>GET /options</code> returns <code>{id,name,isDefault}[]</code>; <code>GET /by-branch?branchId=…</code>
+  serves a Business Admin with no active branch. Name unique per branch
+  (<span class="pill">409 BRANCH_RADIOLOGY_TEST_LIST_NAME_CONFLICT</span>).</p>
+</div>
+
 <h2 id="documents">Documents</h2>
 <div class="note">Controlled documents (SOPs, policies, certificates, …) are tenant-scoped + <b>branch-level</b>.
 <b>Reads</b> (list, status-summary, get, versions) take an <b>optional <code>branchId</code> query param</b>:
@@ -3003,6 +3269,51 @@ with <code>ORDER_DISCOUNT_NOT_ALLOWED</code> / <code>ORDER_DISCOUNT_OUT_OF_RANGE
 partially while <code>AllowPartialBillingOfDiscountedOrder</code> is off (but
 <code>AllowPartialBilling</code> is on), it is rejected with
 <code>PARTIAL_BILLING_NOT_ALLOWED_FOR_DISCOUNTED_ORDER</code>.</div>
+
+<div class="note"><b>Combined (diagnostic + radiology) orders.</b> When <code>POST /orders</code>
+carries BOTH lab/direct items and radiology items, the order is stored as a <b>PARENT</b> order
+(identity + main <code>orderCode</code>, no items/payments) plus two <b>CHILD</b> sub-orders — one
+<code>DIAGNOSTICS</code>, one <code>RADIOLOGY</code> — each with that section's items, its own
+suffixed <code>orderCode</code> (<code>ORD-00001-D</code> / <code>-R</code>), split payment ledger,
+and accession samples / radiology studies. The order-level money (payable, order discount, each
+payment) is split across the children proportionally by each section's <code>gross&nbsp;&minus;&nbsp;lineDiscount</code>
+share (radiology absorbs the rounding remainder; e.g. 60/40 of &#8377;1000 &rarr; 600/400). The create
+response is the PARENT (<code>orderKind=PARENT</code>, aggregated status, <code>childOrders</code>);
+fetch the fully-composed sub-orders via <code>GET /orders/:id/sub-orders</code> (<code>:id</code> =
+parent or either child). PARENT orders are excluded from <code>GET /orders</code> (console / billing /
+appointments) — the two CHILD rows appear instead, each in its own section/tab, and can be billed /
+cancelled / refunded / paid independently (the parent re-aggregates). A single-section order stays a
+STANDALONE order, unchanged.
+<br><br>
+<b>Manual paid split (create).</b> By default a combined order's collected payment is auto-split across
+the two sub-orders proportionally. To control how a <b>partial</b> payment lands on each sub-order, send
+<code>subOrderPaidSplit: { diagnostics, radiology }</code> on <code>POST /orders</code> — the two values
+must sum to the total paid (else 422 <code>COMBINED_PAYMENT_INVALID</code>). Only the <code>paidAmount</code>
+honours the manual split; every other field (payable, discount, net) still splits proportionally. Ignored
+for a single-section order.</div>
+
+<div class="note"><b>Combined billing — pay/refund all sub-orders at once.</b> The Billings
+"All" tab groups a combined order into a SINGLE aggregated PARENT row (pass
+<code>groupCombined=true</code> to <code>GET /orders</code> — only honoured when no
+<code>section</code> filter is set; the Diagnostics/Radiology tabs keep showing the individual
+CHILD rows, and the Finance reports / summary cards always aggregate over the real ledger).
+Two endpoints settle/refund across all of a parent's sub-orders atomically (<code>:id</code> =
+parent or either child):
+<ul>
+<li><code>POST /orders/:id/payments-all</code> — one combined payment. Send either
+<code>totalAmount</code> (auto-distributed by the creation ratio, capped at each sub-order's
+remaining balance, overflow spilling to the other) OR explicit per-sub-order
+<code>allocations</code>. Guards: <code>COMBINED_PAYMENT_INVALID</code>,
+<code>SUB_ORDER_NOT_IN_PARENT</code>, <code>SUB_ORDER_OVERPAYMENT</code>,
+<code>NOT_A_COMBINED_ORDER</code>; collection-by-other-user gate as per <code>POST /payments</code>.</li>
+<li><code>POST /orders/:id/refund-all</code> (<code>REG_UPDATE_REFUND_AMOUNT</code>) — per-sub-order
+<code>allocations</code> (<code>amount</code> + optional <code>refundCharge</code>), each validated
+against that sub-order's own refundable balance and branch refund settings, exactly like
+<code>POST /orders/:id/refund</code>.</li>
+</ul>
+Both run in ONE transaction (all sub-orders succeed or none do), append-only (prior payments are
+never overwritten), recompute each sub-order's status, re-aggregate the parent once, and return the
+parent's fully-composed sub-orders with their new balances.</div>
 
 <h3 id="registration-id-sequences">Registration Id Sequences <span style="font-size:13px;color:var(--muted)">(Order/Quotation/Appointment/Patient-UMID external-id generation)</span></h3>
 <div class="note">Reusable per-branch id-generation config — one <code>RegistrationIdSequence</code> row per
@@ -4482,6 +4793,96 @@ through (<code>dateFrom</code>/<code>dateTo</code>, <code>search</code>, referra
   <div class="tags"><span class="tag biz">business JWT</span></div>
   <p>The Userwise panel: one row — the caller (<code>{ userId, userName, orderCount, …the summary's totals }</code>) — or
   <code>[]</code> when they have no records.</p>
+</div>
+
+<h2 id="incident-reports">Incident Reports <span style="font-size:13px;color:var(--muted)">(Registration › Incident Report — Incident Reporting &amp; CAPA)</span></h2>
+<p>All routes require a business JWT; the tenant, person and active branch come from
+the token (never the body). Per-permission RBAC is gated on the frontend
+(consistent with the rest of the business API). Incidents are tenant-scoped (RLS)
+and carry a nullable <code>branchId</code> (the branch they occurred at); soft
+delete via <code>deletedAt</code>. Reference is a per-tenant sequential
+<code>INC-YYYY-NNNN</code>. Status workflow: Open → In Progress / On Hold /
+Reassigned → Resolved → Closed, with stage-gated CAPA (root cause / corrective /
+preventive action). Attachments are DigitalOcean Spaces URL references uploaded via
+<a href="#upload-attachment">POST /uploads/attachment</a>.</p>
+
+<div class="ep" id="incident-list">
+  <div><span class="m get">GET</span><span class="path">/api/v1/incident-reports?page=1&amp;limit=1000&amp;group=all</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The tenant's incident register, newest first (paginated <code>data</code> + <code>meta</code>).
+  The screens load the whole register once and filter on-screen. Server-side filters:
+  <code>query</code>, <code>group</code> (all|open|active|done), <code>status</code>,
+  <code>priority</code>, <code>branch</code>, <code>branchId</code>, <code>department</code>,
+  <code>category</code>, <code>subcategory</code>, <code>assignedToUserId</code>,
+  <code>reportedBy</code>, <code>resolvedBy</code>, and the
+  <code>from</code>/<code>to</code>/<code>resolvedFrom</code>/<code>resolvedTo</code>
+  (YYYY-MM-DD) ranges.</p>
+  <pre>{ "success": true, "data": [ { "id":"uuid","ref":"INC-2026-0001","title":"…",
+  "priority":"High","status":"Open","branch":"Andheri","reporterName":"…", … } ],
+  "meta": { "total": 12, "page": 1, "limit": 1000, "totalPages": 1, "timestamp": "…" } }</pre>
+</div>
+
+<div class="ep" id="incident-lookups">
+  <div><span class="m get">GET</span><span class="path">/api/v1/incident-reports/lookups</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>The incident form's lists, built from the tenant's own masters: <code>branches</code>,
+  <code>departments</code>, <code>categories</code> (each with its <code>subcategories</code>),
+  <code>departmentSubcategories</code>, and <code>users</code> (active staff). Also
+  <code>defaultBranchId</code> and <code>branchLocked</code>. Optional <code>?branchId=</code>
+  scopes the default branch.</p>
+</div>
+
+<div class="ep" id="incident-create">
+  <div><span class="m post">POST</span><span class="path">/api/v1/incident-reports</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Report an incident. Ids come from <a href="#incident-lookups">lookups</a>; the server
+  fills the names. <code>branchId</code> is validated against the caller's tenant.
+  <code>priority</code> ∈ Low|Medium|High|Critical. <code>reporterRef</code> defaults to the
+  signed-in user; <code>assignedToUserId</code> optional. <code>attachments</code> are url
+  references. Allocates <code>INC-YYYY-NNNN</code> and writes the first activity step.</p>
+  <p class="lbl">Request body</p>
+  <pre>{ "title": "Analyser calibration drift", "branchId": "b-uuid", "priority": "High",
+  "description": "Chemistry analyser failed the morning QC calibration.",
+  "immediateAction": "Re-ran calibration; flagged the batch.",
+  "attachments": [ { "url": "https://…/x.pdf", "fileName": "qc.pdf", "mimeType": "application/pdf", "sizeBytes": 20481 } ] }</pre>
+</div>
+
+<div class="ep" id="incident-get">
+  <div><span class="m get">GET</span><span class="path">/api/v1/incident-reports/:id</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>One incident with its activity log (<code>history</code>) and <code>attachments</code>.
+  <span class="pill">404 INCIDENT_NOT_FOUND</span> if not in the tenant or soft-deleted.</p>
+</div>
+
+<div class="ep" id="incident-update">
+  <div><span class="m patch">PATCH</span><span class="path">/api/v1/incident-reports/:id</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Edit details. A <code>reason</code> (min 3) is mandatory and logged as a
+  "Details edited" step. Nullable <code>departmentId</code>/<code>categoryId</code>/<code>subcategoryId</code>
+  accept <code>null</code> to clear. <span class="pill">409 INCIDENT_CLOSED</span> — a closed
+  incident must be re-opened first.</p>
+  <pre>{ "priority": "Critical", "description": "…", "reason": "Escalated after a repeat failure" }</pre>
+</div>
+
+<div class="ep" id="incident-status">
+  <div><span class="m post">POST</span><span class="path">/api/v1/incident-reports/:id/status</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Move through the workflow. <code>comment</code> (min 3) required.
+  <code>reassignToUserId</code> required only for Reassigned
+  (<span class="pill">422 INCIDENT_REASSIGN_TARGET_REQUIRED</span>). CAPA is stage-gated
+  (<span class="pill">422 INCIDENT_CAPA_REQUIRED</span>): In Progress needs <code>rootCause</code>;
+  Resolved also <code>correctiveAction</code>; Closed also <code>preventiveAction</code>.
+  Resolved/Closed stamp <code>resolvedAt</code>/<code>closedAt</code>; moving back clears them.
+  Files for this step are sent inline as <code>attachments</code>. HTTP 200.</p>
+  <pre>{ "status": "In Progress", "comment": "Engineer assigned; investigating.",
+  "rootCause": "Worn sampling probe seal causing volume error." }</pre>
+</div>
+
+<div class="ep" id="incident-delete">
+  <div><span class="m delete">DELETE</span><span class="path">/api/v1/incident-reports/:id?reason=…</span></div>
+  <div class="tags"><span class="tag biz">business JWT</span></div>
+  <p>Soft-delete (sets <code>deletedAt</code> + stores the reason); the activity history is
+  retained. <code>reason</code> (min 3) required. Returns <code>{ "deleted": true }</code>.</p>
 </div>
 
 <p style="margin:40px 0 10px;color:var(--muted);font-size:13px">

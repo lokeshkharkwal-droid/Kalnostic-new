@@ -13,6 +13,7 @@ import { recomputePaymentStatusInTx } from '../payment-details/utils/recompute-p
 import {
   allocateInvoiceReceipts,
   describeUnplacedMoney,
+  sortSourceOrdersForAllocation,
   type AllocationRow,
   type UnplacedNote,
 } from './utils/invoice-allocation.util';
@@ -128,16 +129,22 @@ export class InvoiceAllocationService {
             createdAt: true,
             cancellationCharge: true,
             deletedAt: true,
+            parentOrderId: true,
+            section: true,
           },
         },
       },
     });
-    // Oldest order first (creation time, then id so ties are stable).
-    const ordered = [...links].sort(
-      (a, b) =>
-        a.order.createdAt.getTime() - b.order.createdAt.getTime() ||
-        a.order.id.localeCompare(b.order.id),
-    );
+    // The sequence money must reach the orders: oldest registration first, and
+    // within one combined order the RADIOLOGY sub-order before the DIAGNOSTICS one
+    // (so a partial receipt clears Radiology first — see
+    // `sortSourceOrdersForAllocation`).
+    const ordered = sortSourceOrdersForAllocation(links, (l) => ({
+      orderId: l.order.id,
+      parentOrderId: l.order.parentOrderId,
+      section: l.order.section,
+      createdAt: l.order.createdAt,
+    }));
     const eligible = ordered.filter(
       (l) =>
         l.order.deletedAt === null &&

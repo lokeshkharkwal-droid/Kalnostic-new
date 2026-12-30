@@ -19,6 +19,7 @@ import type { ActiveProfile } from '../auth/decorators/current-profile.decorator
 import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Audit } from '../../common/decorators/audit.decorator';
+import { ReportDepartmentGuard } from './access/report-department.guard';
 
 /**
  * "Adjust TAT History" endpoints, nested under a report
@@ -26,7 +27,7 @@ import { Audit } from '../../common/decorators/audit.decorator';
  * Technician/Reporting.
  */
 @Controller('lab-reports/:id/tat-adjustments')
-@UseGuards(ReportBranchScopeGuard)
+@UseGuards(ReportBranchScopeGuard, ReportDepartmentGuard)
 @ReportBranchScope({ entity: 'report' })
 export class TatAdjustmentController {
   constructor(private readonly tatAdjustmentService: TatAdjustmentService) {}

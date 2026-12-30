@@ -7,6 +7,7 @@ import {
 import { PERMISSION_KEYS } from '../../permissions/constants/module-permissions.constant';
 import { reportDateWhere } from '../utils/worklist-report-filters.util';
 
+import { reportDepartmentWhere } from './report-department.util';
 /**
  * Report statuses visible at one branch: every status (`'ALL'` — the caller's own
  * branch, and admin roles), or an explicit set derived from that branch's
@@ -44,6 +45,8 @@ export interface WorklistBranchScope {
    * still judged at the report's branch with the caller's role there.
    */
   ownBranchId?: string;
+  /** The caller's departments: rows of other departments' reports are left out. Empty or absent = no restriction. */
+  departmentIds?: string[];
   /**
    * The lab's (tenant's) IANA time zone, set by `TechnicianBranchAccessService.resolveScope`. The worklist date
    * range is read on this clock (a day = the lab's day). Absent = UTC days.
@@ -181,9 +184,17 @@ export function usableRules(scope: WorklistBranchScope): BranchRule[] {
  */
 export function worklistRowBranchWhere(scope: WorklistBranchScope): {
   OR: Array<{ labReport: { is: Prisma.LabReportWhereInput } }>;
+  AND?: Array<{ labReport: { is: Prisma.LabReportWhereInput } }>;
 } {
   return {
     OR: usableRules(scope).map((r) => ({ labReport: { is: ruleWhere(r) } })),
+    ...(scope.departmentIds?.length
+      ? {
+          AND: [
+            { labReport: { is: reportDepartmentWhere(scope.departmentIds) } },
+          ],
+        }
+      : {}),
   };
 }
 
