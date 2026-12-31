@@ -14,6 +14,17 @@ import {
   resolveSyncListPrice,
 } from '../../common/utils/list-price.util';
 import { PaginatedResult } from '../../common/dto/response.dto';
+import {
+  BulkDeleteBlockedItem,
+  BulkDeleteCheckResult,
+  BulkDeleteItem,
+  BulkDeleteResult,
+} from '../../common/dto/bulk-delete.dto';
+import { findLabTestLinks } from '../../common/utils/branch-catalogue-links.util';
+import {
+  VariantRow,
+  pickNewDefaults,
+} from '../../common/utils/default-variant.util';
 import { ValidationException } from '../../common/exceptions/kaltros.exception';
 import { MasterDataService } from '../master-data/master-data.service';
 import {
@@ -36,6 +47,7 @@ import { BulkEditBranchLabTestsDto } from './dto/bulk-edit-branch-lab-tests.dto'
 import {
   BranchLabTestDefaultConflictException,
   BranchLabTestNotFoundException,
+  BranchLabTestsNotDeletableException,
 } from './exceptions/branch-lab-test.exceptions';
 import {
   AGE_RESTRICTION_SELECT,
@@ -49,6 +61,9 @@ import {
   MasterSampleRow,
   pickSampleHandlingInstructions,
 } from './utils/sample-handling.util';
+
+/** Room for 500 rows whose orders have to be counted (the default is 5 s). */
+const BULK_DELETE_TX = { timeout: 20_000 };
 
 /** Result of a bulk-edit: the number of branch lab tests updated. */
 export interface BranchLabTestBulkEditResult {
@@ -1445,6 +1460,181 @@ export class BranchLabTestService implements OnModuleInit {
       }
       return deleted;
     });
+  }
+
+  /**
+   * What {@link bulkRemove} would do with these rows: which can be deleted, and why
+   * the others can't. Changes nothing; feeds the confirmation popup.
+   * @param tenantId tenant scope (from JWT)
+   * @param branchId active branch (from JWT)
+   * @param ids the selected rows
+   */
+  async checkBulkRemove(
+    tenantId: string,
+    branchId: string,
+    ids: string[],
+  ): Promise<BulkDeleteCheckResult> {
+    return this.prisma.withTenant(
+      tenantId,
+      async (tx) => {
+        const { removable, blocked, missing } = await this.splitByLinks(
+          tx,
+          tenantId,
+          branchId,
+          ids,
+        );
+        return {
+          deletable: removable.map(({ id, name, code }) => ({
+            id,
+            name,
+            code,
+          })),
+          blocked,
+          missing,
+        };
+      },
+      BULK_DELETE_TX,
+    );
+  }
+
+  /**
+   * Soft-delete the selected rows that nothing else depends on (see
+   * `findLabTestLinks`), and report the ones left in place with the reasons. One
+   * transaction: the rows are locked and their links read again first, because an
+   * order may have been created since the popup was opened. A group that loses its
+   * default gets another variant of the SAME list promoted.
+   * @param tenantId tenant scope (from JWT)
+   * @param branchId active branch (from JWT)
+   * @param actorId person id recorded as updated-by (or null)
+   * @param ids the selected rows
+   * @throws BranchLabTestsNotDeletableException if none of them can be deleted
+   */
+  async bulkRemove(
+    tenantId: string,
+    branchId: string,
+    actorId: string | null,
+    ids: string[],
+  ): Promise<BulkDeleteResult> {
+    return this.prisma.withTenant(
+      tenantId,
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM branch_lab_tests WHERE tenant_id = ${tenantId} AND branch_id = ${branchId} AND id IN (${Prisma.join(ids)}) AND deleted_at IS NULL ORDER BY id FOR UPDATE`;
+        const { removable, blocked, missing } = await this.splitByLinks(
+          tx,
+          tenantId,
+          branchId,
+          ids,
+        );
+        if (removable.length === 0) {
+          throw new BranchLabTestsNotDeletableException(
+            blocked.map((b) => b.id),
+            missing,
+          );
+        }
+        const deleted = removable.map((r) => r.id);
+        const now = new Date();
+        await tx.branchLabTest.updateMany({
+          where: { id: { in: deleted }, tenantId, branchId, deletedAt: null },
+          data: { deletedAt: now, updatedBy: actorId },
+        });
+        await this.promoteNewDefaults(tx, tenantId, branchId, removable);
+        return { deleted, blocked, missing };
+      },
+      BULK_DELETE_TX,
+    );
+  }
+
+  /**
+   * Sort the selected ids into rows that are free to delete, rows something still
+   * links to, and ids that aren't a live row of this branch.
+   */
+  private async splitByLinks(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string,
+    ids: string[],
+  ): Promise<{
+    removable: Array<BulkDeleteItem & VariantRow>;
+    blocked: BulkDeleteBlockedItem[];
+    missing: string[];
+  }> {
+    const rows = await tx.branchLabTest.findMany({
+      where: { id: { in: ids }, tenantId, branchId, deletedAt: null },
+      select: {
+        id: true,
+        testName: true,
+        testDisplayName: true,
+        testCode: true,
+        listId: true,
+        sourceLabTestId: true,
+        isDefault: true,
+      },
+      orderBy: [{ testName: 'asc' }, { id: 'asc' }],
+    });
+    const links = await findLabTestLinks(
+      tx,
+      tenantId,
+      rows.map((r) => r.id),
+    );
+    const removable: Array<BulkDeleteItem & VariantRow> = [];
+    const blocked: BulkDeleteBlockedItem[] = [];
+    for (const r of rows) {
+      const item = {
+        id: r.id,
+        name: r.testDisplayName || r.testName,
+        code: r.testCode,
+      };
+      const reasons = links.get(r.id);
+      if (reasons) {
+        blocked.push({ ...item, reasons });
+      } else {
+        removable.push({
+          ...item,
+          listId: r.listId,
+          sourceId: r.sourceLabTestId,
+          isDefault: r.isDefault,
+        });
+      }
+    }
+    const found = new Set(rows.map((r) => r.id));
+    return { removable, blocked, missing: ids.filter((id) => !found.has(id)) };
+  }
+
+  /** Give each variant group that lost its default a new one from the same list. */
+  private async promoteNewDefaults(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string,
+    deleted: VariantRow[],
+  ): Promise<void> {
+    const defaults = deleted.filter((r) => r.isDefault && r.sourceId);
+    if (defaults.length === 0) return;
+    const remaining = await tx.branchLabTest.findMany({
+      where: {
+        tenantId,
+        branchId,
+        deletedAt: null,
+        listId: { in: defaults.flatMap((r) => r.listId ?? []) },
+        sourceLabTestId: { in: defaults.flatMap((r) => r.sourceId ?? []) },
+      },
+      select: {
+        id: true,
+        listId: true,
+        sourceLabTestId: true,
+        isDefault: true,
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const newDefaults = pickNewDefaults(
+      defaults,
+      remaining.map((r) => ({ ...r, sourceId: r.sourceLabTestId })),
+    );
+    if (newDefaults.length > 0) {
+      await tx.branchLabTest.updateMany({
+        where: { id: { in: newDefaults }, tenantId },
+        data: { isDefault: true },
+      });
+    }
   }
 
   /**

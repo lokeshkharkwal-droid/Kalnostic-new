@@ -62,6 +62,7 @@ import { AssignDepartmentsDto } from './dto/assign-departments.dto';
 import { UpdateBranchPermissionsDto } from './dto/update-branch-permissions.dto';
 import { ListUsersQueryDto, UserSortField } from './dto/list-users-query.dto';
 import { ListRegisteredUsersQueryDto } from './dto/list-registered-users-query.dto';
+import { StaffOptionsQueryDto } from './dto/staff-options-query.dto';
 import {
   DefaultDepartmentNotSelectedException,
   DefaultModuleNotInModulesException,
@@ -675,6 +676,99 @@ export class UsersService {
   }
 
   /**
+   * Staff **names** across the whole tenant (or one branch), for pickers that are not
+   * limited to the caller's branch. Lists the same people in the same order as
+   * {@link listUsers}, but returns only the id, name and user code, and searches only
+   * those — never contact, role or branch details.
+   * @param tenantId tenant scope (from the JWT)
+   * @param query optional `search` / `branchId` + pagination
+   */
+  async findStaffOptions(
+    tenantId: string,
+    query: StaffOptionsQueryDto,
+  ): Promise<PaginatedResult<{ id: string; name: string; userCode: string }>> {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const memberships = await this.prisma.tenantStaffMembership.findMany({
+      where: {
+        tenantId,
+        deletedAt: null,
+        ...(query.branchId && {
+          personId: {
+            in: await this.findBranchPersonIds(tenantId, query.branchId),
+          },
+        }),
+      },
+      select: { personId: true, userCode: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const persons = await this.prisma.person.findMany({
+      where: { id: { in: memberships.map((m) => m.personId) } },
+      select: { id: true, firstName: true },
+    });
+    const nameById = new Map(persons.map((p) => [p.id, p.firstName]));
+
+    const term = query.search?.trim().toLowerCase() ?? '';
+    const options = memberships
+      .map((m) => ({
+        id: m.personId,
+        name: nameById.get(m.personId) ?? '',
+        userCode: m.userCode,
+      }))
+      .filter(
+        (o) =>
+          o.name.toLowerCase().includes(term) ||
+          o.userCode.toLowerCase().includes(term),
+      );
+    return {
+      data: options.slice((page - 1) * limit, page * limit),
+      total: options.length,
+      page,
+      limit,
+    };
+  }
+
+  /**
+   * Whether a user belongs to a branch: holds an active assignment there. An
+   * assignment paused with `branchStatus = INACTIVE` still counts, so the branch can
+   * see and re-activate it.
+   */
+  async isUserAtBranch(
+    tenantId: string,
+    personId: string,
+    branchId: string,
+  ): Promise<boolean> {
+    const profile = await this.prisma.userBranchProfile.findFirst({
+      where: { tenantId, personId, branchId, isActive: true, deletedAt: null },
+      select: { id: true },
+    });
+    return profile !== null;
+  }
+
+  /** Ids of every user assigned to a branch (same rule as {@link isUserAtBranch}). */
+  private async findBranchPersonIds(
+    tenantId: string,
+    branchId: string,
+  ): Promise<string[]> {
+    const profiles = await this.prisma.userBranchProfile.findMany({
+      where: { tenantId, branchId, isActive: true, deletedAt: null },
+      select: { personId: true },
+      distinct: ['personId'],
+    });
+    return profiles.map((p) => p.personId);
+  }
+
+  /** The assignments a caller may see: all of them, or only its own branch's. */
+  private profilesInScope(
+    profiles: UserBranchProfileWithRole[],
+    scopeBranchId: string | null,
+  ): UserBranchProfileWithRole[] {
+    return scopeBranchId
+      ? profiles.filter((p) => p.branchId === scopeBranchId)
+      : profiles;
+  }
+
+  /**
    * Whether a person is an active staff member of a tenant — i.e. holds at least one
    * active branch/tenant-level profile (`user_branch_profiles`) in that tenant and is
    * an active, non-deleted person. Used by other modules to validate an employee link.
@@ -1245,16 +1339,29 @@ export class UsersService {
   /**
    * List staff users for a tenant (v2.0): paginated, filterable (search, branch,
    * role, module) and sortable on the spec's columns.
+   * @param tenantId tenant scope (from the JWT)
+   * @param query search, filters, sorting and pagination
+   * @param scopeBranchId when set, only users assigned to this branch exist for the
+   *   caller: rows, search, filters, `total` and pages are all taken from them
    */
   async listUsers(
     tenantId: string,
     query: ListUsersQueryDto,
+    scopeBranchId: string | null = null,
   ): Promise<PaginatedResult<UserListRow>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
 
     const memberships = await this.prisma.tenantStaffMembership.findMany({
-      where: { tenantId, deletedAt: null },
+      where: {
+        tenantId,
+        deletedAt: null,
+        ...(scopeBranchId && {
+          personId: {
+            in: await this.findBranchPersonIds(tenantId, scopeBranchId),
+          },
+        }),
+      },
       include: { authRole: true },
       orderBy: { createdAt: 'asc' },
     });
@@ -1301,7 +1408,10 @@ export class UsersService {
       const person = personMap.get(m.personId);
       const cred = credMap.get(m.personId);
       const mProfiles = profilesByPerson.get(m.personId) ?? [];
-      const branchProfiles = mProfiles.filter((p) => p.branchId);
+      const branchProfiles = this.profilesInScope(
+        mProfiles,
+        scopeBranchId,
+      ).filter((p) => p.branchId);
       const defaultProfile =
         mProfiles.find((p) => p.isDefault) ?? mProfiles[0] ?? null;
       const defaultBranchName =
@@ -1325,7 +1435,7 @@ export class UsersService {
         assignedBranches: branchProfiles
           .map((p) => (p.branchId ? branchNameMap.get(p.branchId) : null))
           .filter((n): n is string => !!n),
-        branches: mProfiles.map((p) => {
+        branches: this.profilesInScope(mProfiles, scopeBranchId).map((p) => {
           const rv = this.roleView(p.authRole);
           return {
             branchId: p.branchId,
@@ -1351,7 +1461,14 @@ export class UsersService {
       };
     });
 
-    rows = this.applyUserListFilters(rows, query, profilesByPerson);
+    // The filters look at the roles/modules held inside the caller's scope only.
+    const scopedProfiles = new Map(
+      [...profilesByPerson].map(([personId, list]) => [
+        personId,
+        this.profilesInScope(list, scopeBranchId),
+      ]),
+    );
+    rows = this.applyUserListFilters(rows, query, scopedProfiles);
     rows = this.sortUserRows(rows, query.sortBy, query.sortOrder);
 
     const total = rows.length;
@@ -1362,10 +1479,14 @@ export class UsersService {
   /**
    * Full detail for one staff user: person identity (Aadhaar masked), the tenant
    * membership, and all active branch assignments with role/branch/module labels.
+   * @param tenantId tenant scope (from the JWT)
+   * @param personId the staff user
+   * @param scopeBranchId when set, only the assignment at this branch is returned
    */
   async getUser(
     tenantId: string,
     personId: string,
+    scopeBranchId: string | null = null,
   ): Promise<{
     person: Omit<Person, 'aadhaarNumber'> & { aadhaarMasked: string | null };
     membership: TenantStaffMembership & { roleKey: string | null };
@@ -1389,7 +1510,13 @@ export class UsersService {
       where: { personId },
     });
     const profiles = await this.prisma.userBranchProfile.findMany({
-      where: { tenantId, personId, isActive: true, deletedAt: null },
+      where: {
+        tenantId,
+        personId,
+        isActive: true,
+        deletedAt: null,
+        ...(scopeBranchId && { branchId: scopeBranchId }),
+      },
       include: PROFILE_WITH_ROLE,
     });
     const branchIds = profiles
@@ -2459,9 +2586,12 @@ export class UsersService {
   /**
    * Permissions screen listing: one row per (globally-Active user + branch).
    * Status is always Active in this view (inactive users are excluded).
+   * @param tenantId tenant scope (from the JWT)
+   * @param scopeBranchId when set, only this branch's rows are returned
    */
   async listProfilePermissions(
     tenantId: string,
+    scopeBranchId: string | null = null,
   ): Promise<ProfilePermissionRow[]> {
     const memberships = await this.prisma.tenantStaffMembership.findMany({
       where: { tenantId, deletedAt: null, status: StaffStatus.ACTIVE },
@@ -2481,7 +2611,7 @@ export class UsersService {
           personId: { in: personIds },
           isActive: true,
           deletedAt: null,
-          branchId: { not: null },
+          branchId: scopeBranchId ?? { not: null },
         },
         include: PROFILE_WITH_ROLE,
       }),

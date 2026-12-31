@@ -241,6 +241,25 @@ never the body. Responses use the global `{ success, data, meta }` envelope.
 | `PATCH` | `/users/manage/:id/activate` & `/deactivate` | Global status |
 | `GET\|PUT` | `/users/manage/:id/branch-permissions` | Resolve / replace (user+branch) overrides |
 | `GET` | `/users/manage/roles`, `/modules`, `/permissions` | Catalogues / permissions screen |
+| `GET` | `/users/staff/options` | Names of all staff for pickers (`id`, `name`, `userCode` only) |
+
+### Who can see which users (branch scope)
+
+The scope comes from the token (`resolveUserBranchScope`), never from a parameter:
+
+| Login | Users it can reach |
+| ----- | ------------------ |
+| Has an active branch (any role, also with the Business Admin module) | Only users assigned to that branch |
+| No branch, tenant-level role (Business Admin, Administrator) | Everyone in the tenant |
+| No branch and no role | None (403) |
+
+- `UserBranchScopeGuard` covers every route with `:id` / `:branchId`. A user outside
+  the branch and an unknown id both return 403 `USER_BRANCH_SCOPE_VIOLATION`.
+- A `branchId` of another branch in the query or body is refused with the same 403.
+- A branch login must create users at its own branch, sees only its own branch's
+  assignments, and can't revoke another branch's (`shouldRevokeUnlisted` is ignored).
+- Pickers that need staff of every branch (Sales, Person Mapping, Inventory) use
+  `/users/staff/options`, not `/users/manage`.
 
 Branch→module enablement is on the **branch** module: `GET|PUT /branches/:id/modules`.
 

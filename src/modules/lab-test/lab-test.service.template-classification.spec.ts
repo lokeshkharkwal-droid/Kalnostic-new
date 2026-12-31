@@ -475,7 +475,7 @@ describe('LabTestService — template classification', () => {
     });
   });
 
-  it('syncTemplates pulls the template prices but leaves the fields the Site Admin form does not have', async () => {
+  it('syncTemplates pulls the template prices but keeps the tenant’s own B2B prices and Partial Billing', async () => {
     prisma.labTest.findMany.mockResolvedValueOnce([
       {
         id: 'tenant-test',
@@ -490,9 +490,9 @@ describe('LabTestService — template classification', () => {
       ...template(),
       franchisePrice: 70,
       emergencyPrice: 90,
-      franchisePriceB2b: 0,
-      emergencyPriceB2b: 0,
-      isAllowPartialBilling: false,
+      franchisePriceB2b: 65,
+      emergencyPriceB2b: 85,
+      isAllowPartialBilling: true,
     });
 
     await service.syncTemplates(TENANT, 'actor-1', { masterDataId: 'md-1' });

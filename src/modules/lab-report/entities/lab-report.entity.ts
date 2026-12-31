@@ -621,6 +621,51 @@ export function doctorQualification(
     .join(', ');
 }
 
+/** The department the worklist shows for a report: the entry the holding branch works the test with, else the report's own. */
+export function worklistDepartmentId(row: {
+  departmentId: string | null;
+  performingEntry: { departmentId: string | null } | null;
+}): string | null {
+  return row.performingEntry
+    ? row.performingEntry.departmentId
+    : (row.departmentId ?? null);
+}
+
+/**
+ * The test the worklist shows for a report. A panel member's name is empty here and filled in by
+ * `attachMemberTestNames` (it needs a lookup).
+ */
+export function worklistTest(row: {
+  memberBranchLabTestId: string | null;
+  orderItem: {
+    id: string;
+    direct: string | null;
+    branchLabTest: { id: string; testName: string } | null;
+    branchLabPanel: { id: string; panelName: string } | null;
+  } | null;
+}): LabReportWorklistRow['test'] {
+  const item = row.orderItem;
+  if (row.memberBranchLabTestId) {
+    return {
+      id: row.memberBranchLabTestId,
+      name: '',
+      kind: 'TEST',
+      resultType: null,
+    };
+  }
+  if (item?.branchLabTest) {
+    const { id, testName } = item.branchLabTest;
+    return { id, name: testName, kind: 'TEST', resultType: null };
+  }
+  if (item?.branchLabPanel) {
+    const { id, panelName } = item.branchLabPanel;
+    return { id, name: panelName, kind: 'PANEL', resultType: null };
+  }
+  return item?.direct
+    ? { id: item.id, name: item.direct, kind: 'DIRECT', resultType: null }
+    : null;
+}
+
 /** Maps one raw `LabReportListRow` (Prisma's nested include tree) into the flat
  * `LabReportWorklistRow` shape the worklist table needs. Pure reshaping — no
  * new queries, no new data beyond what `LAB_REPORT_LIST_INCLUDE` already fetches.
@@ -630,8 +675,6 @@ export function toWorklistRow(row: LabReportListRow): LabReportWorklistRow {
   const patient = order?.patient ?? null;
   const referredByDoctor = order?.referredByDoctor ?? null;
   const referralPanel = order?.referralPanel ?? null;
-  const branchLabTest = row.orderItem?.branchLabTest ?? null;
-  const branchLabPanel = row.orderItem?.branchLabPanel ?? null;
 
   return {
     id: row.id,
@@ -655,9 +698,7 @@ export function toWorklistRow(row: LabReportListRow): LabReportWorklistRow {
     // report, the standalone test's otherwise — so it is the source of truth here.
     // The old `branchLabPanel.departmentId` fallback wrongly showed a panel
     // member the PARENT panel's department instead of its own.
-    departmentId: row.performingEntry
-      ? row.performingEntry.departmentId
-      : (row.departmentId ?? null),
+    departmentId: worklistDepartmentId(row),
     department: null,
 
     labTestId: row.labTestId,
@@ -717,35 +758,7 @@ export function toWorklistRow(row: LabReportListRow): LabReportWorklistRow {
     // `branch`/`department` above; `toWorklistRow` itself makes no queries).
     // Falls through to the pre-breakdown PANEL/TEST/DIRECT resolution below
     // for every other row, including a grandfathered old-style panel report.
-    test: row.memberBranchLabTestId
-      ? {
-          id: row.memberBranchLabTestId,
-          name: '',
-          kind: 'TEST',
-          resultType: null,
-        }
-      : branchLabTest
-        ? {
-            id: branchLabTest.id,
-            name: branchLabTest.testName,
-            kind: 'TEST',
-            resultType: null,
-          }
-        : branchLabPanel
-          ? {
-              id: branchLabPanel.id,
-              name: branchLabPanel.panelName,
-              kind: 'PANEL',
-              resultType: null,
-            }
-          : row.orderItem?.direct
-            ? {
-                id: row.orderItem.id,
-                name: row.orderItem.direct,
-                kind: 'DIRECT',
-                resultType: null,
-              }
-            : null,
+    test: worklistTest(row),
 
     orderItemId: row.orderItemId,
     itemRemoved: row.orderItem?.deletedAt != null,

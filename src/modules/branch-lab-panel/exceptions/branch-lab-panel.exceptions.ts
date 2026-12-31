@@ -48,3 +48,17 @@ export class BranchLabPanelDefaultConflictException extends KaltrosException {
     );
   }
 }
+
+/** 409 — a bulk delete found nothing it may delete, so nothing was changed. */
+export class BranchLabPanelsNotDeletableException extends KaltrosException {
+  constructor(blockedIds: string[], missingIds: string[]) {
+    super(
+      'BRANCH_LAB_PANELS_NOT_DELETABLE',
+      blockedIds.length > 0
+        ? 'None of the selected lab panels can be deleted because they are linked to other records'
+        : 'The selected lab panels have already been deleted',
+      { blockedIds, missingIds },
+      HttpStatus.CONFLICT,
+    );
+  }
+}

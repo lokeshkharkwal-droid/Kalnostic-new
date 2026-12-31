@@ -63,3 +63,17 @@ export class ActiveBranchRequiredException extends KaltrosException {
     );
   }
 }
+
+/** 409 — a bulk delete found nothing it may delete, so nothing was changed. */
+export class BranchLabTestsNotDeletableException extends KaltrosException {
+  constructor(blockedIds: string[], missingIds: string[]) {
+    super(
+      'BRANCH_LAB_TESTS_NOT_DELETABLE',
+      blockedIds.length > 0
+        ? 'None of the selected lab tests can be deleted because they are linked to other records'
+        : 'The selected lab tests have already been deleted',
+      { blockedIds, missingIds },
+      HttpStatus.CONFLICT,
+    );
+  }
+}

@@ -28,12 +28,15 @@ export class BranchRolePermissionController {
   ) {}
 
   /**
-   * The full Branch × Role grid for the tenant (Business Admin). Each row carries
-   * the count of overridden permission keys.
+   * The Branch × Role grid: every branch for the Business Admin, only the own branch
+   * for a branch login. Each row carries the count of overridden permission keys.
    */
   @Get('grid')
-  grid(@CurrentTenant() tenantId: string) {
-    return this.branchRolePermissions.listGrid(tenantId);
+  grid(
+    @CurrentTenant() tenantId: string,
+    @CurrentProfile() profile: ActiveProfile,
+  ) {
+    return this.branchRolePermissions.listGrid(tenantId, profile.branchId);
   }
 
   /** Resolve the module-grouped permissions for one (branch + role). */

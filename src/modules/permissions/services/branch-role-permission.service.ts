@@ -58,13 +58,21 @@ export class BranchRolePermissionService {
    * The full Branch × Role grid for a tenant (every branch × every role — the
    * cartesian is computed here; only overrides are stored). Each row carries the
    * count of overridden permission keys so the admin sees where overrides exist.
+   * @param tenantId tenant scope (from the JWT)
+   * @param scopeBranchId when set, only this branch's rows are returned
    */
-  async listGrid(tenantId: string): Promise<BranchRoleGridRow[]> {
+  async listGrid(
+    tenantId: string,
+    scopeBranchId: string | null = null,
+  ): Promise<BranchRoleGridRow[]> {
     const branchOptions =
       await this.branchService.findOptionsForTenant(tenantId);
-    const branches = Array.isArray(branchOptions)
+    const allBranches = Array.isArray(branchOptions)
       ? branchOptions
       : branchOptions.data;
+    const branches = scopeBranchId
+      ? allBranches.filter((b) => b.id === scopeBranchId)
+      : allBranches;
     // System + custom roles visible to the tenant (high limit = "all").
     const rolesResult = await this.authRoleService.findAllForTenant(
       tenantId,

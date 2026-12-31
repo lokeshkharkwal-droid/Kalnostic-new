@@ -241,7 +241,13 @@ export class LabReportController {
       profile,
       query.branchId,
     );
-    return this.labReportService.findAll(tenantId, scope, query, personId);
+    return this.labReportService.findAll(
+      tenantId,
+      scope,
+      query,
+      personId,
+      profile.branchId,
+    );
   }
 
   /**

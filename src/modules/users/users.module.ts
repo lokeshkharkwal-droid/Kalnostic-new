@@ -10,6 +10,7 @@ import { RadiologistOptionsController } from './radiologist-options.controller';
 import { PhlebotomistOptionsController } from './phlebotomist-options.controller';
 import { LabTechnicianOptionsController } from './lab-technician-options.controller';
 import { BranchUserOptionsController } from './branch-user-options.controller';
+import { StaffOptionsController } from './staff-options.controller';
 import { UsersService } from './users.service';
 
 /**
@@ -28,6 +29,7 @@ import { UsersService } from './users.service';
     PhlebotomistOptionsController,
     LabTechnicianOptionsController,
     BranchUserOptionsController,
+    StaffOptionsController,
   ],
   providers: [UsersService],
   exports: [UsersService],

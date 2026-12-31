@@ -86,12 +86,16 @@ export interface OrderSortSample {
   value: number | string | null;
 }
 
-const COLLATE = { sensitivity: 'base', numeric: true } as const;
+/** One collator for every comparison: building it per comparison (`localeCompare` with options) is ~20x slower. */
+const COLLATOR = new Intl.Collator(undefined, {
+  sensitivity: 'base',
+  numeric: true,
+});
 
 /** Order of two non-null values: numbers by size, text alphabetically (capitals and accents ignored, 2 before 10). */
-function compareValues(a: number | string, b: number | string): number {
+export function compareValues(a: number | string, b: number | string): number {
   if (typeof a === 'number' && typeof b === 'number') return a - b;
-  return String(a).localeCompare(String(b), undefined, COLLATE);
+  return COLLATOR.compare(String(a), String(b));
 }
 
 /**
