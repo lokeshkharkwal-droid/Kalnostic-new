@@ -1,32 +1,61 @@
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CommunicationService } from '../communication/communication.service';
-import { PatientCredentialService } from './patient-credential.service';
+import {
+  PatientCredentialResult,
+  PatientCredentialService,
+} from './patient-credential.service';
 import { PatientOnboardingService } from './patient-onboarding.service';
 
 const TENANT = 'tenant-1';
 const PATIENT = 'patient-1';
 
-function build(personId: string | null) {
+type CredentialOverride = Partial<PatientCredentialResult>;
+
+/**
+ * Build the service with mocked collaborators. `credential` is what
+ * `ensureLoginCredentials` resolves to (or set `credentialError` to make it
+ * reject). `patientEmail` is the email the credentials-email step reads back.
+ */
+function build(opts: {
+  credential?: CredentialOverride;
+  credentialError?: Error;
+  patientEmail?: string | null;
+}) {
+  const patientEmail = opts.patientEmail ?? null;
   const prisma = {
-    runWithTenant: jest.fn((_tenantId: string, fn: () => Promise<unknown>) =>
-      fn(),
+    // loadPatientContact: `withTenant(tenantId, (tx) => tx.patient.findFirst(...))`.
+    withTenant: jest.fn(
+      (_tenantId: string, fn: (tx: unknown) => Promise<unknown>) =>
+        fn({
+          patient: {
+            findFirst: jest.fn().mockResolvedValue({
+              email: patientEmail,
+              salutation: null,
+              firstName: 'Asha',
+              middleName: null,
+              lastName: 'Rao',
+            }),
+          },
+        }),
     ),
-    patient: {
-      findFirst: jest.fn().mockResolvedValue({ personId }),
+    tenant: {
+      findUnique: jest.fn().mockResolvedValue({ name: 'Acme Labs' }),
     },
   };
-  const credentials = {
-    ensureLoginCredentials: jest.fn().mockResolvedValue({
-      patientId: PATIENT,
-      personId: 'person-1',
-      loginIdentifier: '9876543210',
-      tempPassword: null,
-      credentialsAlreadyExisted: true,
-    }),
-  };
-  const communication = { enqueue: jest.fn() };
-  const config = { get: jest.fn() };
+  const ensure = opts.credentialError
+    ? jest.fn().mockRejectedValue(opts.credentialError)
+    : jest.fn().mockResolvedValue({
+        patientId: PATIENT,
+        personId: 'person-1',
+        loginIdentifier: 'PTL-ABC234',
+        tempPassword: 'Password@123',
+        credentialsAlreadyExisted: false,
+        ...opts.credential,
+      });
+  const credentials = { ensureLoginCredentials: ensure };
+  const communication = { enqueue: jest.fn().mockResolvedValue(undefined) };
+  const config = { get: jest.fn().mockReturnValue(undefined) };
   const service = new PatientOnboardingService(
     prisma as unknown as PrismaService,
     credentials as unknown as PatientCredentialService,
@@ -37,27 +66,11 @@ function build(personId: string | null) {
 }
 
 describe('PatientOnboardingService.onboardNewPatient (automatic step)', () => {
-  it('does nothing for a patient with no identity: no login, no email, no matching by phone or email', async () => {
-    const { service, credentials, communication } = build(null);
-
-    const outcome = await service.onboardNewPatient(
-      TENANT,
-      PATIENT,
-      'staff-1',
-      null,
-    );
-
-    expect(outcome).toEqual({
-      loginCreated: false,
-      emailQueued: false,
-      skippedReason: 'no_identity',
+  it('creates a portal login for a patient with no phone/email (PTL- username), no email to send to', async () => {
+    const { service, credentials, communication } = build({
+      credential: { loginIdentifier: 'PTL-ABC234' },
+      patientEmail: null,
     });
-    expect(credentials.ensureLoginCredentials).not.toHaveBeenCalled();
-    expect(communication.enqueue).not.toHaveBeenCalled();
-  });
-
-  it('still enrols a patient that already has an identity', async () => {
-    const { service, credentials } = build('person-1');
 
     const outcome = await service.onboardNewPatient(
       TENANT,
@@ -72,20 +85,62 @@ describe('PatientOnboardingService.onboardNewPatient (automatic step)', () => {
       'staff-1',
       { reset: false },
     );
-    expect(outcome.skippedReason).toBe('login_already_existed');
+    expect(outcome).toEqual({
+      loginCreated: true,
+      emailQueued: false,
+      skippedReason: 'no_email',
+    });
+    expect(communication.enqueue).not.toHaveBeenCalled();
   });
 
-  it('never throws when the patient cannot be read', async () => {
-    const { service } = build('person-1');
-    // make the read fail
-    (
-      service as unknown as {
-        prisma: { patient: { findFirst: jest.Mock } };
-      }
-    ).prisma.patient.findFirst.mockRejectedValue(new Error('db down'));
+  it('emails the temp credentials when a new login is created and the patient has an email', async () => {
+    const { service, communication } = build({
+      credential: { loginIdentifier: 'asha@example.com' },
+      patientEmail: 'asha@example.com',
+    });
+
+    const outcome = await service.onboardNewPatient(
+      TENANT,
+      PATIENT,
+      'staff-1',
+      'branch-1',
+    );
+
+    expect(communication.enqueue).toHaveBeenCalledTimes(1);
+    expect(outcome).toEqual({
+      loginCreated: true,
+      emailQueued: true,
+      skippedReason: null,
+    });
+  });
+
+  it('enrols a patient that already had a login without resending credentials', async () => {
+    const { service, communication } = build({
+      credential: { credentialsAlreadyExisted: true },
+      patientEmail: 'asha@example.com',
+    });
+
+    const outcome = await service.onboardNewPatient(
+      TENANT,
+      PATIENT,
+      'staff-1',
+      null,
+    );
+
+    expect(outcome.skippedReason).toBe('login_already_existed');
+    expect(outcome.loginCreated).toBe(false);
+    expect(communication.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('never throws when credential creation fails', async () => {
+    const { service } = build({ credentialError: new Error('db down') });
 
     await expect(
       service.onboardNewPatient(TENANT, PATIENT, null, null),
-    ).resolves.toMatchObject({ skippedReason: 'login_not_possible' });
+    ).resolves.toEqual({
+      loginCreated: false,
+      emailQueued: false,
+      skippedReason: 'login_not_possible',
+    });
   });
 });
