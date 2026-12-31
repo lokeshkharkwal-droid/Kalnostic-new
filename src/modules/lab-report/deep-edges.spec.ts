@@ -77,9 +77,7 @@ describe('the worklist boolean filters', () => {
     ['', undefined],
     [undefined, undefined],
   ])('reads %p as %p', (raw, expected) => {
-    const dto = read(
-      Object.fromEntries(keys.map((k) => [k, raw])) as Record<string, unknown>,
-    );
+    const dto = read(Object.fromEntries(keys.map((k) => [k, raw])));
     for (const k of keys) expect(dto[k]).toBe(expected);
   });
 });

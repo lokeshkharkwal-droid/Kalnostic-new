@@ -204,6 +204,14 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
         'Update registration settings',
       ],
     },
+    {
+      label: 'Patient Wallet',
+      permissions: [
+        'Register patient wallet',
+        'Recharge patient wallet',
+        'Withdraw from patient wallet',
+      ],
+    },
     { label: 'Incident Reports', permissions: INCIDENT },
   ],
 
@@ -632,6 +640,14 @@ const PERMISSION_SPEC: Record<string, SectionSpec[]> = {
       // `branch_admin` module holds both by default; lab roles do not.
       label: 'Branch Settings',
       permissions: ['View branch settings', 'Update branch settings'],
+    },
+    {
+      label: 'Patient Wallet',
+      permissions: [
+        'Register patient wallet',
+        'Recharge patient wallet',
+        'Withdraw from patient wallet',
+      ],
     },
   ],
 

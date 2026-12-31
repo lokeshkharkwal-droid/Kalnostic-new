@@ -243,6 +243,12 @@ export class PaymentDetailsService {
       );
     }
     const { paymentDate, ...rest } = dto;
+    // Captured from the in-tx wallet debit so the patient can be messaged AFTER
+    // the transaction commits (amount used + remaining balance). An object box so
+    // the closure assignment is visible to the post-tx read (CFA-safe).
+    const walletBox: { debit: { amount: number; remaining: number } | null } = {
+      debit: null,
+    };
     const result = await this.prisma.withTenant(tenantId, async (tx) => {
       // The checks above ran before this transaction; run them again now that the order row is locked, so an invoice or a
       // panel change committed in between cannot be missed.
@@ -291,7 +297,7 @@ export class PaymentDetailsService {
         row.paymentMode === PaymentMode.WALLET &&
         row.paidAmount.toNumber() > 0
       ) {
-        await this.walletService.debitForPaymentInTx(tx, {
+        walletBox.debit = await this.walletService.debitForPaymentInTx(tx, {
           tenantId,
           patientId: order.patientId,
           amount: row.paidAmount.toNumber(),
@@ -325,6 +331,18 @@ export class PaymentDetailsService {
       amount: dto.paidAmount ?? 0,
       paymentMode: dto.paymentMode ?? null,
     });
+    // Wallet-specific message (amount used + remaining balance) after a WALLET
+    // payment — only once the debit actually committed.
+    if (walletBox.debit) {
+      void this.eventEmitter.emitAsync('wallet.deducted', {
+        tenantId,
+        branchId: order.branchId,
+        patientId: order.patientId,
+        orderId: dto.orderId,
+        amount: walletBox.debit.amount,
+        remainingBalance: walletBox.debit.remaining,
+      });
+    }
     return result;
   }
 

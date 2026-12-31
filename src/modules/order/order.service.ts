@@ -777,12 +777,15 @@ export class OrderService {
         reference?: string | null;
         notes?: string | null;
       }>;
+      /** Collects each committed debit so the caller can message the patient
+       *  (amount used + remaining balance) AFTER the order's transaction commits. */
+      collector?: { amount: number; remaining: number }[];
     },
   ): Promise<void> {
     if (!this.patientWalletService || input.skip) return;
     for (const r of input.rows) {
       if (r.paymentMode === PaymentMode.WALLET && (r.paidAmount ?? 0) > 0) {
-        await this.patientWalletService.debitForPaymentInTx(tx, {
+        const res = await this.patientWalletService.debitForPaymentInTx(tx, {
           tenantId: input.tenantId,
           patientId: input.patientId,
           amount: r.paidAmount ?? 0,
@@ -793,6 +796,7 @@ export class OrderService {
           reference: r.reference ?? null,
           comment: r.notes ?? null,
         });
+        if (res && input.collector) input.collector.push(res);
       }
     }
   }
@@ -1150,6 +1154,9 @@ export class OrderService {
     // / ADVANCE_DATED): "today" is the business's local day, not the server UTC day.
     const { timezone } = await this.tenantService.getLocale(tenantId);
 
+    // Collects WALLET inline-payment debits so the patient can be messaged after
+    // the order's transaction commits (amount used + remaining balance).
+    const walletDebits: { amount: number; remaining: number }[] = [];
     let createdId: string;
     try {
       createdId = await this.prisma.withTenant(tenantId, async (tx) => {
@@ -1534,6 +1541,7 @@ export class OrderService {
             actorId: personId,
             skip: billNotGenerated || deferAppointmentPayment,
             rows: dto.payments,
+            collector: walletDebits,
           });
         }
         // Cross-order settlement: an order created directly as ORDER is entering
@@ -1680,6 +1688,18 @@ export class OrderService {
       patientId: created.patientId,
       orderCode: created.orderCode,
     });
+    // Wallet-specific message for a WALLET inline payment — the total used + the
+    // final remaining balance, after the order's transaction committed.
+    if (walletDebits.length) {
+      void this.eventEmitter.emitAsync('wallet.deducted', {
+        tenantId,
+        branchId,
+        patientId: created.patientId,
+        orderId: created.id,
+        amount: walletDebits.reduce((s, d) => s + d.amount, 0),
+        remainingBalance: walletDebits[walletDebits.length - 1]!.remaining,
+      });
+    }
     // A real order (status ORDER) completes a patient who is still a DRAFT (decided 2026-12-02):
     // she now gets her portal login. Never throws and never blocks the order.
     if (dto.status === OrderStatus.ORDER) {
@@ -12833,6 +12853,23 @@ export class OrderService {
             collectedBy: actorId,
           },
         });
+        // A refund issued back to the WALLET returns the money to the patient's
+        // wallet (a REFUND ledger entry) instead of being handed out physically —
+        // "money paid from the wallet goes back to the wallet". Credited once, in
+        // this same transaction.
+        if (dto.refund.paymentMode === PaymentMode.WALLET) {
+          await this.patientWalletService?.refundToWalletInTx(tx, {
+            tenantId,
+            patientId: existing.patientId,
+            amount: dto.refund.amount,
+            branchId: existing.branchId,
+            orderId: id,
+            paymentDetailsId: null,
+            actorId,
+            actorName: null,
+            comment: `Refund to wallet (order ${existing.orderCode} cancelled)`,
+          });
+        }
         newRefundSum += dto.refund.amount;
       }
 
@@ -13146,6 +13183,22 @@ export class OrderService {
           collectedBy: actorId,
         },
       });
+      // Refund issued to the WALLET returns the money to the patient's wallet
+      // (one REFUND ledger entry, this same transaction) — e.g. when a paid test
+      // is removed and the wallet-paid amount is returned.
+      if (dto.paymentMode === PaymentMode.WALLET) {
+        await this.patientWalletService?.refundToWalletInTx(tx, {
+          tenantId,
+          patientId: existing.patientId,
+          amount: dto.amount,
+          branchId: existing.branchId,
+          orderId: id,
+          paymentDetailsId: null,
+          actorId,
+          actorName: null,
+          comment: `Refund to wallet (order ${existing.orderCode})`,
+        });
+      }
 
       const newRefundSum = refundSum + dto.amount;
       const newRefundChargeSum = refundChargeSum + refundCharge;
@@ -13652,6 +13705,20 @@ export class OrderService {
             collectedBy: actorId,
           },
         });
+        // Each sub-order's wallet-refund share returns to the shared patient wallet.
+        if (dto.paymentMode === PaymentMode.WALLET) {
+          await this.patientWalletService?.refundToWalletInTx(tx, {
+            tenantId,
+            patientId: p.child.patientId,
+            amount: p.amount,
+            branchId: p.child.branchId,
+            orderId: p.child.id,
+            paymentDetailsId: null,
+            actorId,
+            actorName: null,
+            comment: 'Refund to wallet (combined order)',
+          });
+        }
         await this.recomputeChildStatusInTx(tx, tenantId, p.child.id);
       }
       await recomputeParentAggregateInTx(tx, tenantId, parentId);

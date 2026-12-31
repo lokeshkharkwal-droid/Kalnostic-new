@@ -21,15 +21,17 @@ auth:bearer {
 body:json {
   {
     "amount": 1000,
-    "reference": "CASH-RCPT-001",
+    "paymentMode": "UPI",
+    "reference": "UPI-RCPT-001",
     "comment": "Counter top-up"
   }
 }
 
 docs {
   Add funds to a wallet (a CREDIT ledger entry) and raise the balance. `amount`
-  is rupees (max 2dp), must be positive. `reference`/`comment` are optional.
-  Returns the updated wallet (new balance). The ledger row records the running
-  balance after the credit. 404 PATIENT_WALLET_NOT_FOUND / 409
-  PATIENT_WALLET_INACTIVE guard the wallet.
+  is rupees (max 2dp), positive. `paymentMode` is a front-desk mode — one of CASH,
+  CARD, CREDIT, UPI, BANK_TRANSFER (WALLET / ONLINE are rejected). `reference` is
+  REQUIRED for every non-cash mode (422/400 otherwise); `comment` is optional. The
+  entry stamps the active branch + staff ("Done By"). Returns the updated wallet.
+  404 PATIENT_WALLET_NOT_FOUND / 409 PATIENT_WALLET_INACTIVE guard the wallet.
 }

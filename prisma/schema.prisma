@@ -6719,13 +6719,22 @@ model PatientWalletTransaction {
   balance Decimal                      @db.Decimal(12, 2) // running balance AFTER this entry
   type    PatientWalletTransactionType
 
+  // How the money moved at the front desk for a CREDIT (recharge) / WITHDRAWAL
+  // (cash, card, cheque, UPI…). Null for PAYMENT/REFUND, whose money is the
+  // wallet itself. `reason` is the mandatory free-text reason on a WITHDRAWAL.
+  paymentMode PaymentMode? @map("payment_mode")
+  reason      String?
+
   orderId          String? @map("order_id")
   paymentDetailsId String? @map("payment_details_id")
   reference        String?
   comment          String?
 
-  createdBy String?  @map("created_by")
-  createdAt DateTime @default(now()) @map("created_at")
+  createdBy     String?  @map("created_by")
+  // The staff member's display name at the time of the entry ("Done By"), kept
+  // denormalized so the ledger reads correctly without a per-row person lookup.
+  createdByName String?  @map("created_by_name")
+  createdAt     DateTime @default(now()) @map("created_at")
 
   @@index([tenantId])
   @@index([branchId])

@@ -30,6 +30,16 @@ interface PaymentReceivedEvent {
   paymentMode: string | null;
 }
 
+/** `wallet.deducted` — a WALLET payment debited the patient's prepaid wallet. */
+interface WalletDeductedEvent {
+  tenantId: string;
+  branchId: string | null;
+  patientId: string;
+  orderId: string;
+  amount: number;
+  remainingBalance: number;
+}
+
 /** `order.cancelled` — emitted by OrderService.cancel. */
 interface OrderCancelledEvent {
   tenantId: string;
@@ -259,6 +269,32 @@ export class ClinicalEventListener {
       variables: { amount },
       fallbackHtml: (name) =>
         `<p>Dear ${name},</p><p>We have received your payment of <strong>${amount}</strong>${orderCode ? ` towards order <strong>${orderCode}</strong>` : ''}.${isComplete ? '' : ' A balance may remain on this order.'} Thank you.</p>`,
+    });
+  }
+
+  /**
+   * Tell the patient their prepaid wallet was used — the amount deducted, the
+   * order it paid, and the remaining balance (no OTP). Fire-and-forget.
+   */
+  @OnEvent('wallet.deducted')
+  async onWalletDeducted(e: WalletDeductedEvent): Promise<void> {
+    const order = await this.prisma.withTenant(e.tenantId, (tx) =>
+      tx.order.findFirst({
+        where: { id: e.orderId, tenantId: e.tenantId },
+        select: { orderCode: true },
+      }),
+    );
+    const orderCode = order?.orderCode ?? '';
+    const amount = e.amount.toFixed(2);
+    const remaining = e.remainingBalance.toFixed(2);
+    await this.auto.dispatchToPatient(e.tenantId, e.branchId, e.patientId, {
+      feature: 'wallet_deduction_inform_patient',
+      verb: 'wallet_deducted',
+      subject: `Wallet payment${orderCode ? ` for ${orderCode}` : ''}`.trim(),
+      context: { orderId: e.orderId, patientId: e.patientId },
+      variables: { amount, remaining_balance: remaining },
+      fallbackHtml: (name) =>
+        `<p>Dear ${name},</p><p><strong>₹${amount}</strong> was paid from your wallet${orderCode ? ` for order <strong>${orderCode}</strong>` : ''}. Your remaining wallet balance is <strong>₹${remaining}</strong>.</p>`,
     });
   }
 

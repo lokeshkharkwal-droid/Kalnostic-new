@@ -14,6 +14,8 @@ params:query {
   page: 1
   limit: 20
   ~search: John
+  ~from: 2026-01-01
+  ~to: 2026-12-31
 }
 
 auth:bearer {
@@ -22,9 +24,9 @@ auth:bearer {
 
 docs {
   Paginated register of the tenant's patient wallets, newest first. Optional
-  `search` matches the patient's name or mobile (case-insensitive). Each row
-  carries the patient's identity + the current `balance` (number, rupees).
-  Tenant-scoped (RLS) — only the caller's tenant's wallets are returned. The
-  pagination fields land in the response `meta` (total / page / limit /
-  totalPages).
+  `search` matches the patient's name or mobile (case-insensitive); `from`/`to`
+  (YYYY-MM-DD, inclusive) bound the wallet's registered date. Each row carries
+  the patient's identity + the current `balance` (number, rupees). Tenant-scoped
+  (RLS) — only the caller's tenant's wallets are returned. The pagination fields
+  land in the response `meta` (total / page / limit / totalPages).
 }

@@ -1,0 +1,27 @@
+meta {
+  name: 11 Report - Outstanding Balances
+  type: http
+  seq: 11
+}
+
+get {
+  url: {{baseUrl}}/patient-wallets/reports/outstanding
+  body: none
+  auth: bearer
+}
+
+params:query {
+  ~branchId: 00000000-0000-0000-0000-000000000000
+  ~patientId: 00000000-0000-0000-0000-000000000000
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Outstanding Balances — the total unused patient money the business is holding
+  (a liability figure). Every active wallet with a positive balance, highest
+  first, plus the grand total. Optional `branchId`/`patientId` filters. Returns
+  `{ data, totals: { outstanding, wallets } }`. Tenant-scoped (RLS).
+}

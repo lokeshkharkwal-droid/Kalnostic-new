@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { PatientWalletTransactionType, Prisma } from '@prisma/client';
+import {
+  PatientWalletTransactionType,
+  PaymentMode,
+  Prisma,
+} from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PaginatedResult } from '../../common/dto/response.dto';
 import { roundToTwoDecimalPlaces } from '../../common/utils';
@@ -23,10 +27,12 @@ import {
   WalletPatientNotFoundException,
 } from './exceptions/patient-wallet.exceptions';
 
-/** The signed-in user performing a wallet action. */
+/** The signed-in user performing a wallet action (its active branch + name are
+ *  stamped on every ledger entry — "Branch" + "Done By"). */
 export interface WalletActor {
   personId: string | null;
   branchId: string | null;
+  displayName?: string | null;
 }
 
 /** A wallet debit requested inside another module's transaction (payment flows). */
@@ -34,10 +40,12 @@ export interface WalletDebitInput {
   tenantId: string;
   patientId: string;
   amount: number;
+  /** The branch the entry happened at (the order's branch) — stamped on the ledger. */
   branchId: string | null;
   orderId: string | null;
   paymentDetailsId: string | null;
   actorId: string | null;
+  actorName?: string | null;
   reference?: string | null;
   comment?: string | null;
 }
@@ -47,10 +55,12 @@ export interface WalletRefundInput {
   tenantId: string;
   patientId: string;
   amount: number;
+  /** The branch the entry happened at (the order's branch) — stamped on the ledger. */
   branchId: string | null;
   orderId: string | null;
   paymentDetailsId: string | null;
   actorId: string | null;
+  actorName?: string | null;
   comment?: string | null;
 }
 
@@ -142,6 +152,12 @@ export class PatientWalletService {
         ],
       };
     }
+    if (query.from || query.to) {
+      where.createdAt = {
+        ...(query.from ? { gte: new Date(`${query.from}T00:00:00.000Z`) } : {}),
+        ...(query.to ? { lte: new Date(`${query.to}T23:59:59.999Z`) } : {}),
+      };
+    }
     const [data, total] = await Promise.all([
       this.prisma.patientWallet.findMany({
         where,
@@ -200,16 +216,95 @@ export class PatientWalletService {
       walletId: id,
       tenantId,
     };
+    if (query.type) where.type = query.type;
+    if (query.from || query.to) {
+      where.createdAt = {
+        ...(query.from ? { gte: new Date(`${query.from}T00:00:00.000Z`) } : {}),
+        ...(query.to ? { lte: new Date(`${query.to}T23:59:59.999Z`) } : {}),
+      };
+    }
+    const order = query.sort === 'asc' ? 'asc' : 'desc';
     const [data, total] = await Promise.all([
       this.prisma.patientWalletTransaction.findMany({
         where,
-        orderBy: { createdAt: 'desc' },
+        orderBy: { createdAt: order },
         skip: (page - 1) * limit,
         take: limit,
       }),
       this.prisma.patientWalletTransaction.count({ where }),
     ]);
-    return { data: data.map(mapWalletTransaction), total, page, limit };
+    const resolved = await this.resolveTxnRefs(tenantId, data);
+    return {
+      data: data.map((r) =>
+        mapWalletTransaction(r, {
+          branchName: r.branchId ? resolved.branches.get(r.branchId) : null,
+          orderCode: r.orderId ? resolved.orders.get(r.orderId) : null,
+          // Fall back to the person's name when "Done By" wasn't stamped at write
+          // time (e.g. a payment collected via the order/billing flow).
+          createdByName:
+            r.createdByName ??
+            (r.createdBy ? resolved.persons.get(r.createdBy) : null),
+        }),
+      ),
+      total,
+      page,
+      limit,
+    };
+  }
+
+  /**
+   * Resolve the branch names, order codes and actor names referenced by a page of
+   * ledger entries, in one lookup per dimension (the "Branch" + "Done By" columns
+   * and the linked order number on PAYMENT/REFUND rows).
+   */
+  private async resolveTxnRefs(
+    tenantId: string,
+    rows: {
+      branchId: string | null;
+      orderId: string | null;
+      createdBy: string | null;
+    }[],
+  ): Promise<{
+    branches: Map<string, string>;
+    orders: Map<string, string>;
+    persons: Map<string, string>;
+  }> {
+    const uniq = (xs: (string | null)[]) => [
+      ...new Set(xs.filter((v): v is string => !!v)),
+    ];
+    const branchIds = uniq(rows.map((r) => r.branchId));
+    const orderIds = uniq(rows.map((r) => r.orderId));
+    const personIds = uniq(rows.map((r) => r.createdBy));
+    const [branchRows, orderRows, personRows] = await Promise.all([
+      branchIds.length
+        ? this.prisma.branch.findMany({
+            where: { id: { in: branchIds }, tenantId },
+            select: { id: true, name: true },
+          })
+        : Promise.resolve([]),
+      orderIds.length
+        ? this.prisma.order.findMany({
+            where: { id: { in: orderIds }, tenantId },
+            select: { id: true, orderCode: true },
+          })
+        : Promise.resolve([]),
+      personIds.length
+        ? this.prisma.person.findMany({
+            where: { id: { in: personIds } },
+            select: { id: true, firstName: true, lastName: true },
+          })
+        : Promise.resolve([]),
+    ]);
+    return {
+      branches: new Map(branchRows.map((b) => [b.id, b.name])),
+      orders: new Map(orderRows.map((o) => [o.id, o.orderCode])),
+      persons: new Map(
+        personRows.map((p) => [
+          p.id,
+          [p.firstName, p.lastName].filter(Boolean).join(' ').trim(),
+        ]),
+      ),
+    };
   }
 
   /**
@@ -231,10 +326,13 @@ export class PatientWalletService {
       await this.applyEntry(tx, {
         wallet,
         tenantId,
+        branchId: actor.branchId,
         amount: dto.amount,
         nextBalance: next,
         type: PatientWalletTransactionType.CREDIT,
+        paymentMode: dto.paymentMode,
         actorId: actor.personId,
+        actorName: actor.displayName ?? null,
         reference: dto.reference ?? null,
         comment: dto.comment ?? null,
       });
@@ -265,11 +363,14 @@ export class PatientWalletService {
       await this.applyEntry(tx, {
         wallet,
         tenantId,
+        branchId: actor.branchId,
         amount: dto.amount,
         nextBalance: next,
         type: PatientWalletTransactionType.WITHDRAWAL,
+        paymentMode: dto.paymentMode,
+        reason: dto.reason,
         actorId: actor.personId,
-        reference: dto.reference ?? null,
+        actorName: actor.displayName ?? null,
         comment: dto.comment ?? null,
       });
       return this.readWalletInTx(tx, id, tenantId);
@@ -293,9 +394,9 @@ export class PatientWalletService {
   async debitForPaymentInTx(
     tx: Prisma.TransactionClient,
     input: WalletDebitInput,
-  ): Promise<void> {
+  ): Promise<{ amount: number; remaining: number } | null> {
     const amount = roundToTwoDecimalPlaces(input.amount);
-    if (amount <= 0) return;
+    if (amount <= 0) return null;
     const wallet = await this.lockWalletByPatient(
       tx,
       input.patientId,
@@ -311,15 +412,23 @@ export class PatientWalletService {
     await this.applyEntry(tx, {
       wallet,
       tenantId: input.tenantId,
+      // The entry is recorded at the branch the order was placed at, not the
+      // wallet's registration branch.
+      branchId: input.branchId,
       amount,
       nextBalance: next,
       type: PatientWalletTransactionType.PAYMENT,
       actorId: input.actorId,
+      actorName: input.actorName ?? null,
       orderId: input.orderId,
       paymentDetailsId: input.paymentDetailsId,
       reference: input.reference ?? null,
       comment: input.comment ?? null,
     });
+    // The caller emits `wallet.deducted` AFTER its transaction commits so the
+    // patient is messaged (amount used + remaining balance) only for a payment
+    // that actually persisted.
+    return { amount, remaining: next };
   }
 
   /**
@@ -346,10 +455,12 @@ export class PatientWalletService {
     await this.applyEntry(tx, {
       wallet,
       tenantId: input.tenantId,
+      branchId: input.branchId,
       amount,
       nextBalance: next,
       type: PatientWalletTransactionType.REFUND,
       actorId: input.actorId,
+      actorName: input.actorName ?? null,
       orderId: input.orderId,
       paymentDetailsId: input.paymentDetailsId,
       comment: input.comment ?? null,
@@ -457,10 +568,16 @@ export class PatientWalletService {
     input: {
       wallet: { id: string; branchId: string | null };
       tenantId: string;
+      /** The branch the entry happened at (active/order branch) — NOT the wallet's
+       *  registration branch, so branch reporting reflects where the money moved. */
+      branchId: string | null;
       amount: number;
       nextBalance: number;
       type: PatientWalletTransactionType;
+      paymentMode?: PaymentMode | null;
+      reason?: string | null;
       actorId: string | null;
+      actorName?: string | null;
       orderId?: string | null;
       paymentDetailsId?: string | null;
       reference?: string | null;
@@ -470,16 +587,19 @@ export class PatientWalletService {
     await tx.patientWalletTransaction.create({
       data: {
         tenantId: input.tenantId,
-        branchId: input.wallet.branchId,
+        branchId: input.branchId,
         walletId: input.wallet.id,
         amount: input.amount,
         balance: input.nextBalance,
         type: input.type,
+        paymentMode: input.paymentMode ?? null,
+        reason: input.reason ?? null,
         orderId: input.orderId ?? null,
         paymentDetailsId: input.paymentDetailsId ?? null,
         reference: input.reference ?? null,
         comment: input.comment ?? null,
         createdBy: input.actorId,
+        createdByName: input.actorName ?? null,
       },
     });
     await tx.patientWallet.update({

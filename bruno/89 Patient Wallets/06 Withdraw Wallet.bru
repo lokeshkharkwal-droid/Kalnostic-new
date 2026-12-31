@@ -21,14 +21,18 @@ auth:bearer {
 body:json {
   {
     "amount": 200,
-    "comment": "Refund to patient at counter"
+    "paymentMode": "CASH",
+    "reason": "Patient asked for money back",
+    "comment": "Returned at the counter"
   }
 }
 
 docs {
   Manually remove funds from a wallet (a WITHDRAWAL ledger entry). `amount` is
   rupees (max 2dp), positive, and may NOT exceed the available balance
-  (422 PATIENT_WALLET_INSUFFICIENT_BALANCE otherwise). Returns the updated
-  wallet. 404 PATIENT_WALLET_NOT_FOUND / 409 PATIENT_WALLET_INACTIVE guard the
-  wallet.
+  (422 PATIENT_WALLET_INSUFFICIENT_BALANCE otherwise). `paymentMode` is how the
+  money was returned (front-desk mode). `reason` is MANDATORY (400 otherwise —
+  AC8). No reference. The entry stamps the active branch + staff ("Done By").
+  Returns the updated wallet. 404 PATIENT_WALLET_NOT_FOUND / 409
+  PATIENT_WALLET_INACTIVE guard the wallet.
 }

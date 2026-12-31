@@ -14,6 +14,7 @@ import { CurrentTenant } from '../auth/decorators/current-tenant.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CurrentProfile } from '../auth/decorators/current-profile.decorator';
 import type { ActiveProfile } from '../auth/decorators/current-profile.decorator';
+import type { JwtPayload } from '../auth/types/jwt-payload.type';
 import { PatientWalletService } from './patient-wallet.service';
 import type { WalletActor } from './patient-wallet.service';
 import { CreateWalletDto } from './dto/create-wallet.dto';
@@ -32,9 +33,14 @@ import { ListWalletTransactionsQueryDto } from './dto/list-wallet-transactions-q
 export class PatientWalletController {
   constructor(private readonly service: PatientWalletService) {}
 
-  /** The signed-in user + active branch, as the service's actor context. */
-  private actor(personId: string, profile: ActiveProfile): WalletActor {
-    return { personId, branchId: profile.branchId };
+  /** The signed-in user + active branch + name, as the service's actor context
+   *  (the active branch + name are stamped on every ledger entry). */
+  private actor(user: JwtPayload, profile: ActiveProfile): WalletActor {
+    return {
+      personId: user.person_id,
+      branchId: profile.branchId,
+      displayName: user.display_name || user.username || 'User',
+    };
   }
 
   /** Paginated register of the tenant's patient wallets (searchable). */
@@ -63,11 +69,11 @@ export class PatientWalletController {
   })
   register(
     @CurrentTenant() tenantId: string,
-    @CurrentUser('person_id') personId: string,
+    @CurrentUser() user: JwtPayload,
     @CurrentProfile() profile: ActiveProfile,
     @Body() dto: CreateWalletDto,
   ) {
-    return this.service.register(tenantId, dto, this.actor(personId, profile));
+    return this.service.register(tenantId, dto, this.actor(user, profile));
   }
 
   /** One wallet with the patient's identity + current balance. */
@@ -99,17 +105,12 @@ export class PatientWalletController {
   })
   recharge(
     @CurrentTenant() tenantId: string,
-    @CurrentUser('person_id') personId: string,
+    @CurrentUser() user: JwtPayload,
     @CurrentProfile() profile: ActiveProfile,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: RechargeWalletDto,
   ) {
-    return this.service.recharge(
-      id,
-      tenantId,
-      dto,
-      this.actor(personId, profile),
-    );
+    return this.service.recharge(id, tenantId, dto, this.actor(user, profile));
   }
 
   /** Manually withdraw funds from a wallet (WITHDRAWAL). */
@@ -122,16 +123,11 @@ export class PatientWalletController {
   })
   withdraw(
     @CurrentTenant() tenantId: string,
-    @CurrentUser('person_id') personId: string,
+    @CurrentUser() user: JwtPayload,
     @CurrentProfile() profile: ActiveProfile,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: WithdrawWalletDto,
   ) {
-    return this.service.withdraw(
-      id,
-      tenantId,
-      dto,
-      this.actor(personId, profile),
-    );
+    return this.service.withdraw(id, tenantId, dto, this.actor(user, profile));
   }
 }

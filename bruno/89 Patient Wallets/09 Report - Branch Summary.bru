@@ -1,0 +1,30 @@
+meta {
+  name: 09 Report - Branch Summary
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{baseUrl}}/patient-wallets/reports/branch-summary
+  body: none
+  auth: bearer
+}
+
+params:query {
+  ~from: 2026-01-01
+  ~to: 2026-12-31
+  ~patientId: 00000000-0000-0000-0000-000000000000
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Branch Wallet Report — per branch: recharges received, wallet payments
+  accepted, withdrawals paid out, and refunds. Grouped by the branch each entry
+  was recorded at (recharges count toward the branch that received the money;
+  payments toward the branch that accepted them — never added to the day's
+  order-collection total). Optional `from`/`to`/`patientId` filters. Returns
+  `{ data, totals }`. Tenant-scoped (RLS).
+}

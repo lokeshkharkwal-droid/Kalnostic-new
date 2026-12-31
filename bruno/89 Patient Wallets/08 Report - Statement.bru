@@ -1,0 +1,30 @@
+meta {
+  name: 08 Report - Statement
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{baseUrl}}/patient-wallets/reports/statement
+  body: none
+  auth: bearer
+}
+
+params:query {
+  ~from: 2026-01-01
+  ~to: 2026-12-31
+  ~branchId: 00000000-0000-0000-0000-000000000000
+  ~patientId: 00000000-0000-0000-0000-000000000000
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Patient Wallet Statement — every recharge, payment, withdrawal and refund
+  (newest first) with its branch, payment mode, linked order code, who did it
+  ("Done By"), the reference/reason, and the running balance after each entry.
+  Optional filters: `from`/`to` (YYYY-MM-DD, inclusive), `branchId`, `patientId`.
+  Returns `{ data, totals: { moneyIn, moneyOut } }`. Tenant-scoped (RLS).
+}

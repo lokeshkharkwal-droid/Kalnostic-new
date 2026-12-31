@@ -47,11 +47,22 @@ export interface PatientWalletTransactionEntity {
   type: PatientWalletTransaction['type'];
   amount: number;
   balance: number;
+  /** Front-desk mode on a recharge/withdrawal (null for payment/refund). */
+  paymentMode: PatientWalletTransaction['paymentMode'];
+  /** Mandatory reason on a withdrawal. */
+  reason: string | null;
   orderId: string | null;
+  /** The order's human code (shown + linked for a PAYMENT/REFUND entry). */
+  orderCode: string | null;
   paymentDetailsId: string | null;
   reference: string | null;
   comment: string | null;
+  /** The branch the entry happened at — id + resolved name ("Branch" column). */
+  branchId: string | null;
+  branchName: string | null;
   createdBy: string | null;
+  /** The staff member who made the entry ("Done By" column). */
+  createdByName: string | null;
   createdAt: Date;
 }
 
@@ -87,9 +98,15 @@ export function mapWallet(row: PatientWalletWithPatient): PatientWalletEntity {
   };
 }
 
-/** Map a Prisma ledger row to the response entity (Decimals → numbers). */
+/** Map a Prisma ledger row to the response entity (Decimals → numbers). The
+ *  branch name and order code are resolved by the caller (batch lookups). */
 export function mapWalletTransaction(
   row: PatientWalletTransaction,
+  resolved: {
+    branchName?: string | null;
+    orderCode?: string | null;
+    createdByName?: string | null;
+  } = {},
 ): PatientWalletTransactionEntity {
   return {
     id: row.id,
@@ -97,11 +114,17 @@ export function mapWalletTransaction(
     type: row.type,
     amount: row.amount.toNumber(),
     balance: row.balance.toNumber(),
+    paymentMode: row.paymentMode,
+    reason: row.reason,
     orderId: row.orderId,
+    orderCode: resolved.orderCode ?? null,
     paymentDetailsId: row.paymentDetailsId,
     reference: row.reference,
     comment: row.comment,
+    branchId: row.branchId,
+    branchName: resolved.branchName ?? null,
     createdBy: row.createdBy,
+    createdByName: resolved.createdByName ?? row.createdByName,
     createdAt: row.createdAt,
   };
 }

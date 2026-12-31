@@ -1,0 +1,31 @@
+meta {
+  name: 10 Report - Cross-Branch Usage
+  type: http
+  seq: 10
+}
+
+get {
+  url: {{baseUrl}}/patient-wallets/reports/cross-branch-usage
+  body: none
+  auth: bearer
+}
+
+params:query {
+  ~from: 2026-01-01
+  ~to: 2026-12-31
+  ~branchId: 00000000-0000-0000-0000-000000000000
+  ~patientId: 00000000-0000-0000-0000-000000000000
+}
+
+auth:bearer {
+  token: {{businessAccessToken}}
+}
+
+docs {
+  Cross-Branch Usage — money recharged at one branch and later SPENT (as a wallet
+  payment) at another. The full per-wallet history is replayed with older
+  recharges treated as spent first (FIFO); a payment chunk whose source-recharge
+  branch differs from the payment branch is cross-branch usage. Aggregated by
+  (recharge branch -> used branch). The date/branch filters bound the PAYMENT.
+  Returns `{ data, totals: { amount } }`. Tenant-scoped (RLS).
+}
